@@ -297,6 +297,82 @@ NullClaw's core advantage is its lightweight design (678KB binary, <2ms startup)
 
 ---
 
+## WebAssembly (WASM) Integration
+
+NullClaw can extend its deployment scenarios through WebAssembly technology.
+
+### Zig to WASM Compilation
+
+```bash
+# Compile to standalone WASM module
+zig build-lib nullclaw.zig -target wasm32-freestanding -dynamic
+
+# Compile to WASI application
+zig build-exe nullclaw.zig -target wasm32-wasi -O ReleaseSmall
+
+# Optimized build
+zig build-exe nullclaw.zig -target wasm32-wasi -O ReleaseSmall -s STRIP_ALL=1
+```
+
+### WasmEdge Integration
+
+[WasmEdge](https://wasmedge.org/) is a lightweight, high-performance WebAssembly runtime ideal for edge computing and AI scenarios.
+
+| Feature | Description |
+|---------|-------------|
+| **Edge AI** | TensorFlow, PyTorch, ONNX inference support |
+| **K8s Integration** | Container runtime alternative to Docker |
+| **WASI Support** | Full WASI system interface |
+| **Performance** | Near-native execution speed |
+| **Resource Usage** | Low memory, fast startup |
+
+### shadcn/ui + WASM Integration
+
+[shadcn/ui](https://ui.shadcn.com/) (78k stars) can be combined with NullClaw WASM for modern web interfaces.
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│              shadcn/ui + WASM Stack                          │
+├─────────────────────────────────────────────────────────────┤
+│  Frontend (React/TypeScript)                                │
+│  ├── shadcn/ui components                                   │
+│  ├── Tailwind CSS                                           │
+│  └── State management (Zustand/Jotai)                       │
+├─────────────────────────────────────────────────────────────┤
+│  WASM Integration                                           │
+│  ├── Web Workers (background processing)                    │
+│  ├── SharedArrayBuffer (multi-threading)                    │
+│  └── IndexedDB/OPFS (local storage)                         │
+├─────────────────────────────────────────────────────────────┤
+│  NullClaw WASM Core                                         │
+│  ├── Agent processing                                       │
+│  ├── Provider HTTP calls                                    │
+│  └── Memory management                                      │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### WASM Feature Matrix
+
+| Feature | Browser | WasmEdge | Wasmer |
+|---------|---------|----------|--------|
+| **Agent Core** | ✅ | ✅ | ✅ |
+| **Provider HTTP** | fetch | socket | socket |
+| **Local Storage** | IndexedDB | SQLite | SQLite |
+| **AI Inference** | ❌ | ✅ TFLite | ❌ |
+| **Multi-threading** | ✅ | ✅ | ✅ |
+| **SIMD** | ✅ | ✅ | ✅ |
+
+### WASM Roadmap
+
+| Milestone | Feature | Effort |
+|-----------|---------|--------|
+| **M1: Basic WASM** | Zig → wasm32-wasi | Medium |
+| **M2: Browser Version** | fetch API, IndexedDB | Medium |
+| **M3: WasmEdge Integration** | AI plugins, edge deploy | Large |
+| **M4: shadcn/ui WebChat** | React interface | Medium |
+
+---
+
 ## Conclusion
 
 NullClaw has strong architectural foundations and several areas of leadership (providers, channels, memory, security). The roadmap focuses on achieving parity in user-facing features (WebChat, OAuth, Canvas, Voice) while maintaining NullClaw's core advantages of minimal footprint and hardware integration.
@@ -319,12 +395,29 @@ NullClaw has strong architectural foundations and several areas of leadership (p
 
 ### Open Source Projects
 
-- [Open WebUI](https://github.com/open-webui/open-webui) - LLM Web UI reference (104k stars)
-- [llama.cpp](https://github.com/ggerganov/llama.cpp) - Local LLM inference (70k+ stars)
-- [LVGL](https://github.com/lvgl/lvgl) - Embedded GUI (20k+ stars)
-- [Nuklear](https://github.com/Immediate-Mode-UI/Nuklear) - Immediate mode GUI (9k+ stars)
-- [Chatterbox TTS](https://github.com/resemble-ai/chatterbox) - Open source TTS
+| Project | Stars | Description | Link |
+|---------|-------|-------------|------|
+| **Open WebUI** | 104k | LLM Web UI reference | [open-webui/open-webui](https://github.com/open-webui/open-webui) |
+| **Dify** | 109k | LLM application platform | [langgenius/dify](https://github.com/langgenius/dify) |
+| **LobeChat** | 60k+ | Next.js chat UI | [lobehub/lobe-chat](https://github.com/lobehub/lobe-chat) |
+| **shadcn/ui** | 78k+ | Modern React components | [shadcn-ui/ui](https://github.com/shadcn-ui/ui) |
+| **llama.cpp** | 70k+ | Local LLM inference | [ggerganov/llama.cpp](https://github.com/ggerganov/llama.cpp) |
+| **whisper.cpp** | 35k+ | Local STT | [ggerganov/whisper.cpp](https://github.com/ggerganov/whisper.cpp) |
+| **WasmEdge** | 8k+ | Edge WASM runtime | [WasmEdge/WasmEdge](https://github.com/WasmEdge/WasmEdge) |
+| **LVGL** | 20k+ | Embedded GUI | [lvgl/lvgl](https://github.com/lvgl/lvgl) |
+| **Nuklear** | 9k+ | Immediate mode GUI | [Immediate-Mode-UI/Nuklear](https://github.com/Immediate-Mode-UI/Nuklear) |
+| **Chatterbox TTS** | - | Open source TTS | [resemble-ai/chatterbox](https://github.com/resemble-ai/chatterbox) |
+
+### Claw Family Comparison
+
+| Project | Language | Binary Size | Memory | Focus |
+|---------|----------|-------------|--------|-------|
+| **NullClaw** | Zig | 678KB | ~1MB | Embedded, lightweight |
+| **ZeroClaw** | Rust | ~3.4MB | <5MB | Performance, security |
+| **OpenClaw** | TypeScript | ~28MB | >1GB | Full-featured, enterprise |
+| **PicoClaw** | Go | ~8MB | <10MB | Edge AI, low cost |
+| **Nanobot** | Python | ~4k lines | >100MB | Educational, minimal |
 
 ---
 
-*Document Version: 2026-02-22 (v3 - Embedded & Low-Power Enhanced)*
+*Document Version: 2026-02-22 (v4 - WASM & UI Enhanced)*

@@ -630,6 +630,190 @@ Anthropic、OpenAI、OpenRouter、Gemini、Ollama、Compatible、Claude CLI、Co
 
 ---
 
+## WebAssembly (WASM) 集成规划
+
+NullClaw 可以通过 WebAssembly 技术扩展其应用场景，实现跨平台部署和浏览器运行。
+
+### Zig 到 WASM 编译
+
+Zig 原生支持编译到 WebAssembly 目标：
+
+```bash
+# 编译为独立 WASM 模块
+zig build-lib nullclaw.zig -target wasm32-freestanding -dynamic
+
+# 编译为 WASI 应用（系统接口）
+zig build-exe nullclaw.zig -target wasm32-wasi -O ReleaseSmall
+
+# 优化后编译（去除调试信息）
+zig build-exe nullclaw.zig -target wasm32-wasi -O ReleaseSmall -s STRIP_ALL=1
+```
+
+### WASM 目标架构
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                   WASM 集成架构                              │
+├─────────────────────────────────────────────────────────────┤
+│  浏览器运行时                                                │
+│  ├── Chrome/V8                                              │
+│  ├── Firefox/SpiderMonkey                                   │
+│  ├── Safari/JavaScriptCore                                  │
+│  └── Edge/V8                                                │
+├─────────────────────────────────────────────────────────────┤
+│  边缘运行时                                                  │
+│  ├── WasmEdge (推荐) - 边缘AI、K8s集成                       │
+│  ├── Wasmer - 多语言SDK                                     │
+│  ├── Wasmtime - Bytecode Alliance                           │
+│  └── WAMR - Intel 微控制器运行时                            │
+├─────────────────────────────────────────────────────────────┤
+│  NullClaw WASM 模块                                          │
+│  ├── 核心引擎 (wasm32-freestanding)                         │
+│  ├── WASI 版本 (wasm32-wasi)                                │
+│  ├── Provider 客户端 (HTTP via fetch)                       │
+│  └── 记忆存储 (IndexedDB/OPFS)                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### WasmEdge 集成方案
+
+[WasmEdge](https://wasmedge.org/) 是一个轻量级、高性能的 WebAssembly 运行时，特别适合边缘计算和 AI 场景。
+
+#### 优势
+
+| 特性 | 说明 |
+|------|------|
+| **边缘AI** | 支持 TensorFlow、PyTorch、ONNX 推理 |
+| **K8s集成** | 作为容器运行时替代 Docker |
+| **WASI 支持** | 完整的 WASI 系统接口 |
+| **性能** | 接近原生的执行速度 |
+| **资源占用** | 低内存、快速启动 |
+
+#### 集成场景
+
+```bash
+# 在 WasmEdge 中运行 NullClaw
+wasmedge --dir .:. nullclaw.wasm agent -m "Hello"
+
+# 与 Kubernetes 集成
+kubectl apply -f nullclaw-wasm-deployment.yaml
+```
+
+#### 边缘 AI 推理
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                 WasmEdge 边缘 AI 架构                        │
+├─────────────────────────────────────────────────────────────┤
+│  NullClaw WASM 模块                                          │
+│  ├── Agent 核心逻辑                                          │
+│  ├── Provider 接口 (调用 WasmEdge AI 插件)                   │
+│  └── 记忆管理                                                │
+├─────────────────────────────────────────────────────────────┤
+│  WasmEdge 插件                                               │
+│  ├── wasmedge_tensorflowlite - TFLite 推理                  │
+│  ├── wasmedge_onnx - ONNX 模型                              │
+│  ├── wasmedge_process - 进程管理                            │
+│  └── wasmedge_networking - 网络扩展                         │
+├─────────────────────────────────────────────────────────────┤
+│  本地模型                                                    │
+│  ├── Qwen2.5-0.5B (量化)                                    │
+│  ├── Whisper-Tiny (STT)                                     │
+│  └── 唤醒词模型 (TinyML)                                    │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### shadcn/ui + WASM 集成
+
+[shadcn/ui](https://ui.shadcn.com/) 是 2025 年最流行的 React 组件库（78k stars），可以与 NullClaw WASM 模块结合构建现代 Web 界面。
+
+#### 技术栈组合
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│              shadcn/ui + WASM 技术栈                         │
+├─────────────────────────────────────────────────────────────┤
+│  前端 (React/TypeScript)                                    │
+│  ├── shadcn/ui 组件库                                       │
+│  ├── Tailwind CSS 样式                                      │
+│  ├── React 18 并发渲染                                      │
+│  └── 状态管理 (Zustand/Jotai)                               │
+├─────────────────────────────────────────────────────────────┤
+│  WASM 集成层                                                 │
+│  ├── wasm-bindgen (Rust) 或 Zig WASM                       │
+│  ├── Web Workers (后台处理)                                 │
+│  ├── SharedArrayBuffer (多线程)                             │
+│  └── IndexedDB/OPFS (本地存储)                              │
+├─────────────────────────────────────────────────────────────┤
+│  NullClaw WASM 核心                                          │
+│  ├── Agent 处理逻辑                                         │
+│  ├── Provider HTTP 调用                                     │
+│  └── 记忆管理                                               │
+└─────────────────────────────────────────────────────────────┘
+```
+
+#### WebChat 2.0 架构
+
+```tsx
+// 使用 shadcn/ui 构建的聊天界面
+import { Button, Input, Card, ScrollArea } from "@/components/ui";
+
+function NullClawChat() {
+  const [messages, setMessages] = useState<Message[]>([]);
+  const wasmModule = useWasmModule(); // 加载 NullClaw WASM
+
+  const handleSend = async (text: string) => {
+    // 调用 WASM 模块处理消息
+    const response = await wasmModule.agent_chat(text);
+    setMessages([...messages, { role: 'user', text }, response]);
+  };
+
+  return (
+    <Card className="h-screen flex flex-col">
+      <ScrollArea className="flex-1">
+        {messages.map(msg => <MessageBubble {...msg} />)}
+      </ScrollArea>
+      <div className="p-4 border-t">
+        <Input onSubmit={handleSend} placeholder="发送消息..." />
+      </div>
+    </Card>
+  );
+}
+```
+
+### WASM 版本功能矩阵
+
+| 功能 | 浏览器 | WasmEdge | Wasmer | 说明 |
+|------|--------|----------|--------|------|
+| **Agent 核心** | ✅ | ✅ | ✅ | 完全支持 |
+| **Provider HTTP** | ✅ fetch | ✅ socket | ✅ socket | 不同后端 |
+| **本地存储** | IndexedDB | SQLite | SQLite | 存储适配 |
+| **文件系统** | OPFS | WASI | WASI | 文件访问 |
+| **AI 推理** | ❌ | ✅ TFLite | ❌ | WasmEdge 独有 |
+| **多线程** | ✅ | ✅ | ✅ | Web Workers |
+| **SIMD 加速** | ✅ | ✅ | ✅ | 性能优化 |
+
+### 实现路线
+
+| 里程碑 | 功能 | 预估工作量 |
+|--------|------|-----------|
+| **M1: 基础 WASM** | Zig → wasm32-wasi 编译 | 中 |
+| **M2: 浏览器版本** | fetch API、IndexedDB | 中 |
+| **M3: WasmEdge 集成** | AI 插件、边缘部署 | 大 |
+| **M4: shadcn/ui WebChat** | React 界面、WASM 通信 | 中 |
+| **M5: 性能优化** | SIMD、多线程 | 中 |
+
+### 优先级建议
+
+| 功能 | 优先级 | 阶段 | 价值 |
+|------|--------|------|------|
+| **WASM 核心编译** | P1 | 第二阶段 | 跨平台能力 |
+| **shadcn/ui WebChat** | P1 | 第一阶段 | 现代化界面 |
+| **WasmEdge 集成** | P2 | 第三阶段 | 边缘 AI 能力 |
+| **浏览器版本** | P2 | 第二阶段 | 无需安装访问 |
+
+---
+
 ## 嵌入式与低功耗特性规划
 
 NullClaw 的核心优势之一是其轻量化设计（678KB 二进制，<2ms 启动）。本节详细规划如何利用这一优势，扩展嵌入式和边缘设备应用场景。
@@ -911,15 +1095,32 @@ NullClaw 拥有坚实的架构基础和多领域的领先优势（提供商、�
 | **Open WebUI** | 104k | LLM Web UI 参考实现 | [open-webui/open-webui](https://github.com/open-webui/open-webui) |
 | **Dify** | 109k | LLM 应用开发平台 | [langgenius/dify](https://github.com/langgenius/dify) |
 | **LobeChat** | 60k+ | Next.js 聊天 UI | [lobehub/lobe-chat](https://github.com/lobehub/lobe-chat) |
+| **shadcn/ui** | 78k+ | 现代化 React 组件库 | [shadcn-ui/ui](https://github.com/shadcn-ui/ui) |
 | **Open Canvas** | - | LangChain 官方 Canvas | [langchain-ai/open-canvas](https://github.com/langchain-ai/open-canvas) |
+| **AionUi** | 15.2k | AI 助手桌面应用 | [aion-ui/aion-ui](https://github.com/aion-ui/aion-ui) |
+| **UI-TARS Desktop** | - | 字节开源桌面 Agent | [bytedance/UI-TARS](https://github.com/bytedance/UI-TARS) |
 | **llama.cpp** | 70k+ | 本地 LLM 推理 | [ggerganov/llama.cpp](https://github.com/ggerganov/llama.cpp) |
 | **whisper.cpp** | 35k+ | 本地 STT | [ggerganov/whisper.cpp](https://github.com/ggerganov/whisper.cpp) |
+| **Chatterbox TTS** | - | 开源 TTS（匹敌 ElevenLabs） | [resemble-ai/chatterbox](https://github.com/resemble-ai/chatterbox) |
+| **WasmEdge** | 8k+ | 边缘 WASM 运行时 | [WasmEdge/WasmEdge](https://github.com/WasmEdge/WasmEdge) |
 | **LVGL** | 20k+ | 嵌入式 GUI | [lvgl/lvgl](https://github.com/lvgl/lvgl) |
 | **Nuklear** | 9k+ | 即时模式 GUI | [Immediate-Mode-UI/Nuklear](https://github.com/Immediate-Mode-UI/Nuklear) |
 | **Dear ImGui** | 60k+ | 即时模式 GUI | [ocornut/imgui](https://github.com/ocornut/imgui) |
-| **Chatterbox TTS** | - | 开源 TTS | [resemble-ai/chatterbox](https://github.com/resemble-ai/chatterbox) |
 | **Vosk API** | 8k+ | 离线语音识别 | [alphacep/vosk-api](https://github.com/alphacep/vosk-api) |
+| **Porcupine** | - | 跨平台语音唤醒 | [Picovoice/porcupine](https://github.com/Picovoice/porcupine) |
+| **microWakeWord** | - | TensorFlow 低功耗唤醒 | [microWakeWord](https://github.com/kahrendt/microWakeWord) |
 | **TensorFlow Lite Micro** | - | TinyML 框架 | [tensorflow/tflite-micro](https://github.com/tensorflow/tflite-micro) |
+
+### Claw 家族对比
+
+| 项目 | 语言 | 二进制大小 | 内存需求 | 特点 |
+|------|------|-----------|----------|------|
+| **NullClaw** | Zig | 678KB | ~1MB | 极致轻量、嵌入式友好 |
+| **ZeroClaw** | Rust | ~3.4MB | <5MB | 性能优先、安全导向 |
+| **OpenClaw** | TypeScript | ~28MB | >1GB | 功能完整、企业级 |
+| **PicoClaw** | Go | ~8MB | <10MB | 边缘AI、低成本 |
+| **Nanobot** | Python | ~4k行 | >100MB | 教育最小实现 |
+| **Myclaw** | Go | ~2k行 | - | 轻量替代 |
 
 ### 硬件平台
 
@@ -941,4 +1142,4 @@ NullClaw 拥有坚实的架构基础和多领域的领先优势（提供商、�
 
 ---
 
-*文档版本：2026-02-22 (v3 - 嵌入式与低功耗增强版)*
+*文档版本：2026-02-22 (v4 - WASM & UI 增强版)*
