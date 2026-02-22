@@ -247,12 +247,84 @@ File ops, Memory, Web, Shell, Hardware, Cron, Git, Integrations
 
 ---
 
+## Embedded & Low-Power Features
+
+NullClaw's core advantage is its lightweight design (678KB binary, <2ms startup). This section details how to leverage this for embedded and edge device applications.
+
+### Target Platforms
+
+| Platform | CPU | Memory | Storage | Use Case |
+|----------|-----|--------|---------|----------|
+| **Raspberry Pi 5** | ARM Cortex-A76 | 4-8GB | 32GB+ | Edge Gateway |
+| **LicheeRV-Nano** | RISC-V SG2002 | 256MB | 16MB | Ultra-low-cost node |
+| **ESP32-S3** | Xtensa LX7 | 512KB SRAM | 8MB Flash | Microcontroller |
+| **STM32H7** | ARM Cortex-M7 | 1MB SRAM | 2MB Flash | Industrial control |
+| **MaixCAM** | RISC-V K210 | 8MB | 16MB | AIoT device |
+
+### Local LLM Inference
+
+| Framework | Features | Use Case |
+|-----------|----------|----------|
+| **llama.cpp** | Pure C/C++, ARM64 optimized, low memory | Embedded-first choice |
+| **Ollama** | One-click model pull, user-friendly | Rapid prototyping |
+| **whisper.cpp** | Efficient local STT | On-device speech recognition |
+
+### TinyML Voice Wake Word
+
+| Solution | Memory | Model Size | Latency |
+|----------|--------|------------|---------|
+| **TensorFlow Lite Micro** | 10-100KB | 18-50KB | <200ms |
+| **microWakeWord** | <50KB | ~20KB | <100ms |
+| **Porcupine** | ~100KB | Custom | <50ms |
+| **Vosk** | ~50MB | 20-100MB | <500ms |
+
+### Zig GUI Frameworks
+
+| Framework | Language | Dependencies | Best For |
+|-----------|----------|--------------|----------|
+| **Nuklear** | ANSI C | Zero | Embedding, Zig native |
+| **Dear ImGui** | C++ | Minimal | Feature-rich UI |
+| **LVGL** | C | Minimal | MCU graphics |
+
+### Embedded Deployment Targets
+
+| Stage | Target | Memory | Startup |
+|-------|--------|--------|---------|
+| **Current** | 678KB binary | ~1MB RSS | <2ms |
+| **Target 1** | Full + local inference | ~200MB (w/ model) | <5s |
+| **Target 2** | Lite + TinyML | ~10MB | <500ms |
+| **Target 3** | MCU version | ~2MB Flash, 256KB RAM | <100ms |
+
+---
+
 ## Conclusion
 
 NullClaw has strong architectural foundations and several areas of leadership (providers, channels, memory, security). The roadmap focuses on achieving parity in user-facing features (WebChat, OAuth, Canvas, Voice) while maintaining NullClaw's core advantages of minimal footprint and hardware integration.
+
+**Differentiation:**
+- **vs OpenClaw**: Lightweight, embedded-friendly, Chinese market focus
+- **vs PicoClaw**: Richer features, Zig native, stronger provider support
 
 **Next Steps:**
 1. Begin Phase 1 with WebChat implementation
 2. Research OAuth flow requirements
 3. Design Canvas/A2UI architecture
 4. Establish quarterly review cadence
+5. Research local LLM Provider integration (llama.cpp)
+6. Evaluate TinyML voice wake word solutions
+
+---
+
+## Resources
+
+### Open Source Projects
+
+- [Open WebUI](https://github.com/open-webui/open-webui) - LLM Web UI reference (104k stars)
+- [llama.cpp](https://github.com/ggerganov/llama.cpp) - Local LLM inference (70k+ stars)
+- [LVGL](https://github.com/lvgl/lvgl) - Embedded GUI (20k+ stars)
+- [Nuklear](https://github.com/Immediate-Mode-UI/Nuklear) - Immediate mode GUI (9k+ stars)
+- [Chatterbox TTS](https://github.com/resemble-ai/chatterbox) - Open source TTS
+
+---
+
+*Document Version: 2026-02-22 (v3 - Embedded & Low-Power Enhanced)*

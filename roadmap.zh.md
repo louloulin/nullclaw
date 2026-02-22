@@ -630,15 +630,222 @@ Anthropic、OpenAI、OpenRouter、Gemini、Ollama、Compatible、Claude CLI、Co
 
 ---
 
+## 嵌入式与低功耗特性规划
+
+NullClaw 的核心优势之一是其轻量化设计（678KB 二进制，<2ms 启动）。本节详细规划如何利用这一优势，扩展嵌入式和边缘设备应用场景。
+
+### 目标平台
+
+| 平台 | CPU | 内存 | 存储 | 用例 |
+|------|-----|------|------|------|
+| **Raspberry Pi 5** | ARM Cortex-A76 | 4-8GB | 32GB+ | 边缘网关 |
+| **LicheeRV-Nano** | RISC-V SG2002 | 256MB | 16MB | 超低成本节点 |
+| **ESP32-S3** | Xtensa LX7 | 512KB SRAM | 8MB Flash | 微控制器 |
+| **STM32H7** | ARM Cortex-M7 | 1MB SRAM | 2MB Flash | 工业控制 |
+| **MaixCAM** | RISC-V K210 | 8MB | 16MB | AIoT 设备 |
+
+### 本地 LLM 推理支持
+
+NullClaw 可与轻量级本地推理引擎集成，在边缘设备上运行小型语言模型。
+
+#### 支持的推理框架
+
+| 框架 | 特点 | 适用场景 | 开源地址 |
+|------|------|----------|----------|
+| **llama.cpp** | 纯 C/C++，ARM64 优化好，内存占用低 | 嵌入式设备首选 | [github.com/ggerganov/llama.cpp](https://github.com/ggerganov/llama.cpp) |
+| **Ollama** | 一键拉取运行，用户友好 | 快速原型开发 | [github.com/ollama/ollama](https://github.com/ollama/ollama) |
+| **whisper.cpp** | Whisper C++ 移植，高效语音识别 | 本地 STT | [github.com/ggerganov/whisper.cpp](https://github.com/ggerganov/whisper.cpp) |
+
+#### 推荐模型配置
+
+| 模型 | 参数量 | 量化 | 内存需求 | 适用平台 |
+|------|--------|------|----------|----------|
+| **Qwen2.5-0.5B** | 0.5B | Q4_K_M | ~350MB | Pi 5, RISC-V |
+| **DeepSeek-R1-1.5B** | 1.5B | Q5 | ~1.1GB | Pi 5 (4GB+) |
+| **Phi-3-mini** | 3.8B | Q4 | ~2.3GB | Pi 5 (8GB) |
+| **Whisper-Tiny** | 39M | int8 | ~40MB | 全平台 |
+
+#### 实现架构
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                   本地推理集成架构                           │
+├─────────────────────────────────────────────────────────────┤
+│  NullClaw Core (Zig)                                        │
+│  ├── Provider VTable 接口                                   │
+│  ├── Local Provider (新增)                                  │
+│  │   ├── llama.cpp 绑定                                    │
+│  │   ├── whisper.cpp 绑定                                  │
+│  │   └── Ollama API 客户端                                 │
+│  └── 配置：本地模型路径、量化级别、上下文长度               │
+├─────────────────────────────────────────────────────────────┤
+│  推理引擎层                                                  │
+│  ├── llama.cpp (CPU/GPU/NPU)                               │
+│  ├── whisper.cpp (CPU)                                     │
+│  └── 可选: Ethos-U85 NPU 加速                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### TinyML 语音唤醒方案
+
+针对资源受限的微控制器设备，TinyML 方案可实现超低功耗的常驻语音唤醒。
+
+#### 技术选型
+
+| 方案 | 内存需求 | 模型大小 | 延迟 | 开源参考 |
+|------|----------|----------|------|----------|
+| **TensorFlow Lite Micro** | 10-100KB | 18-50KB | <200ms | [tensorflow/lite-micro](https://github.com/tensorflow/tflite-micro) |
+| **microWakeWord** | <50KB | ~20KB | <100ms | [microWakeWord](https://github.com/kahrendt/microWakeWord) |
+| **Porcupine** | ~100KB | 自定义 | <50ms | [Picovoice/porcupine](https://github.com/Picovoice/porcupine) |
+| **Vosk** | ~50MB | 20-100MB | <500ms | [alphacep/vosk-api](https://github.com/alphacep/vosk-api) |
+
+#### 优化技术
+
+- **8-bit 量化**：模型体积减少 4x，推理速度提升 2-4x
+- **知识蒸馏**：教师-学生模型训练，保持精度
+- **剪枝**：移除不必要权重，减少计算量
+- **CMSIS-NN 加速**：ARM Cortex-M 优化库
+
+#### 级联架构
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                   语音唤醒级联架构                           │
+├─────────────────────────────────────────────────────────────┤
+│  第一级：TinyML 唤醒词检测 (MCU 端)                          │
+│  ├── 模型: DS-CNN / TC-ResNet (26KB)                       │
+│  ├── 功耗: <1mW 待机                                       │
+│  └── 触发后 → 激活第二级                                    │
+├─────────────────────────────────────────────────────────────┤
+│  第二级：Whisper 语音识别 (主机/Gateway)                     │
+│  ├── 模型: Whisper-Tiny/Base                               │
+│  ├── 功耗: ~1-2W (激活时)                                  │
+│  └── 输出: 文本 → Agent 处理                               │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### Zig GUI 框架研究
+
+针对嵌入式和桌面端的原生 GUI 需求，以下是与 Zig 兼容的轻量级 GUI 方案。
+
+#### 即时模式 GUI (Immediate Mode GUI)
+
+| 框架 | 语言 | 依赖 | 特点 | 开源地址 |
+|------|------|------|------|----------|
+| **Nuklear** | ANSI C | 零依赖 | 单头文件，适合嵌入 | [Immediate-Mode-UI/Nuklear](https://github.com/Immediate-Mode-UI/Nuklear) |
+| **Dear ImGui** | C++ | 最小依赖 | 功能丰富，社区活跃 | [ocornut/imgui](https://github.com/ocornut/imgui) |
+| **cimgui** | C | 无 | ImGui 的 C 绑定，便于 Zig 集成 | [cimgui/cimgui](https://github.com/cimgui/cimgui) |
+
+#### Nuklear 集成方案（推荐）
+
+Nuklear 是最适合 Zig 嵌入式项目的 GUI 方案：
+
+- **单头文件**：只需 `nuklear.h`，编译简单
+- **零外部依赖**：不依赖任何第三方库
+- **高度可定制**：渲染后端可插拔（OpenGL、Vulkan、Metal）
+- **内存可控**：可预分配所有内存，无动态分配
+
+```zig
+// Zig 中使用 Nuklear 示例
+const nk = @cImport({
+    @cInclude("nuklear.h");
+});
+
+// 初始化上下文
+var ctx: *nk.nk_context = nk.nk_init(...);
+defer nk.nk_free(ctx);
+
+// 主循环
+while (running) {
+    nk.nk_input_begin(ctx);
+    // 处理输入...
+    nk.nk_input_end(ctx);
+
+    // 构建界面
+    if (nk.nk_begin(ctx, "NullClaw", rect, 0)) {
+        nk.nk_layout_row_static(ctx, 30, 80, 1);
+        if (nk.nk_button_label(ctx, "发送") != 0) {
+            // 处理按钮点击
+        }
+    }
+    nk.nk_end(ctx);
+
+    // 渲染
+    nk.nk_clear(ctx);
+}
+```
+
+#### 保留模式 GUI (Retained Mode GUI)
+
+| 框架 | 语言 | 特点 | 开源地址 |
+|------|------|------|----------|
+| **LVGL** | C | 30+ 控件，MCU 优化，MIT 许可 | [lvgl/lvgl](https://github.com/lvgl/lvgl) |
+| **GuiLite** | C++ | 4000 行代码，全平台 | [idea4good/GuiLite](https://github.com/idea4good/GuiLite) |
+
+#### LVGL 集成方案
+
+LVGL 是嵌入式 GUI 的首选方案，特别适合 STM32/ESP32 等微控制器：
+
+- **最小需求**：32KB RAM、128KB Flash、帧缓冲
+- **丰富控件**：30+ 内置控件（按钮、图表、列表、滑块等）
+- **GPU 加速**：支持 DMA2D 硬件加速
+- **设计工具**：SquareLine Studio 可视化设计器
+
+```
+硬件需求对比:
+┌─────────────────────────────────────────────────────────────┐
+│  配置级别      │ RAM      │ Flash    │ 显示分辨率 │ 帧率   │
+├─────────────────────────────────────────────────────────────┤
+│  最小配置      │ 32KB     │ 128KB    │ 240x240   │ 15fps  │
+│  推荐配置      │ 64KB     │ 256KB    │ 320x240   │ 30fps  │
+│  完整配置      │ 128KB+   │ 512KB+   │ 800x480   │ 60fps  │
+└─────────────────────────────────────────────────────────────┘
+```
+
+#### Zig GUI 生态项目
+
+| 项目 | 类型 | 说明 | 开源地址 |
+|------|------|------|----------|
+| **zig-gamedev** | 游戏引擎 | 包含 GUI 组件，wgpu/DX12 后端 | [zig-gamedev/zig-gamedev](https://github.com/zig-gamedev/zig-gamedev) |
+| **mach** | 游戏引擎 | 图形工具包，跨平台 | [hexops/mach](https://github.com/hexops/mach) |
+| **capy** | 原生 UI | 跨平台桌面 UI 库 | [capy-ui/capy](https://github.com/capy-ui/capy) |
+
+### 嵌入式部署目标
+
+| 阶段 | 目标 | 内存占用 | 启动时间 |
+|------|------|----------|----------|
+| **当前** | 678KB 二进制 | ~1MB RSS | <2ms |
+| **目标 1** | 完整功能 + 本地推理 | ~200MB (含模型) | <5s |
+| **目标 2** | 精简版 + TinyML | ~10MB | <500ms |
+| **目标 3** | MCU 版本 | ~2MB Flash, 256KB RAM | <100ms |
+
+### 嵌入式优先级
+
+| 功能 | 优先级 | 嵌入式适配 | 说明 |
+|------|--------|------------|------|
+| **本地 LLM Provider** | P1 | llama.cpp 绑定 | 支持 Qwen2.5-0.5B 等小模型 |
+| **TinyML 语音唤醒** | P1 | TFLite Micro 集成 | <100KB 模型 |
+| **Nuklear GUI** | P2 | Zig 绑定 | 嵌入式原生界面 |
+| **LVGL 集成** | P2 | C 绑定 | MCU 图形界面 |
+| **低功耗模式** | P2 | 睡眠/唤醒策略 | 电池供电设备 |
+
+---
+
 ## 结论
 
 NullClaw 拥有坚实的架构基础和多领域的领先优势（提供商、渠道、记忆系统、安全）。本路线图专注于在面向用户的功能（WebChat、OAuth、Canvas、语音）上实现对齐，同时保持 NullClaw 的核心优势：最小占用和硬件集成。
+
+**差异化定位：**
+- **vs OpenClaw**：轻量化、嵌入式友好、中国市场
+- **vs PicoClaw**：更丰富的功能、Zig 原生、更强的提供商支持
 
 **下一步行动：**
 1. 开始第一阶段，实现 WebChat
 2. 研究 OAuth 流程需求
 3. 设计 Canvas/A2UI 架构
 4. 建立季度评审机制
+5. 研究本地 LLM Provider 集成（llama.cpp）
+6. 评估 TinyML 语音唤醒方案
 
 ---
 
@@ -695,4 +902,43 @@ NullClaw 拥有坚实的架构基础和多领域的领先优势（提供商、�
 
 ---
 
-*文档版本：2026-02-22 (v2 - UI 功能增强版)*
+## 参考资源
+
+### 开源项目
+
+| 项目 | Stars | 说明 | 链接 |
+|-------|-------|------|------|
+| **Open WebUI** | 104k | LLM Web UI 参考实现 | [open-webui/open-webui](https://github.com/open-webui/open-webui) |
+| **Dify** | 109k | LLM 应用开发平台 | [langgenius/dify](https://github.com/langgenius/dify) |
+| **LobeChat** | 60k+ | Next.js 聊天 UI | [lobehub/lobe-chat](https://github.com/lobehub/lobe-chat) |
+| **Open Canvas** | - | LangChain 官方 Canvas | [langchain-ai/open-canvas](https://github.com/langchain-ai/open-canvas) |
+| **llama.cpp** | 70k+ | 本地 LLM 推理 | [ggerganov/llama.cpp](https://github.com/ggerganov/llama.cpp) |
+| **whisper.cpp** | 35k+ | 本地 STT | [ggerganov/whisper.cpp](https://github.com/ggerganov/whisper.cpp) |
+| **LVGL** | 20k+ | 嵌入式 GUI | [lvgl/lvgl](https://github.com/lvgl/lvgl) |
+| **Nuklear** | 9k+ | 即时模式 GUI | [Immediate-Mode-UI/Nuklear](https://github.com/Immediate-Mode-UI/Nuklear) |
+| **Dear ImGui** | 60k+ | 即时模式 GUI | [ocornut/imgui](https://github.com/ocornut/imgui) |
+| **Chatterbox TTS** | - | 开源 TTS | [resemble-ai/chatterbox](https://github.com/resemble-ai/chatterbox) |
+| **Vosk API** | 8k+ | 离线语音识别 | [alphacep/vosk-api](https://github.com/alphacep/vosk-api) |
+| **TensorFlow Lite Micro** | - | TinyML 框架 | [tensorflow/tflite-micro](https://github.com/tensorflow/tflite-micro) |
+
+### 硬件平台
+
+| 平台 | 架构 | 说明 |
+|------|------|------|
+| **Raspberry Pi 5** | ARM | 边缘 AI 网关 |
+| **LicheeRV-Nano** | RISC-V | 超低成本开发板 |
+| **VisionFive 2** | RISC-V | RISC-V 单板计算机 |
+| **ESP32-S3** | Xtensa | AI 增强微控制器 |
+| **STM32H7** | ARM Cortex-M7 | 工业级 MCU |
+| **MaixCAM** | RISC-V K210 | AIoT 设备 |
+
+### 技术文档
+
+- [TinyML: TensorFlow Lite 在 Arduino 和超低功耗微控制器上部署机器学习](https://www.oreilly.com/library/view/tinyml-ji-yu-tensorflow-lite-zai-arduino/9787111664222/)
+- [LVGL 官方文档](https://docs.lvgl.io)
+- [Nuklear 官方 Wiki](https://github.com/Immediate-Mode-UI/Nuklear/wiki)
+- [Zig 语言指南](https://ziglang.org/documentation/)
+
+---
+
+*文档版本：2026-02-22 (v3 - 嵌入式与低功耗增强版)*
