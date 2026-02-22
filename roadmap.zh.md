@@ -111,6 +111,390 @@
 
 ---
 
+## UI 功能详细规划
+
+本节详细规划 NullClaw 的用户界面生态系统，包括 Web 界面、Canvas 可视化工作空间、语音交互和配套应用。
+
+### 3.1 Canvas/A2UI 可视化工作空间
+
+Canvas 是 AI 驱动的可视化工作空间，允许 Agent 创建和操作可视化内容，提供比纯文本更丰富的交互体验。
+
+#### 架构设计
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                      Canvas 架构                             │
+├─────────────────────────────────────────────────────────────┤
+│  Frontend (React/TypeScript)                                 │
+│  ├── 白板引擎 (基于 Excalidraw/Yjs)                          │
+│  ├── 实时协作层 (WebSocket + CRDT)                           │
+│  ├── 组件库 (文本、形状、图片、代码块)                        │
+│  └── A2UI 协议层 (Agent-to-UI 通信)                          │
+├─────────────────────────────────────────────────────────────┤
+│  Backend (Zig)                                               │
+│  ├── WebSocket 服务器                                        │
+│  ├── 会话管理                                                │
+│  ├── 状态同步 (Yjs 文档)                                     │
+│  └── Agent 工具接口                                          │
+└─────────────────────────────────────────────────────────────┘
+```
+
+#### A2UI 协议定义
+
+```typescript
+// Agent 推送到 Canvas 的操作类型
+interface A2UIMessage {
+  type: 'canvas_push' | 'canvas_reset' | 'canvas_eval' | 'canvas_snapshot';
+  payload: {
+    elements?: CanvasElement[];      // 可视化元素
+    operations?: CanvasOperation[];  // 操作序列
+    code?: string;                   // 可执行代码
+  };
+}
+
+interface CanvasElement {
+  id: string;
+  type: 'text' | 'rectangle' | 'ellipse' | 'line' | 'image' | 'code' | 'embed';
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  content?: string;
+  style?: ElementStyle;
+}
+```
+
+#### 技术选型
+
+| 组件 | 推荐方案 | 开源参考 | 说明 |
+|------|----------|----------|------|
+| **白板引擎** | Excalidraw | [excalidraw](https://github.com/excalidraw/excalidraw) | 72k stars, 手绘风格 |
+| **实时协作** | Yjs + y-websocket | [yjs](https://github.com/yjs/yjs) | CRDT 无冲突同步 |
+| **Canvas 框架** | Konva.js | [konva](https://github.com/konvajs/konva) | 高性能 2D Canvas |
+| **参考实现** | Open Canvas | [open-canvas](https://github.com/langchain-ai/open-canvas) | LangChain 官方 |
+| **桌面集成** | Tauri | [tauri](https://github.com/tauri-apps/tauri) | 85k stars, Rust 跨平台 |
+
+#### 实现路线
+
+| 里程碑 | 功能 | 预估代码量 |
+|--------|------|-----------|
+| **M1: 基础 Canvas** | 白板渲染、基本形状、文本 | ~2000 行 |
+| **M2: Agent 集成** | A2UI 协议、工具接口 | ~1500 行 |
+| **M3: 实时协作** | WebSocket 同步、CRDT | ~1000 行 |
+| **M4: 高级功能** | 代码执行、图片嵌入、导出 | ~1500 行 |
+
+---
+
+### 3.2 WebChat 渠道实现
+
+WebChat 是 NullClaw 的内置 Web 界面，提供浏览器访问能力，无需安装即可使用。
+
+#### 架构设计
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                     WebChat 架构                             │
+├─────────────────────────────────────────────────────────────┤
+│  Frontend                                                    │
+│  ├── React + TypeScript                                     │
+│  ├── 状态管理 (Zustand/Jotai)                               │
+│  ├── UI 组件 (shadcn/ui + Tailwind CSS)                     │
+│  └── WebSocket 客户端                                       │
+├─────────────────────────────────────────────────────────────┤
+│  Backend (Zig)                                               │
+│  ├── HTTP 服务器 (静态文件服务)                              │
+│  ├── WebSocket 端点 (/ws)                                   │
+│  ├── 会话管理                                                │
+│  └── 消息路由 (到 Agent 核心)                                │
+└─────────────────────────────────────────────────────────────┘
+```
+
+#### WebSocket 协议
+
+```typescript
+// 客户端 → 服务端
+interface ClientMessage {
+  type: 'chat' | 'reset' | 'config' | 'tool_result';
+  session_id?: string;
+  content?: string;
+  config?: ConfigUpdate;
+}
+
+// 服务端 → 客户端
+interface ServerMessage {
+  type: 'token' | 'message' | 'tool_call' | 'error' | 'status';
+  session_id: string;
+  content?: string;
+  tool?: ToolInfo;
+}
+```
+
+#### 技术选型
+
+| 组件 | 推荐方案 | 开源参考 | 说明 |
+|------|----------|----------|------|
+| **UI 框架** | React 18 | [lobe-chat](https://github.com/lobehub/lobe-chat) | 60k stars, 美观 UI |
+| **组件库** | shadcn/ui | [shadcn-ui](https://github.com/shadcn-ui/ui) | 78k stars, 高可定制 |
+| **Markdown** | react-markdown + remark | - | 支持 GFM、代码高亮 |
+| **代码高亮** | Shiki / Prism | - | 多语言语法高亮 |
+| **参考实现** | Open WebUI | [open-webui](https://github.com/open-webui/open-webui) | 104k stars, 企业级 |
+
+#### 实现路线
+
+| 里程碑 | 功能 | 预估代码量 |
+|--------|------|-----------|
+| **M1: 基础聊天** | 消息收发、Markdown 渲染 | ~1500 行 |
+| **M2: 会话管理** | 多会话、历史记录、持久化 | ~1000 行 |
+| **M3: 高级功能** | 文件上传、工具调用显示 | ~1000 行 |
+| **M4: 优化** | 响应式设计、深色模式、PWA | ~500 行 |
+
+---
+
+### 3.3 语音功能规划
+
+完整的语音交互能力，包括语音唤醒、语音识别 (STT) 和语音合成 (TTS)。
+
+#### 架构设计
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                     语音交互架构                             │
+├─────────────────────────────────────────────────────────────┤
+│  语音唤醒 (Wake Word)                                        │
+│  ├── 本地检测 (Porcupine/Vosk)                              │
+│  ├── 低功耗监听                                              │
+│  └── 触发激活 → 开始录音                                     │
+├─────────────────────────────────────────────────────────────┤
+│  语音识别 (STT)                                              │
+│  ├── 实时流式 (WhisperLiveKit)                              │
+│  ├── 批量转录 (OpenAI Whisper API)                          │
+│  └── 多语言支持                                              │
+├─────────────────────────────────────────────────────────────┤
+│  语音合成 (TTS)                                              │
+│  ├── 云端 API (ElevenLabs/OpenAI)                           │
+│  ├── 本地引擎 (Chatterbox/Coqui)                            │
+│  └── 声音克隆支持                                            │
+└─────────────────────────────────────────────────────────────┘
+```
+
+#### 技术选型
+
+| 功能 | 推荐方案 | 开源参考 | 说明 |
+|------|----------|----------|------|
+| **语音唤醒** | Porcupine | [porcupine](https://github.com/Picovoice/porcupine) | 跨平台深度学习 |
+| **语音唤醒 (备选)** | Vosk API | [vosk-api](https://github.com/alphacep/vosk-api) | 离线 20+ 语言 |
+| **语音唤醒 (轻量)** | microWakeWord | [microWakeWord](https://github.com/kahrendt/microWakeWord) | TensorFlow 低功耗 |
+| **实时 STT** | WhisperLiveKit | [WhisperLiveKit](https://github.com/pipegal-ai/WhisperLiveKit) | 实时本地转录 |
+| **批量 STT** | OpenAI Whisper | [whisper](https://github.com/openai/whisper) | 5.4x 提速 Turbo |
+| **云端 TTS** | ElevenLabs | - | 70+ 语言，情感建模 |
+| **本地 TTS** | Chatterbox | [chatterbox](https://github.com/resemble-ai/chatterbox) | 匹敌 ElevenLabs |
+| **本地 TTS (备选)** | Coqui TTS | [TTS](https://github.com/coqui-ai/TTS) | 34k stars |
+
+#### 语音唤醒实现细节
+
+```zig
+// 语音唤醒 VTable 接口
+const VoiceWakeVTable = struct {
+    init: *const fn (config: WakeConfig) anyerror!VoiceWake,
+    process: *const fn (self: *VoiceWake, samples: []const i16) anyerror!?WakeResult,
+    deinit: *const fn (self: *VoiceWake) void,
+};
+
+const WakeConfig = struct {
+    wake_words: []const []const u8,  // 唤醒词列表
+    sensitivity: f32,                 // 灵敏度 (0.0-1.0)
+    model_path: ?[]const u8,          // 自定义模型路径
+};
+```
+
+#### 实现路线
+
+| 里程碑 | 功能 | 预估代码量 |
+|--------|------|-----------|
+| **M1: TTS 集成** | ElevenLabs/OpenAI API 集成 | ~500 行 |
+| **M2: STT 集成** | Whisper API 集成 | ~800 行 |
+| **M3: 实时 STT** | WhisperLiveKit 集成 | ~1000 行 |
+| **M4: 语音唤醒** | Porcupine/Vosk 集成 | ~1500 行 |
+| **M5: 本地 TTS** | Chatterbox 集成 | ~800 行 |
+
+---
+
+### 3.4 技能注册中心设计
+
+托管技能发现和分发平台，类似 DockerHub 的技能市场模式。
+
+#### 架构设计
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                   技能注册中心架构                           │
+├─────────────────────────────────────────────────────────────┤
+│  技能仓库 (Registry)                                         │
+│  ├── 技能索引 (SQLite/PostgreSQL)                           │
+│  ├── 版本管理 (Semantic Versioning)                         │
+│  ├── 依赖解析                                                │
+│  └── 安全扫描                                                │
+├─────────────────────────────────────────────────────────────┤
+│  技能元数据                                                   │
+│  ├── SKILL.md (声明式定义)                                  │
+│  ├── 依赖声明                                                │
+│  ├── 权限要求                                                │
+│  └── 兼容性声明                                              │
+├─────────────────────────────────────────────────────────────┤
+│  CLI 命令                                                    │
+│  ├── nullclaw skill search <query>                          │
+│  ├── nullclaw skill install <skill>@<version>               │
+│  ├── nullclaw skill publish                                 │
+│  └── nullclaw skill verify                                  │
+└─────────────────────────────────────────────────────────────┘
+```
+
+#### SKILL.md 规范
+
+```yaml
+# skill.yaml - 技能声明式定义
+name: weather-forecast
+version: 1.2.0
+description: 获取天气和预报信息
+author: nullclaw-community
+
+# 依赖
+dependencies:
+  - http-client >= 1.0.0
+
+# 权限要求
+permissions:
+  - network:outbound
+  - location:read
+
+# 兼容性
+compatibility:
+  nullclaw: ">=0.5.0"
+  channels: [cli, telegram, webchat]
+
+# 入口点
+entry: main.zig
+tools:
+  - get_weather
+  - get_forecast
+```
+
+#### 技术选型
+
+| 组件 | 推荐方案 | 开源参考 | 说明 |
+|------|----------|----------|------|
+| **市场模式** | DockerHub 风格 | - | 镜像仓库架构 |
+| **技能市场** | Skills.sh | [skills.sh](https://skills.sh) | 61,000+ 技能 |
+| **注册中心** | SkillRegistry | [skill-registry](https://github.com/anthropics/skill-registry) | DockerHub 模式 |
+| **版本管理** | SemVer | - | 语义化版本 |
+| **包格式** | .ncs (NullClaw Skill) | - | 压缩技能包 |
+
+#### 实现路线
+
+| 里程碑 | 功能 | 预估代码量 |
+|--------|------|-----------|
+| **M1: 技能格式** | SKILL.md 解析、验证 | ~800 行 |
+| **M2: 本地安装** | 安装、卸载、列表 | ~1000 行 |
+| **M3: 注册中心** | 搜索、下载、发布 | ~2000 行 |
+| **M4: 安全** | 签名验证、沙箱 | ~1500 行 |
+
+---
+
+### 3.5 配套应用架构
+
+跨平台配套应用，提供语音唤醒、系统托盘、设备节点功能。
+
+#### 架构设计
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                   配套应用架构                               │
+├─────────────────────────────────────────────────────────────┤
+│  macOS 菜单栏应用                                            │
+│  ├── 系统托盘图标                                           │
+│  ├── 语音唤醒监听                                           │
+│  ├── 快捷键触发 (全局热键)                                   │
+│  ├── PTT 覆盖层 (Push-to-Talk)                              │
+│  └── 与 Gateway WebSocket 通信                              │
+├─────────────────────────────────────────────────────────────┤
+│  iOS 节点                                                    │
+│  ├── Canvas 渲染                                            │
+│  ├── 语音唤醒 (Siri 捷径)                                   │
+│  ├── 摄像头/照片工具                                        │
+│  ├── 屏幕录制                                               │
+│  └── Bonjour 服务发现                                       │
+├─────────────────────────────────────────────────────────────┤
+│  Android 节点                                                │
+│  ├── Canvas 渲染                                            │
+│  ├── 对话模式 (Talk Mode)                                   │
+│  ├── 摄像头/屏幕工具                                        │
+│  ├── SMS 集成                                               │
+│  └── 后台服务                                               │
+└─────────────────────────────────────────────────────────────┘
+```
+
+#### 技术选型
+
+| 平台 | 推荐方案 | 开源参考 | 说明 |
+|------|----------|----------|------|
+| **macOS** | SwiftUI + Tauri | - | 原生体验 + Web 混合 |
+| **iOS** | SwiftUI | - | 原生开发 |
+| **Android** | Kotlin + Jetpack Compose | - | 现代 Android 开发 |
+| **跨平台 (备选)** | Flutter | - | 一套代码多端运行 |
+| **桌面参考** | AionUi | [AionUi](https://github.com/aion-ui/aion-ui) | 15.2k stars |
+| **桌面参考** | UI-TARS | [UI-TARS](https://github.com/bytedance/UI-TARS) | 字节开源 |
+
+#### 跨平台通信协议
+
+```typescript
+// 节点 → Gateway 通信
+interface NodeMessage {
+  node_id: string;
+  type: 'camera_snap' | 'camera_clip' | 'screen_record' |
+        'location' | 'notification' | 'voice_audio';
+  payload: {
+    data?: string;      // Base64 编码数据
+    mime_type?: string;
+    metadata?: Record<string, any>;
+  };
+  timestamp: number;
+}
+
+// Gateway → 节点命令
+interface GatewayCommand {
+  type: 'start_recording' | 'stop_recording' | 'take_photo' |
+        'get_location' | 'show_notification' | 'canvas_update';
+  params?: Record<string, any>;
+}
+```
+
+#### 实现路线
+
+| 里程碑 | 功能 | 预估工作量 |
+|--------|------|-----------|
+| **M1: macOS 基础** | 菜单栏、WebSocket 连接 | 中型项目 |
+| **M2: macOS 语音** | 语音唤醒、PTT 覆盖 | 中型项目 |
+| **M3: iOS 基础** | Canvas、摄像头、通信 | 大型项目 |
+| **M4: Android 基础** | Canvas、摄像头、通信 | 大型项目 |
+| **M5: 跨平台优化** | 统一协议、性能优化 | 中型项目 |
+
+---
+
+### UI 功能优先级总结
+
+| 功能 | 优先级 | 阶段 | 主要价值 |
+|------|--------|------|----------|
+| **WebChat** | P0 | 第一阶段 | 零门槛访问，最广泛用户覆盖 |
+| **Canvas/A2UI** | P0 | 第一阶段 | 差异化体验，可视化交互 |
+| **TTS 集成** | P1 | 第二阶段 | 无障碍支持，语音反馈 |
+| **STT 集成** | P1 | 第二阶段 | 语音输入，便捷交互 |
+| **语音唤醒** | P1 | 第二阶段 | 免手持体验，智能助手感 |
+| **技能注册中心** | P2 | 第三阶段 | 生态增长，社区贡献 |
+| **macOS 配套应用** | P2 | 第三阶段 | 桌面深度集成 |
+| **iOS/Android 节点** | P2 | 第三阶段 | 移动端能力扩展 |
+
+---
+
 ## 详细差距分析
 
 ### NullClaw 领域
@@ -291,10 +675,10 @@ NullClaw 拥有坚实的架构基础和多领域的领先优势（提供商、�
 | Anthropic Claude | ✅ API | ✅ OAuth |
 | OpenAI GPT | ✅ API | ✅ OAuth |
 | OpenRouter | ✅ | ❌ |
-| Google Gemini | ✅ | ❅ |
-| Ollama | ✅ | ❅ |
-| Claude CLI | ✅ | ❅ |
-| Codex CLI | ✅ | ❅ |
+| Google Gemini | ✅ | ❌ |
+| Ollama | ✅ | ❌ |
+| Claude CLI | ✅ | ❌ |
+| Codex CLI | ✅ | ❌ |
 | OpenAI 兼容 | ✅ | ✅ |
 
 ### 安全特性对比
@@ -304,11 +688,11 @@ NullClaw 拥有坚实的架构基础和多领域的领先优势（提供商、�
 | DM 配对 | ✅ 6位码 | ✅ 6位码 |
 | 白名单 | ✅ | ✅ |
 | 沙箱 | ✅ 多后端 | ✅ Docker |
-| 加密密钥 | ✅ ChaCha20-Poly1305 | ❅ |
-| 审计追踪 | ✅ | ❅ |
-| 安全策略 | ✅ | ❅ |
+| 加密密钥 | ✅ ChaCha20-Poly1305 | ❌ |
+| 审计追踪 | ✅ | ❌ |
+| 安全策略 | ✅ | ❌ |
 | Tailscale | ✅ | ✅ |
 
 ---
 
-*文档版本：2026-02-22*
+*文档版本：2026-02-22 (v2 - UI 功能增强版)*
