@@ -110,10 +110,10 @@ pub fn main() !void {
 }
 
 fn printVersion() void {
+    const stdout = std.fs.File.stdout();
     var buf: [256]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&buf);
-    bw.interface.print("nullclaw {s}\n", .{yc.version.string}) catch return;
-    bw.interface.flush() catch return;
+    const msg = std.fmt.bufPrint(&buf, "nullclaw {s}\n", .{yc.version.string}) catch return;
+    stdout.writeAll(msg) catch return;
 }
 
 // ── Gateway ──────────────────────────────────────────────────────
