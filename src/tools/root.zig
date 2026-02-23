@@ -64,6 +64,7 @@ pub const image = @import("image.zig");
 pub const composio = @import("composio.zig");
 pub const screenshot = @import("screenshot.zig");
 pub const camera = @import("camera.zig");
+pub const screen_record = @import("screen_record.zig");
 pub const browser_open = @import("browser_open.zig");
 pub const hardware_info = @import("hardware_info.zig");
 pub const hardware_memory = @import("hardware_memory.zig");
@@ -247,6 +248,7 @@ pub fn allTools(
         browser_enabled: bool = false,
         screenshot_enabled: bool = false,
         camera_enabled: bool = false,
+        screen_record_enabled: bool = false,
         composio_api_key: ?[]const u8 = null,
         browser_open_domains: ?[]const []const u8 = null,
         hardware_boards: ?[]const []const u8 = null,
@@ -352,6 +354,12 @@ pub fn allTools(
         const camt = try allocator.create(camera.CameraTool);
         camt.* = .{ .workspace_dir = workspace_dir };
         try list.append(allocator, camt.tool());
+    }
+
+    if (opts.screen_record_enabled) {
+        const srt = try allocator.create(screen_record.ScreenRecordTool);
+        srt.* = .{ .workspace_dir = workspace_dir };
+        try list.append(allocator, srt.tool());
     }
 
     if (opts.composio_api_key) |api_key| {

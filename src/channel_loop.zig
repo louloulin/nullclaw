@@ -86,6 +86,7 @@ pub const ChannelRuntime = struct {
             .browser_enabled = config.browser.enabled,
             .screenshot_enabled = true,
             .camera_enabled = true,
+            .screen_record_enabled = true,
             .mcp_tools = mcp_tools,
             .agents = config.agents,
             .fallback_api_key = resolved_key,

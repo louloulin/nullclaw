@@ -147,6 +147,7 @@ const all_integrations_list = [_]IntegrationEntry{
     .{ .name = "Image Gen", .description = "AI image generation", .category = .media_creative, .status = .coming_soon },
     .{ .name = "GIF Search", .description = "Find the perfect GIF", .category = .media_creative, .status = .coming_soon },
     .{ .name = "Screen Capture", .description = "Screenshot & screen control", .category = .media_creative, .status = .available },
+    .{ .name = "Screen Recording", .description = "Video capture of screen", .category = .media_creative, .status = .available },
     .{ .name = "Camera", .description = "Photo/video capture", .category = .media_creative, .status = .available },
     // Social
     .{ .name = "Twitter/X", .description = "Tweet, reply, search", .category = .social, .status = .coming_soon },
