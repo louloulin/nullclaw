@@ -22,9 +22,10 @@ This roadmap identifies gaps between NullClaw and OpenClaw, prioritizing feature
 
 | Feature | Effort | Impact | Description |
 |---------|--------|--------|-------------|
-| WebChat Channel | M | High | Built-in web interface for browser access |
-| OAuth Flow | M | High | Anthropic/OpenAI subscription authentication |
-| Canvas/A2UI | L | High | Agent-driven visual workspace |
+| WebChat Channel | M | High | Built-in web interface for browser access ✅ DONE |
+| Canvas/A2UI | L | High | Agent-driven visual workspace ✅ DONE |
+| OpenAI OAuth | M | High | ChatGPT Plus/Pro subscription authentication |
+| ~~Anthropic OAuth~~ | - | - | ⚠️ **NOT SUPPORTED** - Anthropic restricts OAuth to claude-code-only scope (Jan 2025). Third-party tools cannot use Claude Pro/Max subscriptions. API keys only. |
 
 ### P1 - Should Have
 

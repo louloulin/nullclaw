@@ -47,6 +47,7 @@ pub const cost = @import("cost.zig");
 pub const observability = @import("observability.zig");
 pub const heartbeat = @import("heartbeat.zig");
 pub const runtime = @import("runtime.zig");
+pub const oauth_manager = @import("oauth_manager.zig");
 
 // Phase 4b: MCP (Model Context Protocol)
 pub const mcp = @import("mcp.zig");

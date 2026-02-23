@@ -83,6 +83,7 @@ pub const i2c = @import("i2c.zig");
 pub const spi = @import("spi.zig");
 pub const path_security = @import("path_security.zig");
 pub const process_util = @import("process_util.zig");
+pub const canvas = @import("canvas.zig");
 
 // ── Core types ──────────────────────────────────────────────────────
 
@@ -255,6 +256,8 @@ pub fn allTools(
         allowed_paths: []const []const u8 = &.{},
         tools_config: @import("../config.zig").ToolsConfig = .{},
         policy: ?*const @import("../security/policy.zig").SecurityPolicy = null,
+        /// Event bus for canvas tools (optional, enables canvas_push/canvas_clear)
+        event_bus: ?*@import("../bus.zig").Bus = null,
     },
 ) ![]Tool {
     var list: std.ArrayList(Tool) = .{};
@@ -367,6 +370,17 @@ pub fn allTools(
         const i2ct = try allocator.create(i2c.I2cTool);
         i2ct.* = .{};
         try list.append(allocator, i2ct.tool());
+    }
+
+    // Canvas tools (for A2UI protocol)
+    if (opts.event_bus) |event_bus| {
+        const cpt = try allocator.create(canvas.CanvasTool);
+        cpt.* = .{ .event_bus = event_bus };
+        try list.append(allocator, cpt.tool());
+
+        const cct = try allocator.create(canvas.CanvasClearTool);
+        cct.* = .{ .event_bus = event_bus };
+        try list.append(allocator, cct.tool());
     }
 
     // MCP tools (pre-initialized externally)

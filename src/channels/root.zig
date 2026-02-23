@@ -106,6 +106,7 @@ pub const onebot = @import("onebot.zig");
 pub const qq = @import("qq.zig");
 pub const maixcam = @import("maixcam.zig");
 pub const dispatch = @import("dispatch.zig");
+pub const webchat = @import("webchat.zig");
 
 // ════════════════════════════════════════════════════════════════════════════
 // Utility

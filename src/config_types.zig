@@ -229,6 +229,19 @@ pub const DingTalkConfig = struct {
     allow_from: []const []const u8 = &.{},
 };
 
+pub const WebChatChannelConfig = struct {
+    /// Port to listen on (default 8080).
+    port: u16 = 8080,
+    /// Host to bind to (default 127.0.0.1 for security).
+    host: []const u8 = "127.0.0.1",
+    /// Allowed origins for CORS/WebSocket (empty = allow all).
+    allowed_origins: []const []const u8 = &.{},
+    /// Path to static files directory (default: ./webchat/dist).
+    static_dir: ?[]const u8 = null,
+    /// Enable the channel.
+    enabled: bool = true,
+};
+
 pub const ChannelsConfig = struct {
     cli: bool = true,
     telegram: ?TelegramConfig = null,
@@ -241,6 +254,7 @@ pub const ChannelsConfig = struct {
     irc: ?IrcConfig = null,
     lark: ?LarkConfig = null,
     dingtalk: ?DingTalkConfig = null,
+    webchat: ?WebChatChannelConfig = null,
 };
 
 // ── Memory config ───────────────────────────────────────────────

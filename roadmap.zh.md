@@ -21,9 +21,10 @@
 
 | 功能 | 工作量 | 影响 | 描述 |
 |------|--------|------|------|
-| WebChat 渠道 | 中 | 高 | 内置 Web 界面，支持浏览器访问 |
-| OAuth 认证流程 | 中 | 高 | Anthropic/OpenAI 订阅认证 |
-| Canvas/A2UI | 大 | 高 | AI 驱动的可视化工作空间 |
+| WebChat 渠道 | 中 | 高 | 内置 Web 界面，支持浏览器访问 ✅ 已完成 |
+| Canvas/A2UI | 大 | 高 | AI 驱动的可视化工作空间 ✅ 已完成 |
+| OpenAI OAuth | 中 | 高 | ChatGPT Plus/Pro 订阅认证 |
+| ~~Anthropic OAuth~~ | - | - | ⚠️ **不支持** - Anthropic 自 2025 年 1 月起将 OAuth 限制为 claude-code-only 作用域。第三方工具无法使用 Claude Pro/Max 订阅。仅支持 API Key。 |
 
 ### P1 - 应该实现
 
