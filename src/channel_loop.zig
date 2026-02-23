@@ -87,6 +87,7 @@ pub const ChannelRuntime = struct {
             .screenshot_enabled = true,
             .camera_enabled = true,
             .screen_record_enabled = true,
+            .tts_enabled = true,
             .mcp_tools = mcp_tools,
             .agents = config.agents,
             .fallback_api_key = resolved_key,
