@@ -696,7 +696,7 @@ test "wake_word status action" {
     const parsed = try root.parseTestArgs("{\"action\":\"status\"}");
     defer parsed.deinit();
     const result = try t.execute(std.testing.allocator, parsed.value.object);
-    defer std.testing.allocator.free(result.output);
+    // output is a static string from ToolResult.ok(), don't free it
     try std.testing.expect(result.success);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "running") != null);
 }
@@ -718,6 +718,7 @@ test "wake_word stop action (test mode)" {
     const parsed = try root.parseTestArgs("{\"action\":\"stop\"}");
     defer parsed.deinit();
     const result = try t.execute(std.testing.allocator, parsed.value.object);
+    // output is a static string from ToolResult.ok(), don't free it
     try std.testing.expect(result.success);
 }
 

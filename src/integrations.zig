@@ -141,6 +141,7 @@ const all_integrations_list = [_]IntegrationEntry{
     .{ .name = "File System", .description = "Read/write files", .category = .tools_automation, .status = .active },
     .{ .name = "Cron", .description = "Scheduled tasks", .category = .tools_automation, .status = .available },
     .{ .name = "Voice Wake Word", .description = "Voice wake word detection", .category = .tools_automation, .status = .available },
+    .{ .name = "Talk Mode", .description = "Continuous voice conversation", .category = .tools_automation, .status = .available },
     .{ .name = "Gmail", .description = "Email triggers & send", .category = .tools_automation, .status = .coming_soon },
     .{ .name = "1Password", .description = "Secure credentials", .category = .tools_automation, .status = .coming_soon },
     .{ .name = "Weather", .description = "Forecasts & conditions", .category = .tools_automation, .status = .coming_soon },

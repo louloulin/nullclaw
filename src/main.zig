@@ -797,6 +797,7 @@ fn runChannelStart(allocator: std.mem.Allocator, args: []const []const u8) !void
         .tts_enabled = true,
         .whisper_enabled = true,
         .wake_word_enabled = true,
+        .talk_mode_enabled = true,
         .mcp_tools = mcp_tools,
         .agents = config.agents,
         .fallback_api_key = resolved_api_key,

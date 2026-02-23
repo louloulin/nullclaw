@@ -77,6 +77,7 @@ pub const screen_record = @import("screen_record.zig");
 pub const tts = @import("tts.zig");
 pub const whisper = @import("whisper.zig");
 pub const wake_word = @import("wake_word.zig");
+pub const talk_mode = @import("talk_mode.zig");
 pub const browser_open = @import("browser_open.zig");
 pub const hardware_info = @import("hardware_info.zig");
 pub const hardware_memory = @import("hardware_memory.zig");
@@ -267,6 +268,10 @@ pub fn allTools(
         whisper_api_key: ?[]const u8 = null,
         wake_word_enabled: bool = false,
         wake_word_access_key: ?[]const u8 = null,
+        talk_mode_enabled: bool = false,
+        talk_mode_openai_key: ?[]const u8 = null,
+        talk_mode_elevenlabs_key: ?[]const u8 = null,
+        talk_mode_porcupine_key: ?[]const u8 = null,
         composio_api_key: ?[]const u8 = null,
         browser_open_domains: ?[]const []const u8 = null,
         hardware_boards: ?[]const []const u8 = null,
@@ -396,6 +401,17 @@ pub fn allTools(
         const wwt = try allocator.create(wake_word.WakeWordTool);
         wwt.* = .{ .workspace_dir = workspace_dir, .access_key = opts.wake_word_access_key };
         try list.append(allocator, wwt.tool());
+    }
+
+    if (opts.talk_mode_enabled) {
+        const tmt = try allocator.create(talk_mode.TalkModeTool);
+        tmt.* = .{
+            .workspace_dir = workspace_dir,
+            .openai_api_key = opts.talk_mode_openai_key,
+            .elevenlabs_api_key = opts.talk_mode_elevenlabs_key,
+            .porcupine_access_key = opts.talk_mode_porcupine_key,
+        };
+        try list.append(allocator, tmt.tool());
     }
 
     if (opts.composio_api_key) |api_key| {
