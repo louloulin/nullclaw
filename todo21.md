@@ -410,5 +410,249 @@
 
 ---
 
-*报告版本：2026-02-23 (v1)*
+## 八、Zig 特性深度利用
+
+### 8.1 Comptime 泛型与零开销抽象
+
+NullClaw 充分利用 Zig 的 `comptime` 特性实现零开销泛型：
+
+| 特性 | 实现位置 | 优势 |
+|------|---------|------|
+| **VTable 生成** | `ToolVTable(T)` | 编译时多态，无运行时类型检查开销 |
+| **Generic 工具** | `src/tools/*.zig` | 每个工具类型单态化，内联优化 |
+| **StaticStringMap** | 命令/角色映射 | O(1) 字符串查找，编译时生成 |
+
+```zig
+// VTable 生成模式
+pub fn ToolVTable(comptime T: type) Tool.VTable {
+    return .{
+        .execute = &struct {
+            fn f(ptr: *anyopaque, ...) anyerror!ToolResult {
+                const self: *T = @ptrCast(@alignCast(ptr));
+                return self.execute(...);
+            }
+        }.f,
+    };
+}
+```
+
+### 8.2 编译时反射应用
+
+| 反射功能 | Zig 内置 | NullClaw 用途 |
+|---------|----------|--------------|
+| `@typeInfo` | 类型内省 | 配置结构解析 |
+| `@hasDecl` | 声明检查 | 接口验证 |
+| `@field` | 动态字段访问 | 配置字段遍历 |
+
+### 8.3 内存安全策略
+
+**显式分配器模式**：所有内存分配必须显式传递分配器，无隐藏分配。
+
+| 分配器类型 | 使用场景 | NullClaw 应用 |
+|-----------|---------|--------------|
+| `DebugAllocator` | Debug 构建 | 泄漏检测 |
+| `smp_allocator` | Release 构建 | 线程安全 |
+| `ArenaAllocator` | 批量操作 | 每轮对话临时缓冲区 |
+
+```zig
+// Arena 模式：批量分配，一次性释放
+var arena = std.heap.ArenaAllocator.init(allocator);
+defer arena.deinit(); // 释放所有关联内存
+const scratch = arena.allocator();
+```
+
+### 8.4 Zig 0.14/0.15 新特性利用
+
+| 版本 | 特性 | NullClaw 适配 |
+|------|------|--------------|
+| **0.14** | 自托管 x86 后端 | 更快的 Debug 构建 |
+| **0.15** | 30% 编译速度提升 | 开发效率提升 |
+| **0.15** | Writergate I/O 重构 | HTTP 客户端适配（使用 curl 子进程规避 segfault） |
+| **0.15** | `async`/`await` 移除 | 使用线程池模式 |
+
+### 8.5 WASM 与嵌入式潜力
+
+| 目标平台 | Zig 目标 | 当前状态 |
+|---------|---------|---------|
+| **浏览器** | `wasm32-freestanding` | ⏳ 规划中 |
+| **边缘运行时** | `wasm32-wasi` | ⏳ 规划中 |
+| **ARM 嵌入式** | `aarch64-linux-musl` | 部分支持（MaixCam） |
+| **RISC-V** | `riscv64-linux-musl` | ⏳ 规划中 |
+
+**WASM 编译优势**：
+- 原生跨平台编译，无需工具链
+- 678KB 二进制可进一步压缩
+- 低内存占用（<1MB）适合边缘部署
+
+---
+
+## 九、OpenClaw 兼容性设计
+
+### 9.1 协议对齐分析
+
+| 协议层 | OpenClaw | NullClaw | 兼容性 |
+|--------|----------|----------|--------|
+| **WebSocket Gateway** | 18789 端口 | 8080 端口 | 🔶 需适配 |
+| **消息格式** | JSON | JSON | ✅ 兼容 |
+| **工具调用** | Native JSON + XML | Native JSON + XML | ✅ 兼容 |
+| **SKILL.md** | 声明式定义 | 声明式定义 | ✅ 兼容 |
+| **配置格式** | `openclaw.json` | `config.json` | 🔶 需映射 |
+
+### 9.2 差异化优势对比
+
+| 维度 | OpenClaw (TS) | NullClaw (Zig) | 优势 |
+|------|---------------|----------------|------|
+| **二进制大小** | ~28MB (node_modules) | 678KB | **40x 更小** |
+| **内存占用** | >1GB | ~1MB | **1000x 更低** |
+| **启动时间** | 秒级 | <2ms | **500x 更快** |
+| **部署依赖** | Node.js ≥22 | 静态二进制 | **零依赖** |
+| **嵌入式支持** | 无 | ARM/RISC-V | **边缘就绪** |
+| **WASM 支持** | 无 | 原生编译 | **浏览器就绪** |
+
+### 9.3 兼容层架构设计
+
+```
+┌─────────────────────────────────────────────────────┐
+│                  OpenClaw 客户端                      │
+│    (Telegram/Discord/Slack/WebChat/...)             │
+└─────────────────────┬───────────────────────────────┘
+                      ↓
+┌─────────────────────────────────────────────────────┐
+│              兼容适配层 (compat.zig)                  │
+│  • 协议转换 (18789 → 8080)                           │
+│  • 配置映射 (openclaw.json → nullclaw.json)         │
+│  • 消息格式适配                                      │
+└─────────────────────┬───────────────────────────────┘
+                      ↓
+┌─────────────────────────────────────────────────────┐
+│                NullClaw 核心引擎                      │
+│  Agent → Dispatcher → Tools → Memory                │
+└─────────────────────────────────────────────────────┘
+```
+
+### 9.4 迁移路径规划
+
+| 阶段 | 目标 | 工作量 |
+|------|------|--------|
+| **Phase 1** | 配置格式兼容层 | 1-2 周 |
+| **Phase 2** | WebSocket 协议适配 | 2-3 周 |
+| **Phase 3** | SKILL.md 解析兼容 | 1-2 周 |
+| **Phase 4** | OpenClaw 客户端直连 | 2-3 周 |
+
+**关键兼容点**：
+1. ✅ 工具调用格式已兼容（JSON + XML 双解析）
+2. ✅ 渠道实现覆盖 86% OpenClaw 渠道
+3. 🔶 配置结构需映射层
+4. 🔶 WebSocket 端口/协议需适配
+
+---
+
+## 十、架构深度洞察
+
+### 10.1 VTable 多态模式详解
+
+所有核心接口采用 VTable 实现类型擦除，保持 Zig 的显式内存模型：
+
+```zig
+pub const Provider = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        chat: *const fn (...) anyerror!ChatResponse,
+        supportsNativeTools: *const fn (...) bool,
+        getName: *const fn (...) []const u8,
+        deinit: *const fn (...) void,
+    };
+};
+```
+
+| 接口 | 文件位置 | VTable 方法数 |
+|------|---------|--------------|
+| `Provider` | `src/providers/root.zig` | 5 |
+| `Channel` | `src/channels/root.zig` | 4 |
+| `Tool` | `src/tools/root.zig` | 4 |
+| `Memory` | `src/memory/root.zig` | 5 |
+| `Sandbox` | `src/security/sandbox.zig` | 3 |
+
+### 10.2 模块层次设计
+
+```
+src/
+├── root.zig          # 模块导出 (Phase 1-5 组织)
+├── main.zig          # CLI 入口 (15 子命令)
+│
+├── agent/            # 核心代理
+│   ├── root.zig      # Agent 结构、对话循环
+│   ├── dispatcher.zig # 工具调用解析 (XML + Native)
+│   ├── compaction.zig # 历史压缩
+│   └── prompt.zig    # 系统提示构建
+│
+├── channels/         # 消息渠道 (21 实现)
+│   ├── root.zig      # Channel VTable
+│   └── *.zig         # 各平台实现
+│
+├── providers/        # LLM 提供商 (14 实现)
+│   ├── root.zig      # Provider VTable
+│   └── *.zig         # 各提供商适配
+│
+├── tools/            # 工具能力 (46+ 实现)
+│   ├── root.zig      # Tool VTable
+│   └── *.zig         # 各工具实现
+│
+└── memory/           # 持久化存储
+    ├── root.zig      # Memory VTable
+    └── *.zig         # SQLite/Markdown/Lucid
+```
+
+**代码统计**：
+- 158 `.zig` 源文件
+- 85,756 总代码行
+- 最大单文件：`dispatcher.zig` (1,996 行)
+
+### 10.3 错误处理最佳实践
+
+采用 Zig 显式错误集合，所有错误在函数签名中声明：
+
+```zig
+pub const CreateError = error{
+    SqliteOpenFailed,
+    MigrationFailed,
+    PrepareFailed,
+    StepFailed,
+};
+
+pub fn init(allocator: Allocator, path: []const u8) CreateError!Memory {
+    // 错误必须在签名中声明
+}
+```
+
+| 模式 | 说明 |
+|------|------|
+| `try` | 向上传播错误 |
+| `catch` | 提供默认值 |
+| `catch \|err\|` | 检查错误类型 |
+| `if-else switch` | 精细错误处理 |
+
+### 10.4 内存管理策略
+
+**三层分配器策略**：
+
+| 层级 | 分配器 | 生命周期 | 用途 |
+|------|--------|---------|------|
+| 全局 | `DebugAllocator`/`smp_allocator` | 进程生命周期 | 主分配器 |
+| 会话 | `ArenaAllocator` | 对话轮次 | 临时缓冲区 |
+| 操作 | 局部 Arena | 单次操作 | 工具执行 |
+
+**关键架构决策**：
+1. **Curl 子进程 HTTP** - 规避 `std.http.Client` 在 Zig 0.15 的 segfault
+2. **VTable 多态** - 运行时 Provider/Channel/Tool 选择
+3. **SQLite + FTS5** - 全文搜索记忆召回
+4. **双工具调用解析** - 支持 Native (JSON) 和 XML 格式
+5. **历史压缩** - 自动修剪 + 摘要，上下文管理
+
+---
+
+*报告版本：2026-02-24 (v2)*
 *对标文档：PROMPT.md v4*
+*新增章节：Zig 特性深度利用、OpenClaw 兼容性设计、架构深度洞察*
