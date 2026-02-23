@@ -676,6 +676,7 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16) !void {
                 .http_enabled = cfg.http_request.enabled,
                 .browser_enabled = cfg.browser.enabled,
                 .screenshot_enabled = true,
+                .camera_enabled = true,
                 .agents = cfg.agents,
                 .fallback_api_key = resolved_api_key,
             }) catch &.{};

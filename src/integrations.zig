@@ -79,12 +79,12 @@ const all_integrations_list = [_]IntegrationEntry{
     .{ .name = "Slack", .description = "Workspace apps via Web API", .category = .chat, .status = .available },
     .{ .name = "Webhooks", .description = "HTTP endpoint for triggers", .category = .chat, .status = .available },
     .{ .name = "WhatsApp", .description = "Meta Cloud API via webhook", .category = .chat, .status = .available },
-    .{ .name = "Signal", .description = "Privacy-focused via signal-cli", .category = .chat, .status = .coming_soon },
+    .{ .name = "Signal", .description = "Privacy-focused via signal-cli", .category = .chat, .status = .available },
     .{ .name = "iMessage", .description = "macOS AppleScript bridge", .category = .chat, .status = .available },
     .{ .name = "Microsoft Teams", .description = "Enterprise chat support", .category = .chat, .status = .coming_soon },
     .{ .name = "Matrix", .description = "Matrix protocol (Element)", .category = .chat, .status = .available },
     .{ .name = "Nostr", .description = "Decentralized DMs (NIP-04)", .category = .chat, .status = .coming_soon },
-    .{ .name = "WebChat", .description = "Browser-based chat UI", .category = .chat, .status = .coming_soon },
+    .{ .name = "WebChat", .description = "Browser-based chat UI", .category = .chat, .status = .available },
     .{ .name = "Nextcloud Talk", .description = "Self-hosted Nextcloud chat", .category = .chat, .status = .coming_soon },
     .{ .name = "Zalo", .description = "Zalo Bot API", .category = .chat, .status = .coming_soon },
     .{ .name = "DingTalk", .description = "DingTalk Stream Mode", .category = .chat, .status = .available },
@@ -142,12 +142,12 @@ const all_integrations_list = [_]IntegrationEntry{
     .{ .name = "Gmail", .description = "Email triggers & send", .category = .tools_automation, .status = .coming_soon },
     .{ .name = "1Password", .description = "Secure credentials", .category = .tools_automation, .status = .coming_soon },
     .{ .name = "Weather", .description = "Forecasts & conditions", .category = .tools_automation, .status = .coming_soon },
-    .{ .name = "Canvas", .description = "Visual workspace + A2UI", .category = .tools_automation, .status = .coming_soon },
+    .{ .name = "Canvas", .description = "Visual workspace + A2UI", .category = .tools_automation, .status = .available },
     // Media & Creative
     .{ .name = "Image Gen", .description = "AI image generation", .category = .media_creative, .status = .coming_soon },
     .{ .name = "GIF Search", .description = "Find the perfect GIF", .category = .media_creative, .status = .coming_soon },
-    .{ .name = "Screen Capture", .description = "Screenshot & screen control", .category = .media_creative, .status = .coming_soon },
-    .{ .name = "Camera", .description = "Photo/video capture", .category = .media_creative, .status = .coming_soon },
+    .{ .name = "Screen Capture", .description = "Screenshot & screen control", .category = .media_creative, .status = .available },
+    .{ .name = "Camera", .description = "Photo/video capture", .category = .media_creative, .status = .available },
     // Social
     .{ .name = "Twitter/X", .description = "Tweet, reply, search", .category = .social, .status = .coming_soon },
     .{ .name = "Email", .description = "IMAP/SMTP email channel", .category = .social, .status = .available },
@@ -255,10 +255,6 @@ test "Shell and File System are always active" {
 }
 
 test "coming soon integrations" {
-    const signal = findIntegration("Signal");
-    try std.testing.expect(signal != null);
-    try std.testing.expectEqual(IntegrationStatus.coming_soon, signal.?.status);
-
     const nostr = findIntegration("Nostr");
     try std.testing.expect(nostr != null);
     try std.testing.expectEqual(IntegrationStatus.coming_soon, nostr.?.status);
@@ -270,6 +266,12 @@ test "coming soon integrations" {
     const ha = findIntegration("Home Assistant");
     try std.testing.expect(ha != null);
     try std.testing.expectEqual(IntegrationStatus.coming_soon, ha.?.status);
+}
+
+test "Signal is now available" {
+    const signal = findIntegration("Signal");
+    try std.testing.expect(signal != null);
+    try std.testing.expectEqual(IntegrationStatus.available, signal.?.status);
 }
 
 test "chat category has at least 5 entries" {

@@ -792,6 +792,7 @@ fn runChannelStart(allocator: std.mem.Allocator, args: []const []const u8) !void
         .http_enabled = config.http_request.enabled,
         .browser_enabled = config.browser.enabled,
         .screenshot_enabled = true,
+        .camera_enabled = true,
         .mcp_tools = mcp_tools,
         .agents = config.agents,
         .fallback_api_key = resolved_api_key,

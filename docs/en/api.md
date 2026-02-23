@@ -620,8 +620,48 @@ NullClaw includes comprehensive built-in tools for agent operations.
 | `delegate` | Delegate to sub-agents |
 | `browser` | Browser automation |
 | `screenshot` | Capture screenshots |
+| `camera` | Capture photos from device camera |
 | `image` | Image processing |
 | `schema` | JSON schema validation |
+
+#### Camera Tool
+
+The `camera` tool captures photos from the device camera using platform-native commands.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `filename` | string | No | Output filename (default: `camera.png`) |
+| `device` | string | No | Device path (Linux: `/dev/video0`) |
+| `quality` | string | No | Image quality: `low`, `medium`, `high` |
+
+**Returns:** `[IMAGE:path]` marker for inclusion in responses.
+
+**Platform Support:**
+
+| Platform | Command | Installation |
+|----------|---------|--------------|
+| macOS | `imagesnap` | `brew install imagesnap` |
+| Linux | `fswebcam` | `apt install fswebcam` |
+| Linux (fallback) | `ffmpeg` | `apt install ffmpeg` |
+
+**Example Usage:**
+
+```json
+{
+  "name": "camera",
+  "arguments": {
+    "filename": "photo.png",
+    "quality": "high"
+  }
+}
+```
+
+**Response:**
+```
+[IMAGE:/workspace/photo.png]
+```
 
 ## Tool VTable Interface
 

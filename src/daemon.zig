@@ -15,6 +15,7 @@ const bus_mod = @import("bus.zig");
 const dispatch = @import("channels/dispatch.zig");
 const channel_loop = @import("channel_loop.zig");
 const telegram = @import("channels/telegram.zig");
+const signal = @import("channels/signal.zig");
 
 const log = std.log.scoped(.daemon);
 
@@ -123,7 +124,8 @@ pub fn hasSupervisedChannels(config: *const Config) bool {
         config.channels.slack != null or
         config.channels.imessage != null or
         config.channels.matrix != null or
-        config.channels.whatsapp != null;
+        config.channels.whatsapp != null or
+        config.channels.signal != null;
 }
 
 /// Shutdown signal — set to true to stop the daemon.
@@ -213,6 +215,7 @@ fn channelSupervisorThread(
     state: *DaemonState,
     channel_registry: *dispatch.ChannelRegistry,
     channel_rt: ?*channel_loop.ChannelRuntime,
+    event_bus: *bus_mod.Bus,
 ) void {
     state.markRunning("channels");
     health.markComponentOk("channels");
@@ -263,6 +266,49 @@ fn channelSupervisorThread(
         }
     }
 
+    // ── Signal supervision ──
+    var signal_channel: ?*signal.SignalChannel = null;
+    var signal_supervised: ?dispatch.SupervisedChannel = null;
+
+    if (config.channels.signal) |sig_config| {
+        // Convert config_types.SignalConfig to signal.SignalChannelConfig
+        const channel_config = signal.SignalChannelConfig{
+            .phone_number = sig_config.phone_number,
+            .api_url = sig_config.api_url,
+            .allowed = sig_config.allow_from,
+            .poll_interval_secs = sig_config.poll_interval_secs,
+            .max_messages_per_poll = sig_config.max_messages_per_poll,
+        };
+
+        const sc = allocator.create(signal.SignalChannel) catch {
+            state.markError("channels", "failed to alloc signal channel");
+            health.markComponentError("channels", "alloc failed");
+            return;
+        };
+        sc.* = signal.SignalChannel.init(allocator, channel_config, event_bus);
+        signal_channel = sc;
+
+        // Register in channel registry for outbound dispatch
+        channel_registry.register(sc.channel()) catch |err| {
+            log.warn("Failed to register signal in channel registry: {}", .{err});
+        };
+
+        // SupervisedChannel wrapper
+        signal_supervised = dispatch.spawnSupervisedChannel(sc.channel(), 5);
+
+        // Start the channel (spawns internal polling thread)
+        sc.channel().start() catch |err| {
+            log.err("Failed to start Signal channel: {}", .{err});
+            state.markError("channels", "signal start failed");
+            health.markComponentError("signal", @errorName(err));
+        };
+
+        if (sc.healthCheck()) {
+            log.info("Signal channel started for {s}", .{sig_config.phone_number});
+            health.markComponentOk("signal");
+        }
+    }
+
     defer {
         // Shutdown: signal polling thread to stop and join
         if (tg_loop_state) |ls| {
@@ -271,6 +317,13 @@ fn channelSupervisorThread(
             allocator.destroy(ls);
         }
         if (tg_health_channel) |hc| allocator.destroy(hc);
+
+        // Shutdown Signal channel
+        if (signal_channel) |sc| {
+            sc.channel().stop();
+            sc.deinit();
+            allocator.destroy(sc);
+        }
     }
 
     // ── Monitoring loop ──
@@ -331,7 +384,48 @@ fn channelSupervisorThread(
             }
         } else {
             // No telegram configured — just report ok
-            health.markComponentOk("channels");
+            health.markComponentOk("telegram");
+        }
+
+        // ── Signal health monitoring ──
+        if (signal_channel) |sc| {
+            if (sc.healthCheck()) {
+                health.markComponentOk("signal");
+                if (signal_supervised) |*s| {
+                    if (s.state != .running) s.recordSuccess();
+                }
+            } else {
+                log.warn("Signal health check failed", .{});
+                health.markComponentError("signal", "health check failed");
+
+                if (signal_supervised) |*s| {
+                    s.recordFailure();
+
+                    if (s.shouldRestart()) {
+                        log.info("Restarting Signal channel (attempt {d})", .{s.restart_count});
+                        state.markError("channels", "signal health check failed");
+
+                        // Stop and restart
+                        sc.channel().stop();
+                        std.Thread.sleep(s.currentBackoffMs() * std.time.ns_per_ms);
+
+                        sc.channel().start() catch |err| {
+                            log.err("Failed to restart Signal channel: {}", .{err});
+                        };
+
+                        if (sc.healthCheck()) {
+                            s.recordSuccess();
+                            state.markRunning("channels");
+                            health.markComponentOk("signal");
+                        }
+                    } else if (s.state == .gave_up) {
+                        state.markError("channels", "signal gave up after max restarts");
+                        health.markComponentError("signal", "gave up after max restarts");
+                    }
+                }
+            }
+        } else {
+            health.markComponentOk("signal");
         }
     }
 }
@@ -450,7 +544,7 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     var chan_thread: ?std.Thread = null;
     if (hasSupervisedChannels(config)) {
         if (std.Thread.spawn(.{ .stack_size = 256 * 1024 }, channelSupervisorThread, .{
-            allocator, config, &state, &channel_registry, channel_rt,
+            allocator, config, &state, &channel_registry, channel_rt, &event_bus,
         })) |thread| {
             chan_thread = thread;
         } else |err| {
@@ -596,8 +690,11 @@ test "channelSupervisorThread respects shutdown" {
     var channel_registry = dispatch.ChannelRegistry.init(std.testing.allocator);
     defer channel_registry.deinit();
 
+    var event_bus = bus_mod.Bus.init();
+    defer event_bus.close();
+
     const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, channelSupervisorThread, .{
-        std.testing.allocator, &config, &state, &channel_registry, null,
+        std.testing.allocator, &config, &state, &channel_registry, null, &event_bus,
     });
     thread.join();
 

@@ -31,6 +31,8 @@ NullClaw supports 15+ channels through a vtable-based polymorphic interface. All
 | **OneBot** | `onebot` | HTTP/WebSocket | QQ bot protocol |
 | **QQ** | `qq` | HTTP API | Chinese messaging |
 | **MaixCam** | `maixcam` | HTTP callback | IoT device integration |
+| **WebChat** | `webchat` | WebSocket | Browser-based web interface |
+| **Signal** | `signal` | REST API polling | Privacy-first messaging |
 
 ## Configuration
 
@@ -343,6 +345,93 @@ The default value (37377) includes:
 | `client_id` | string | required | DingTalk app client ID |
 | `client_secret` | string | required | DingTalk app secret |
 | `allow_from` | []string | `[]` | Allowed user IDs |
+
+### WebChat
+
+WebChat provides a browser-based interface for interacting with NullClaw through WebSocket.
+
+```json
+{
+  "channels": {
+    "webchat": {
+      "port": 8080,
+      "host": "127.0.0.1",
+      "allowed": ["*"]
+    }
+  }
+}
+```
+
+**Configuration Options:**
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `port` | u16 | `8080` | WebSocket server port |
+| `host` | string | `"127.0.0.1"` | Bind address |
+| `allowed` | []string | `[]` | Allowed session IDs |
+
+**Features:**
+
+- Real-time WebSocket communication
+- Session-based conversation management
+- Streaming token output
+- Markdown rendering with GFM support
+- Dark theme UI
+
+### Signal
+
+Signal channel provides privacy-first messaging through the `signal-cli-rest-api` Docker container.
+
+```json
+{
+  "channels": {
+    "signal": {
+      "phone_number": "+15551234567",
+      "api_url": "http://localhost:8080",
+      "allowed": ["*"],
+      "poll_interval_secs": 5,
+      "max_messages_per_poll": 10
+    }
+  }
+}
+```
+
+**Configuration Options:**
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `phone_number` | string | required | Signal phone number (international format) |
+| `api_url` | string | `"http://localhost:8080"` | signal-cli-rest-api base URL |
+| `allowed` | []string | `[]` | Allowed sender phone numbers |
+| `poll_interval_secs` | u64 | `5` | Polling interval in seconds |
+| `max_messages_per_poll` | usize | `10` | Max messages per poll |
+
+**Prerequisites:**
+
+1. Run the signal-cli-rest-api Docker container:
+   ```bash
+   docker run -d --name signal-api \
+     -p 8080:8080 \
+     -v $HOME/.signal-cli:/home/node/.local/share/signal-cli \
+     bbernhard/signal-cli-rest-api
+   ```
+
+2. Register or link your Signal number:
+   ```bash
+   # Link an existing device
+   curl -X POST http://localhost:8080/v1/qrcodelink?number=+15551234567
+
+   # Or register a new number
+   curl -X POST http://localhost:8080/v1/register/+15551234567
+   ```
+
+**API Endpoints Used:**
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/v2/send` | POST | Send message to recipient |
+| `/v1/receive/{number}` | GET | Poll for incoming messages |
+| `/v1/about` | GET | Health check |
 
 ## Permission System
 

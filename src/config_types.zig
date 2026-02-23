@@ -242,6 +242,19 @@ pub const WebChatChannelConfig = struct {
     enabled: bool = true,
 };
 
+pub const SignalConfig = struct {
+    /// Signal phone number in international format (e.g., "+15551234567")
+    phone_number: []const u8,
+    /// signal-cli-rest-api base URL (default: "http://localhost:8080")
+    api_url: []const u8 = "http://localhost:8080",
+    /// Allowed senders (supports "*" wildcard)
+    allow_from: []const []const u8 = &.{},
+    /// Polling interval in seconds (default: 5)
+    poll_interval_secs: u64 = 5,
+    /// Maximum messages to fetch per poll (default: 10)
+    max_messages_per_poll: usize = 10,
+};
+
 pub const ChannelsConfig = struct {
     cli: bool = true,
     telegram: ?TelegramConfig = null,
@@ -255,6 +268,7 @@ pub const ChannelsConfig = struct {
     lark: ?LarkConfig = null,
     dingtalk: ?DingTalkConfig = null,
     webchat: ?WebChatChannelConfig = null,
+    signal: ?SignalConfig = null,
 };
 
 // ── Memory config ───────────────────────────────────────────────

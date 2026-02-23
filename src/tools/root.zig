@@ -63,6 +63,7 @@ pub const browser = @import("browser.zig");
 pub const image = @import("image.zig");
 pub const composio = @import("composio.zig");
 pub const screenshot = @import("screenshot.zig");
+pub const camera = @import("camera.zig");
 pub const browser_open = @import("browser_open.zig");
 pub const hardware_info = @import("hardware_info.zig");
 pub const hardware_memory = @import("hardware_memory.zig");
@@ -245,6 +246,7 @@ pub fn allTools(
         http_enabled: bool = false,
         browser_enabled: bool = false,
         screenshot_enabled: bool = false,
+        camera_enabled: bool = false,
         composio_api_key: ?[]const u8 = null,
         browser_open_domains: ?[]const []const u8 = null,
         hardware_boards: ?[]const []const u8 = null,
@@ -344,6 +346,12 @@ pub fn allTools(
         const sst = try allocator.create(screenshot.ScreenshotTool);
         sst.* = .{ .workspace_dir = workspace_dir };
         try list.append(allocator, sst.tool());
+    }
+
+    if (opts.camera_enabled) {
+        const camt = try allocator.create(camera.CameraTool);
+        camt.* = .{ .workspace_dir = workspace_dir };
+        try list.append(allocator, camt.tool());
     }
 
     if (opts.composio_api_key) |api_key| {
