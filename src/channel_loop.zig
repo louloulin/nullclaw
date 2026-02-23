@@ -90,6 +90,7 @@ pub const ChannelRuntime = struct {
             .tts_enabled = true,
             .whisper_enabled = true,
             .wake_word_enabled = true,
+            .tailscale_enabled = true,
             .mcp_tools = mcp_tools,
             .agents = config.agents,
             .fallback_api_key = resolved_key,

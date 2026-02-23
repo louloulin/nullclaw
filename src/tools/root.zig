@@ -99,6 +99,7 @@ pub const spi = @import("spi.zig");
 pub const path_security = @import("path_security.zig");
 pub const process_util = @import("process_util.zig");
 pub const canvas = @import("canvas.zig");
+pub const tailscale = @import("tailscale.zig");
 
 // ── Core types ──────────────────────────────────────────────────────
 
@@ -285,6 +286,8 @@ pub fn allTools(
         policy: ?*const @import("../security/policy.zig").SecurityPolicy = null,
         /// Event bus for canvas tools (optional, enables canvas_push/canvas_clear)
         event_bus: ?*@import("../bus.zig").Bus = null,
+        /// Enable Tailscale serve/funnel tools
+        tailscale_enabled: bool = false,
     },
 ) ![]Tool {
     var list: std.ArrayList(Tool) = .{};
@@ -449,6 +452,13 @@ pub fn allTools(
         const cct = try allocator.create(canvas.CanvasClearTool);
         cct.* = .{ .event_bus = event_bus };
         try list.append(allocator, cct.tool());
+    }
+
+    // Tailscale tunnel tools
+    if (opts.tailscale_enabled) {
+        const tst = try allocator.create(tailscale.TailscaleTool);
+        tst.* = .{ .workspace_dir = workspace_dir };
+        try list.append(allocator, tst.tool());
     }
 
     // MCP tools (pre-initialized externally)

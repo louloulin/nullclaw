@@ -146,6 +146,7 @@ const all_integrations_list = [_]IntegrationEntry{
     .{ .name = "1Password", .description = "Secure credentials", .category = .tools_automation, .status = .coming_soon },
     .{ .name = "Weather", .description = "Forecasts & conditions", .category = .tools_automation, .status = .coming_soon },
     .{ .name = "Canvas", .description = "Visual workspace + A2UI", .category = .tools_automation, .status = .available },
+    .{ .name = "Tailscale", .description = "Serve/funnel tunnels", .category = .tools_automation, .status = .available },
     // Media & Creative
     .{ .name = "Image Gen", .description = "AI image generation", .category = .media_creative, .status = .coming_soon },
     .{ .name = "GIF Search", .description = "Find the perfect GIF", .category = .media_creative, .status = .coming_soon },
