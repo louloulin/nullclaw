@@ -129,6 +129,7 @@ const all_integrations_list = [_]IntegrationEntry{
     .{ .name = "Spotify", .description = "Music playback control", .category = .music_audio, .status = .coming_soon },
     .{ .name = "Sonos", .description = "Multi-room audio", .category = .music_audio, .status = .coming_soon },
     .{ .name = "Shazam", .description = "Song recognition", .category = .music_audio, .status = .coming_soon },
+    .{ .name = "TTS", .description = "Text-to-speech via ElevenLabs", .category = .music_audio, .status = .available },
     // Smart Home
     .{ .name = "Home Assistant", .description = "Home automation hub", .category = .smart_home, .status = .coming_soon },
     .{ .name = "Philips Hue", .description = "Smart lighting", .category = .smart_home, .status = .coming_soon },

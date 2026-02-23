@@ -37,6 +37,15 @@ pub fn getInt(args: JsonObjectMap, key: []const u8) ?i64 {
     };
 }
 
+pub fn getFloat(args: JsonObjectMap, key: []const u8) ?f64 {
+    const val = args.get(key) orelse return null;
+    return switch (val) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
+}
+
 pub fn getValue(args: JsonObjectMap, key: []const u8) ?JsonValue {
     return args.get(key);
 }
@@ -65,6 +74,7 @@ pub const composio = @import("composio.zig");
 pub const screenshot = @import("screenshot.zig");
 pub const camera = @import("camera.zig");
 pub const screen_record = @import("screen_record.zig");
+pub const tts = @import("tts.zig");
 pub const browser_open = @import("browser_open.zig");
 pub const hardware_info = @import("hardware_info.zig");
 pub const hardware_memory = @import("hardware_memory.zig");
@@ -249,6 +259,8 @@ pub fn allTools(
         screenshot_enabled: bool = false,
         camera_enabled: bool = false,
         screen_record_enabled: bool = false,
+        tts_enabled: bool = false,
+        tts_api_key: ?[]const u8 = null,
         composio_api_key: ?[]const u8 = null,
         browser_open_domains: ?[]const []const u8 = null,
         hardware_boards: ?[]const []const u8 = null,
@@ -360,6 +372,12 @@ pub fn allTools(
         const srt = try allocator.create(screen_record.ScreenRecordTool);
         srt.* = .{ .workspace_dir = workspace_dir };
         try list.append(allocator, srt.tool());
+    }
+
+    if (opts.tts_enabled) {
+        const ttst = try allocator.create(tts.TtsTool);
+        ttst.* = .{ .workspace_dir = workspace_dir, .api_key = opts.tts_api_key };
+        try list.append(allocator, ttst.tool());
     }
 
     if (opts.composio_api_key) |api_key| {
@@ -511,6 +529,21 @@ test "getInt extracts integer values" {
     try std.testing.expectEqual(@as(?i64, 42), getInt(parsed.value.object, "n"));
     try std.testing.expectEqual(@as(?i64, -5), getInt(parsed.value.object, "neg"));
     try std.testing.expect(getInt(parsed.value.object, "missing") == null);
+}
+
+test "getFloat extracts float values" {
+    const parsed = try parseTestArgs("{\"x\":3.14,\"y\":0.5,\"z\":-2.5}");
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(?f64, 3.14), getFloat(parsed.value.object, "x"));
+    try std.testing.expectEqual(@as(?f64, 0.5), getFloat(parsed.value.object, "y"));
+    try std.testing.expectEqual(@as(?f64, -2.5), getFloat(parsed.value.object, "z"));
+    try std.testing.expect(getFloat(parsed.value.object, "missing") == null);
+}
+
+test "getFloat converts integer to float" {
+    const parsed = try parseTestArgs("{\"int_val\":42}");
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(?f64, 42.0), getFloat(parsed.value.object, "int_val"));
 }
 
 test "tool result ok" {
