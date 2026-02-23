@@ -109,6 +109,8 @@ pub const dispatch = @import("dispatch.zig");
 pub const webchat = @import("webchat.zig");
 pub const signal = @import("signal.zig");
 pub const google_chat = @import("google_chat.zig");
+pub const teams = @import("teams.zig");
+pub const gmail = @import("gmail.zig");
 
 // ════════════════════════════════════════════════════════════════════════════
 // Utility

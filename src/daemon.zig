@@ -16,6 +16,7 @@ const dispatch = @import("channels/dispatch.zig");
 const channel_loop = @import("channel_loop.zig");
 const telegram = @import("channels/telegram.zig");
 const signal = @import("channels/signal.zig");
+const gmail = @import("channels/gmail.zig");
 
 const log = std.log.scoped(.daemon);
 
@@ -125,7 +126,8 @@ pub fn hasSupervisedChannels(config: *const Config) bool {
         config.channels.imessage != null or
         config.channels.matrix != null or
         config.channels.whatsapp != null or
-        config.channels.signal != null;
+        config.channels.signal != null or
+        config.channels.gmail != null;
 }
 
 /// Shutdown signal — set to true to stop the daemon.
@@ -309,6 +311,52 @@ fn channelSupervisorThread(
         }
     }
 
+    // ── Gmail supervision ──
+    var gmail_channel: ?*gmail.GmailChannel = null;
+    var gmail_supervised: ?dispatch.SupervisedChannel = null;
+
+    if (config.channels.gmail) |gmail_config| {
+        // Convert config_types.GmailConfig to gmail.GmailChannelConfig
+        const channel_config = gmail.GmailChannelConfig{
+            .service_account_json = gmail_config.service_account_json,
+            .project_id = gmail_config.project_id,
+            .subscription_id = gmail_config.subscription_id,
+            .user_email = gmail_config.user_email,
+            .allowed = gmail_config.allow_from,
+            .poll_interval_secs = gmail_config.poll_interval_secs,
+            .max_messages_per_poll = gmail_config.max_messages_per_poll,
+            .labels = gmail_config.labels,
+        };
+
+        const gc = allocator.create(gmail.GmailChannel) catch {
+            state.markError("channels", "failed to alloc gmail channel");
+            health.markComponentError("channels", "alloc failed");
+            return;
+        };
+        gc.* = gmail.GmailChannel.init(allocator, channel_config, event_bus);
+        gmail_channel = gc;
+
+        // Register in channel registry for outbound dispatch
+        channel_registry.register(gc.channel()) catch |err| {
+            log.warn("Failed to register gmail in channel registry: {}", .{err});
+        };
+
+        // SupervisedChannel wrapper
+        gmail_supervised = dispatch.spawnSupervisedChannel(gc.channel(), 5);
+
+        // Start the channel (spawns internal polling thread)
+        gc.channel().start() catch |err| {
+            log.err("Failed to start Gmail channel: {}", .{err});
+            state.markError("channels", "gmail start failed");
+            health.markComponentError("gmail", @errorName(err));
+        };
+
+        if (gc.healthCheck()) {
+            log.info("Gmail channel started for project {s}", .{gmail_config.project_id});
+            health.markComponentOk("gmail");
+        }
+    }
+
     defer {
         // Shutdown: signal polling thread to stop and join
         if (tg_loop_state) |ls| {
@@ -323,6 +371,13 @@ fn channelSupervisorThread(
             sc.channel().stop();
             sc.deinit();
             allocator.destroy(sc);
+        }
+
+        // Shutdown Gmail channel
+        if (gmail_channel) |gc| {
+            gc.channel().stop();
+            gc.deinit();
+            allocator.destroy(gc);
         }
     }
 
@@ -426,6 +481,47 @@ fn channelSupervisorThread(
             }
         } else {
             health.markComponentOk("signal");
+        }
+
+        // ── Gmail health monitoring ──
+        if (gmail_channel) |gc| {
+            if (gc.healthCheck()) {
+                health.markComponentOk("gmail");
+                if (gmail_supervised) |*s| {
+                    if (s.state != .running) s.recordSuccess();
+                }
+            } else {
+                log.warn("Gmail health check failed", .{});
+                health.markComponentError("gmail", "health check failed");
+
+                if (gmail_supervised) |*s| {
+                    s.recordFailure();
+
+                    if (s.shouldRestart()) {
+                        log.info("Restarting Gmail channel (attempt {d})", .{s.restart_count});
+                        state.markError("channels", "gmail health check failed");
+
+                        // Stop and restart
+                        gc.channel().stop();
+                        std.Thread.sleep(s.currentBackoffMs() * std.time.ns_per_ms);
+
+                        gc.channel().start() catch |err| {
+                            log.err("Failed to restart Gmail channel: {}", .{err});
+                        };
+
+                        if (gc.healthCheck()) {
+                            s.recordSuccess();
+                            state.markRunning("channels");
+                            health.markComponentOk("gmail");
+                        }
+                    } else if (s.state == .gave_up) {
+                        state.markError("channels", "gmail gave up after max restarts");
+                        health.markComponentError("gmail", "gave up after max restarts");
+                    }
+                }
+            }
+        } else {
+            health.markComponentOk("gmail");
         }
     }
 }

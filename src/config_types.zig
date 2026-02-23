@@ -270,6 +270,42 @@ pub const GoogleChatConfig = struct {
     max_messages_per_poll: usize = 10,
 };
 
+pub const TeamsConfig = struct {
+    /// Azure AD tenant ID
+    tenant_id: []const u8,
+    /// Azure AD app (client) ID
+    client_id: []const u8,
+    /// Client secret (or path starting with / for file, or env:VAR_NAME for env var)
+    client_secret: []const u8,
+    /// Allowed senders (supports "*" wildcard)
+    allow_from: []const []const u8 = &.{},
+    /// Polling interval in seconds (default: 5)
+    poll_interval_secs: u64 = 5,
+    /// Maximum messages to fetch per poll (default: 10)
+    max_messages_per_poll: usize = 10,
+    /// Chat IDs to monitor (optional - if empty, monitors all accessible chats)
+    chat_ids: []const []const u8 = &.{},
+};
+
+pub const GmailConfig = struct {
+    /// Path to service account JSON file
+    service_account_json: []const u8,
+    /// GCP project ID
+    project_id: []const u8,
+    /// Pub/Sub subscription ID for receiving notifications
+    subscription_id: []const u8,
+    /// User email for domain-wide delegation (optional, uses "me" if not set)
+    user_email: ?[]const u8 = null,
+    /// Allowed senders (supports "*" wildcard)
+    allow_from: []const []const u8 = &.{},
+    /// Polling interval in seconds (default: 10)
+    poll_interval_secs: u64 = 10,
+    /// Maximum messages to fetch per poll (default: 10)
+    max_messages_per_poll: usize = 10,
+    /// Only monitor these labels (empty = INBOX only)
+    labels: []const []const u8 = &.{},
+};
+
 pub const ChannelsConfig = struct {
     cli: bool = true,
     telegram: ?TelegramConfig = null,
@@ -285,6 +321,8 @@ pub const ChannelsConfig = struct {
     webchat: ?WebChatChannelConfig = null,
     signal: ?SignalConfig = null,
     google_chat: ?GoogleChatConfig = null,
+    teams: ?TeamsConfig = null,
+    gmail: ?GmailConfig = null,
 };
 
 // ── Memory config ───────────────────────────────────────────────
