@@ -255,6 +255,21 @@ pub const SignalConfig = struct {
     max_messages_per_poll: usize = 10,
 };
 
+pub const GoogleChatConfig = struct {
+    /// Path to service account JSON file
+    service_account_json: []const u8,
+    /// GCP project ID
+    project_id: []const u8,
+    /// Pub/Sub subscription ID for receiving messages
+    subscription_id: []const u8,
+    /// Allowed senders (supports "*" wildcard)
+    allow_from: []const []const u8 = &.{},
+    /// Polling interval in seconds (default: 5)
+    poll_interval_secs: u64 = 5,
+    /// Maximum messages to fetch per poll (default: 10)
+    max_messages_per_poll: usize = 10,
+};
+
 pub const ChannelsConfig = struct {
     cli: bool = true,
     telegram: ?TelegramConfig = null,
@@ -269,6 +284,7 @@ pub const ChannelsConfig = struct {
     dingtalk: ?DingTalkConfig = null,
     webchat: ?WebChatChannelConfig = null,
     signal: ?SignalConfig = null,
+    google_chat: ?GoogleChatConfig = null,
 };
 
 // ── Memory config ───────────────────────────────────────────────
