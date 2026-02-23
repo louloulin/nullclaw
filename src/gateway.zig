@@ -679,6 +679,8 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16) !void {
                 .camera_enabled = true,
                 .screen_record_enabled = true,
                 .tts_enabled = true,
+                .whisper_enabled = true,
+                .wake_word_enabled = true,
                 .agents = cfg.agents,
                 .fallback_api_key = resolved_api_key,
             }) catch &.{};

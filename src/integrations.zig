@@ -130,6 +130,7 @@ const all_integrations_list = [_]IntegrationEntry{
     .{ .name = "Sonos", .description = "Multi-room audio", .category = .music_audio, .status = .coming_soon },
     .{ .name = "Shazam", .description = "Song recognition", .category = .music_audio, .status = .coming_soon },
     .{ .name = "TTS", .description = "Text-to-speech via ElevenLabs", .category = .music_audio, .status = .available },
+    .{ .name = "Whisper", .description = "Speech-to-text via OpenAI", .category = .music_audio, .status = .available },
     // Smart Home
     .{ .name = "Home Assistant", .description = "Home automation hub", .category = .smart_home, .status = .coming_soon },
     .{ .name = "Philips Hue", .description = "Smart lighting", .category = .smart_home, .status = .coming_soon },
@@ -139,7 +140,7 @@ const all_integrations_list = [_]IntegrationEntry{
     .{ .name = "Shell", .description = "Terminal command execution", .category = .tools_automation, .status = .active },
     .{ .name = "File System", .description = "Read/write files", .category = .tools_automation, .status = .active },
     .{ .name = "Cron", .description = "Scheduled tasks", .category = .tools_automation, .status = .available },
-    .{ .name = "Voice", .description = "Voice wake + talk mode", .category = .tools_automation, .status = .coming_soon },
+    .{ .name = "Voice Wake Word", .description = "Voice wake word detection", .category = .tools_automation, .status = .available },
     .{ .name = "Gmail", .description = "Email triggers & send", .category = .tools_automation, .status = .coming_soon },
     .{ .name = "1Password", .description = "Secure credentials", .category = .tools_automation, .status = .coming_soon },
     .{ .name = "Weather", .description = "Forecasts & conditions", .category = .tools_automation, .status = .coming_soon },

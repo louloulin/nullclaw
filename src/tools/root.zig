@@ -75,6 +75,8 @@ pub const screenshot = @import("screenshot.zig");
 pub const camera = @import("camera.zig");
 pub const screen_record = @import("screen_record.zig");
 pub const tts = @import("tts.zig");
+pub const whisper = @import("whisper.zig");
+pub const wake_word = @import("wake_word.zig");
 pub const browser_open = @import("browser_open.zig");
 pub const hardware_info = @import("hardware_info.zig");
 pub const hardware_memory = @import("hardware_memory.zig");
@@ -261,6 +263,10 @@ pub fn allTools(
         screen_record_enabled: bool = false,
         tts_enabled: bool = false,
         tts_api_key: ?[]const u8 = null,
+        whisper_enabled: bool = false,
+        whisper_api_key: ?[]const u8 = null,
+        wake_word_enabled: bool = false,
+        wake_word_access_key: ?[]const u8 = null,
         composio_api_key: ?[]const u8 = null,
         browser_open_domains: ?[]const []const u8 = null,
         hardware_boards: ?[]const []const u8 = null,
@@ -378,6 +384,18 @@ pub fn allTools(
         const ttst = try allocator.create(tts.TtsTool);
         ttst.* = .{ .workspace_dir = workspace_dir, .api_key = opts.tts_api_key };
         try list.append(allocator, ttst.tool());
+    }
+
+    if (opts.whisper_enabled) {
+        const wht = try allocator.create(whisper.WhisperTool);
+        wht.* = .{ .workspace_dir = workspace_dir, .api_key = opts.whisper_api_key };
+        try list.append(allocator, wht.tool());
+    }
+
+    if (opts.wake_word_enabled) {
+        const wwt = try allocator.create(wake_word.WakeWordTool);
+        wwt.* = .{ .workspace_dir = workspace_dir, .access_key = opts.wake_word_access_key };
+        try list.append(allocator, wwt.tool());
     }
 
     if (opts.composio_api_key) |api_key| {
