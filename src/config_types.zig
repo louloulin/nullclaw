@@ -327,6 +327,15 @@ pub const ChannelsConfig = struct {
 
 // ── Memory config ───────────────────────────────────────────────
 
+pub const RedisMemoryConfig = struct {
+    host: []const u8 = "127.0.0.1",
+    port: u16 = 6379,
+    password: ?[]const u8 = null,
+    db: u32 = 0,
+    key_prefix: []const u8 = "nullclaw:memory:",
+    timeout_ms: u32 = 5000,
+};
+
 pub const MemoryConfig = struct {
     backend: []const u8 = "sqlite",
     auto_save: bool = true,
@@ -347,6 +356,8 @@ pub const MemoryConfig = struct {
     snapshot_enabled: bool = false,
     snapshot_on_hygiene: bool = false,
     auto_hydrate: bool = true,
+    /// Redis backend configuration (used when backend = "redis")
+    redis: RedisMemoryConfig = .{},
 };
 
 // ── Tunnel config ───────────────────────────────────────────────

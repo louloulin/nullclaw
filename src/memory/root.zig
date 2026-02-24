@@ -13,6 +13,7 @@ pub const sqlite = @import("sqlite.zig");
 pub const markdown = @import("markdown.zig");
 pub const none = @import("none.zig");
 pub const lucid = @import("lucid.zig");
+pub const redis = @import("redis.zig");
 pub const cache = @import("cache.zig");
 pub const chunker = @import("chunker.zig");
 pub const embeddings = @import("embeddings.zig");
@@ -24,6 +25,8 @@ pub const SqliteMemory = sqlite.SqliteMemory;
 pub const MarkdownMemory = markdown.MarkdownMemory;
 pub const NoneMemory = none.NoneMemory;
 pub const LucidMemory = lucid.LucidMemory;
+pub const RedisMemory = redis.RedisMemory;
+pub const RedisMemoryConfig = redis.RedisMemoryConfig;
 pub const ResponseCache = cache.ResponseCache;
 pub const Chunk = chunker.Chunk;
 pub const chunkMarkdown = chunker.chunkMarkdown;
@@ -188,6 +191,7 @@ pub const MemoryBackendKind = enum {
     markdown_backend,
     none_backend,
     lucid_backend,
+    redis_backend,
     unknown,
 };
 
@@ -204,6 +208,7 @@ pub fn classifyBackend(backend_name: []const u8) MemoryBackendKind {
     if (std.mem.eql(u8, backend_name, "markdown")) return .markdown_backend;
     if (std.mem.eql(u8, backend_name, "none")) return .none_backend;
     if (std.mem.eql(u8, backend_name, "lucid")) return .lucid_backend;
+    if (std.mem.eql(u8, backend_name, "redis")) return .redis_backend;
     return .unknown;
 }
 
@@ -234,6 +239,13 @@ pub const selectable_backends = [_]MemoryBackendProfile{
         .sqlite_based = true,
     },
     .{
+        .key = "redis",
+        .label = "Redis — distributed memory for multi-instance deployments",
+        .auto_save_default = true,
+        .uses_sqlite_hygiene = false,
+        .sqlite_based = false,
+    },
+    .{
         .key = "none",
         .label = "None — disable persistent memory",
         .auto_save_default = false,
@@ -250,6 +262,7 @@ pub const CreateError = error{
     PrepareFailed,
     StepFailed,
     MarkdownInitFailed,
+    RedisInitFailed,
 };
 
 /// Create a memory backend by name. Caller owns the returned Memory and must call deinit().
@@ -280,6 +293,14 @@ pub fn createMemory(allocator: std.mem.Allocator, backend_name: []const u8, path
         .none_backend => {
             const impl_ = try allocator.create(NoneMemory);
             impl_.* = NoneMemory.init();
+            return impl_.memory();
+        },
+        .redis_backend => {
+            const impl_ = try allocator.create(RedisMemory);
+            errdefer allocator.destroy(impl_);
+            impl_.* = RedisMemory.init(allocator, .{}) catch {
+                return error.RedisInitFailed;
+            };
             return impl_.memory();
         },
         .unknown => {
@@ -338,15 +359,17 @@ test "classifyBackend" {
     try std.testing.expect(classifyBackend("markdown") == .markdown_backend);
     try std.testing.expect(classifyBackend("none") == .none_backend);
     try std.testing.expect(classifyBackend("lucid") == .lucid_backend);
-    try std.testing.expect(classifyBackend("redis") == .unknown);
+    try std.testing.expect(classifyBackend("redis") == .redis_backend);
+    try std.testing.expect(classifyBackend("unknown") == .unknown);
 }
 
 test "selectable backends are ordered" {
-    try std.testing.expect(selectable_backends.len == 4);
+    try std.testing.expect(selectable_backends.len == 5);
     try std.testing.expectEqualStrings("sqlite", selectable_backends[0].key);
     try std.testing.expectEqualStrings("markdown", selectable_backends[1].key);
     try std.testing.expectEqualStrings("lucid", selectable_backends[2].key);
-    try std.testing.expectEqualStrings("none", selectable_backends[3].key);
+    try std.testing.expectEqualStrings("redis", selectable_backends[3].key);
+    try std.testing.expectEqualStrings("none", selectable_backends[4].key);
 }
 
 test "defaultBackendKey is sqlite" {
@@ -373,9 +396,13 @@ test "MemoryCategory eql different tags" {
 }
 
 test "classifyBackend unknown returns unknown" {
-    try std.testing.expect(classifyBackend("redis") == .unknown);
     try std.testing.expect(classifyBackend("") == .unknown);
     try std.testing.expect(classifyBackend("SQLITE") == .unknown);
+    try std.testing.expect(classifyBackend("unknown_backend") == .unknown);
+}
+
+test "classifyBackend redis returns redis_backend" {
+    try std.testing.expect(classifyBackend("redis") == .redis_backend);
 }
 
 test "selectable backends sqlite is recommended" {
@@ -435,6 +462,7 @@ test {
     _ = markdown;
     _ = none;
     _ = lucid;
+    _ = redis;
     _ = cache;
     _ = chunker;
     _ = embeddings;
