@@ -1,5 +1,15 @@
 # Multi-Agent Routing
 
+> **Status: Design Specification**
+>
+> This document describes planned architecture. The following components do NOT yet exist:
+> - `src/agent/router.zig` - AgentRouter implementation
+> - `AgentRoutingConfig` and `AgentRoute` structs in `src/config_types.zig`
+> - Router integration in `SessionManager`
+>
+> Current state: `NamedAgentConfig` exists and is used by the `delegate` tool for subagent spawning.
+> Multi-agent routing requires the additional components documented here.
+
 ## Overview
 
 Multi-Agent Routing enables channel-to-agent mapping, allowing different messaging channels (Telegram, Discord, Slack, etc.) to be routed to specialized agents with distinct configurations. This feature supports scenarios like:
@@ -168,11 +178,12 @@ fn matchPattern(pattern: []const u8, value: []const u8) bool {
 }
 ```
 
-### Session Integration
+### Session Integration (Planned)
 
-The `SessionManager` creates agent instances on-demand using the router:
+The `SessionManager` will create agent instances on-demand using the router:
 
 ```zig
+// PLANNED API - Not yet implemented
 pub fn processMessage(self: *SessionManager, session_key: []const u8, message: []const u8) ![]const u8 {
     // Parse channel from session_key (e.g., "telegram:user-123")
     const channel = extractChannel(session_key);
@@ -187,6 +198,8 @@ pub fn processMessage(self: *SessionManager, session_key: []const u8, message: [
     return session.agent.turn(message);
 }
 ```
+
+**Current SessionManager** (`src/session.zig`) uses a single provider and does not yet support multi-agent routing.
 
 ## Use Cases
 
@@ -254,18 +267,31 @@ pub fn processMessage(self: *SessionManager, session_key: []const u8, message: [
 - If `default_agent` doesn't exist, the router falls back to the first configured agent
 - If no agents are configured, the router returns null (caller handles fallback to default agent)
 
-## Testing
+## Testing (After Implementation)
 
 ```bash
-# Run router tests
+# Run router tests (available after implementation)
 zig build test -- router
 
 # Test specific routing scenarios
 zig build test -- "AgentRouter.*"
 ```
 
+## Implementation Checklist
+
+- [ ] Add `AgentRoute` struct to `src/config_types.zig`
+- [ ] Add `AgentRoutingConfig` struct to `src/config_types.zig`
+- [ ] Create `src/agent/router.zig` with `AgentRouter` implementation
+- [ ] Add routing config parsing to config loader
+- [ ] Integrate router into `SessionManager` or `ChannelRuntime`
+- [ ] Add unit tests for pattern matching and route selection
+- [ ] Update integrations documentation
+
 ## Related Documentation
 
-- [Named Agents](./named-agents.md) - Configuring agent personalities
-- [Channels](./channels.md) - Available messaging platforms
-- [Session Management](./sessions.md) - How sessions work with multi-agent
+- **Config Types**: `src/config_types.zig` - `NamedAgentConfig` struct (existing)
+- **Delegate Tool**: `src/tools/delegate.zig` - Uses `NamedAgentConfig` for subagents (existing)
+- **Session**: `src/session.zig` - Session management (existing, single-provider)
+- **Channel Loop**: `src/channel_loop.zig` - Channel runtime (existing)
+
+> Note: `named-agents.md`, `channels.md`, and `sessions.md` documentation pages do not yet exist.
