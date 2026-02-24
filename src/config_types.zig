@@ -534,3 +534,66 @@ pub const ModelPricing = struct {
     input_cost_per_1k: f64 = 0.0,
     output_cost_per_1k: f64 = 0.0,
 };
+
+// ── Multi-Agent Configuration ───────────────────────────────────
+
+/// Individual agent instance configuration for multi-agent routing
+pub const AgentInstanceConfig = struct {
+    /// Unique identifier for this agent (e.g., "claude-default", "gpt4-coder")
+    id: []const u8,
+
+    /// Provider name (anthropic, openai, openrouter, etc.)
+    provider: []const u8,
+
+    /// Model name (claude-sonnet-4, gpt-4, etc.)
+    model: []const u8,
+
+    /// Optional: override default system prompt
+    system_prompt: ?[]const u8 = null,
+
+    /// Optional: override temperature
+    temperature: ?f64 = null,
+
+    /// Optional: override max tokens
+    max_tokens: ?u32 = null,
+
+    /// Optional: override reasoning effort (for claude models)
+    reasoning_effort: ?[]const u8 = null,
+
+    /// Optional: API key override (uses provider's key if null)
+    api_key: ?[]const u8 = null,
+
+    /// Optional: Base URL override (for compatible endpoints)
+    base_url: ?[]const u8 = null,
+};
+
+/// Routing configuration for a channel
+pub const ChannelAgentRouting = struct {
+    /// Channel type this routing applies to (telegram, discord, slack, etc.)
+    channel_type: []const u8,
+
+    /// Routing strategy: sticky, round_robin, random, default
+    /// - sticky: same agent for entire session (maintains continuity)
+    /// - round_robin: distribute sessions across agents in order
+    /// - random: random selection for each new session
+    /// - default: always use first agent in list
+    mode: []const u8 = "sticky",
+
+    /// List of agent IDs to route to (must match AgentInstanceConfig.id)
+    agent_ids: []const []const u8,
+
+    /// Optional: default agent if list is empty or selection fails
+    default_agent: ?[]const u8 = null,
+};
+
+/// Multi-agent configuration
+pub const MultiAgentConfig = struct {
+    /// Enable multi-agent routing (false = use legacy single-provider mode)
+    enabled: bool = false,
+
+    /// Agent instance definitions
+    agents: []AgentInstanceConfig = &.{},
+
+    /// Per-channel routing rules
+    routing: []ChannelAgentRouting = &.{},
+};

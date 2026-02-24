@@ -238,6 +238,97 @@ pub fn parseJson(self: *Config, content: []const u8) !void {
         }
     }
 
+    // Multi-agent routing configuration
+    if (root.get("multi_agent")) |ma| {
+        if (ma == .object) {
+            if (ma.object.get("enabled")) |v| {
+                if (v == .bool) self.multi_agent.enabled = v.bool;
+            }
+
+            // Parse agent instances
+            if (ma.object.get("agents")) |agents_val| {
+                if (agents_val == .array) {
+                    var agents_list: std.ArrayListUnmanaged(types.AgentInstanceConfig) = .empty;
+                    try agents_list.ensureTotalCapacity(self.allocator, @intCast(agents_val.array.items.len));
+
+                    for (agents_val.array.items) |item| {
+                        if (item == .object) {
+                            const id = item.object.get("id") orelse continue;
+                            const provider = item.object.get("provider") orelse continue;
+                            const model = item.object.get("model") orelse continue;
+                            if (id != .string or provider != .string or model != .string) continue;
+
+                            var agent_cfg = types.AgentInstanceConfig{
+                                .id = try self.allocator.dupe(u8, id.string),
+                                .provider = try self.allocator.dupe(u8, provider.string),
+                                .model = try self.allocator.dupe(u8, model.string),
+                            };
+
+                            if (item.object.get("system_prompt")) |v| {
+                                if (v == .string) agent_cfg.system_prompt = try self.allocator.dupe(u8, v.string);
+                            }
+                            if (item.object.get("temperature")) |v| {
+                                if (v == .float) agent_cfg.temperature = v.float;
+                                if (v == .integer) agent_cfg.temperature = @floatFromInt(v.integer);
+                            }
+                            if (item.object.get("max_tokens")) |v| {
+                                if (v == .integer) agent_cfg.max_tokens = @intCast(v.integer);
+                            }
+                            if (item.object.get("reasoning_effort")) |v| {
+                                if (v == .string) agent_cfg.reasoning_effort = try self.allocator.dupe(u8, v.string);
+                            }
+                            if (item.object.get("api_key")) |v| {
+                                if (v == .string) agent_cfg.api_key = try self.allocator.dupe(u8, v.string);
+                            }
+                            if (item.object.get("base_url")) |v| {
+                                if (v == .string) agent_cfg.base_url = try self.allocator.dupe(u8, v.string);
+                            }
+
+                            try agents_list.append(self.allocator, agent_cfg);
+                        }
+                    }
+                    self.multi_agent.agents = try agents_list.toOwnedSlice(self.allocator);
+                }
+            }
+
+            // Parse channel routing rules
+            if (ma.object.get("routing")) |routing_val| {
+                if (routing_val == .array) {
+                    var routing_list: std.ArrayListUnmanaged(types.ChannelAgentRouting) = .empty;
+                    try routing_list.ensureTotalCapacity(self.allocator, @intCast(routing_val.array.items.len));
+
+                    for (routing_val.array.items) |item| {
+                        if (item == .object) {
+                            const channel_type = item.object.get("channel_type") orelse continue;
+                            if (channel_type != .string) continue;
+
+                            // Parse agent_ids (required field, default to empty array)
+                            var agent_ids: []const []const u8 = &.{};
+                            if (item.object.get("agent_ids")) |v| {
+                                if (v == .array) agent_ids = try parseStringArray(self.allocator, v.array);
+                            }
+
+                            var route_cfg = types.ChannelAgentRouting{
+                                .channel_type = try self.allocator.dupe(u8, channel_type.string),
+                                .agent_ids = agent_ids,
+                            };
+
+                            if (item.object.get("mode")) |v| {
+                                if (v == .string) route_cfg.mode = try self.allocator.dupe(u8, v.string);
+                            }
+                            if (item.object.get("default_agent")) |v| {
+                                if (v == .string) route_cfg.default_agent = try self.allocator.dupe(u8, v.string);
+                            }
+
+                            try routing_list.append(self.allocator, route_cfg);
+                        }
+                    }
+                    self.multi_agent.routing = try routing_list.toOwnedSlice(self.allocator);
+                }
+            }
+        }
+    }
+
     // Autonomy
     if (root.get("autonomy")) |aut| {
         if (aut == .object) {

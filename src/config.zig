@@ -55,6 +55,9 @@ pub const ModelPricing = config_types.ModelPricing;
 pub const ToolsConfig = config_types.ToolsConfig;
 pub const ProviderEntry = config_types.ProviderEntry;
 pub const AudioMediaConfig = config_types.AudioMediaConfig;
+pub const AgentInstanceConfig = config_types.AgentInstanceConfig;
+pub const ChannelAgentRouting = config_types.ChannelAgentRouting;
+pub const MultiAgentConfig = config_types.MultiAgentConfig;
 
 // ── Top-level Config ────────────────────────────────────────────
 
@@ -99,6 +102,9 @@ pub const Config = struct {
     hardware: HardwareConfig = .{},
     security: SecurityConfig = .{},
     tools: ToolsConfig = .{},
+
+    // Multi-agent routing configuration
+    multi_agent: MultiAgentConfig = .{},
 
     // Convenience aliases for backward-compat flat access used by other modules.
     // These are set during load() to mirror nested values.
