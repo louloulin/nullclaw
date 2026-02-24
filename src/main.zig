@@ -828,7 +828,10 @@ fn runChannelStart(allocator: std.mem.Allocator, args: []const []const u8) !void
 
     // Create provider vtable — concrete struct must stay alive for the loop.
     var holder = yc.providers.ProviderHolder.fromConfig(allocator, config.default_provider, resolved_api_key);
-    const provider_i: yc.providers.Provider = holder.provider();
+
+    // Create AgentRegistry from multi-agent config (or legacy mode if disabled)
+    const agent_reg = try allocator.create(yc.agent.registry.AgentRegistry);
+    agent_reg.* = try yc.agent.registry.AgentRegistry.fromConfig(allocator, config.multi_agent, &holder);
 
     std.debug.print("  Tools: {d} loaded\n", .{tools.len});
     std.debug.print("  Memory: {s}\n", .{if (mem_opt != null) "enabled" else "disabled"});
@@ -841,7 +844,7 @@ fn runChannelStart(allocator: std.mem.Allocator, args: []const []const u8) !void
 
     std.debug.print("  Polling for messages... (Ctrl+C to stop)\n\n", .{});
 
-    var session_mgr = yc.session.SessionManager.init(allocator, &config, provider_i, tools, mem_opt, obs);
+    var session_mgr = yc.session.SessionManager.init(allocator, &config, agent_reg, tools, mem_opt, obs);
     session_mgr.policy = &sec_policy;
     defer session_mgr.deinit();
 

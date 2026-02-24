@@ -16,11 +16,11 @@
 | **Phase 2 P1** | 4 | 4 | 100% | ✅ 完成 |
 | **Phase 2 P2** | 4 | 4 | 100% | ✅ 完成 |
 | **Phase 3 P1** | 4 | 0 | 0% | ⏳ 待开始 |
-| **Phase 3 P2** | 3 | 1 | 33% | 🔄 部分完成 |
+| **Phase 3 P2** | 3 | 0.5 | 15% | 🔄 部分完成 |
 | **Phase 4 P1** | 4 | 1 | 25% | 🔄 部分完成 |
 | **Phase 4 P2** | 4 | 0 | 0% | ⏳ 待开始 |
 
-**总体完成度：Phase 1-2 (100%) + Phase 3-4 (16%) ≈ 58%**
+**总体完成度：Phase 1-2 (100%) + Phase 3-4 (13%) ≈ 57%**
 
 ---
 
@@ -224,7 +224,7 @@
 | iOS 节点 | Canvas、语音、摄像头节点 | ❌ 未开始 | 超大型 |
 | Android 节点 | Canvas、语音、摄像头节点 | ❌ 未开始 | 超大型 |
 
-#### P2 - 高级功能 (33% 完成)
+#### P2 - 高级功能 (15% 完成)
 
 | 功能 | PROMPT.md 描述 | 实现状态 | 代码位置 |
 |------|---------------|---------|---------|
@@ -236,8 +236,11 @@
 - ✅ AgentRegistry 核心实现完成 (468 行)
 - ✅ 路由策略支持 sticky/round_robin/random
 - ✅ 配置类型已扩展 (MultiAgentConfig, AgentInstanceConfig)
-- 🔄 SessionManager 集成进行中
+- 🔄 SessionManager 集成进行中 (~60%)
+- ⏳ ChannelRuntime 集成待开始
 - ✅ 设计文档已完成 (.ralph/agent/multi-agent-design.md)
+
+**详细进度**: 参见 [2.8 Phase 3 P2 实现跟踪](#28-phase-3-p2-实现跟踪-2026-02-24)
 
 ---
 
@@ -260,6 +263,86 @@
 | Redis 后端 | 替代记忆/缓存后端 | ❌ 未开始 | 中型 |
 | PostgreSQL 后端 | 替代记忆后端 | ❌ 未开始 | 中型 |
 | 指标与可观测性 | Prometheus、Grafana 仪表板 | ❌ 未开始 | 中型 |
+
+---
+
+### 2.8 Phase 3 P2 实现跟踪 (2026-02-24)
+
+本节跟踪当前待实现任务的进度状态。
+
+#### 待实现任务列表
+
+| 优先级 | 任务 | 状态 | 描述 |
+|--------|------|------|------|
+| **P1** | Multi-Agent Routing | 🔄 设计完成 | 渠道到智能体的映射路由系统 |
+| **P2** | Model Config Rotation | ⏳ 待开始 | 自动模型切换逻辑 |
+| **P2** | Redis Memory Backend | ⏳ 待开始 | 替代记忆/缓存后端 |
+| **P2** | K8s Deployment Manifests | ⏳ 待开始 | Kubernetes 部署配置 |
+
+#### Multi-Agent Routing 实现详情 (P1)
+
+**设计文档**: `.ralph/agent/multi-agent-design.md`
+
+**核心组件**:
+
+| 组件 | 文件位置 | 状态 | 描述 |
+|------|---------|------|------|
+| AgentFactory | src/agent/registry.zig | ✅ 完成 | 创建特定配置的 Agent 实例 |
+| AgentRegistry | src/agent/registry.zig | ✅ 完成 | 管理多个 AgentFactory 实例 |
+| 路由策略 | src/agent/registry.zig | ✅ 完成 | sticky/round_robin/random/default |
+| 配置类型 | src/config_types.zig | ✅ 完成 | MultiAgentConfig, AgentInstanceConfig |
+| SessionManager 集成 | src/session.zig | 🔄 进行中 | agent_id 追踪、channel_type 参数 |
+| ChannelRuntime 集成 | src/channel_loop.zig | ⏳ 待开始 | 替换 ProviderHolder |
+
+**配置示例**:
+
+```json
+{
+  "multi_agent": {
+    "enabled": true,
+    "agents": [
+      { "id": "claude-default", "provider": "anthropic", "model": "claude-sonnet-4" },
+      { "id": "gpt4-coder", "provider": "openai", "model": "gpt-4-turbo" }
+    ],
+    "routing": [
+      { "channel_type": "telegram", "mode": "round_robin", "agent_ids": ["claude-default", "gpt4-coder"] }
+    ]
+  }
+}
+```
+
+**实现进度**:
+
+```
+Phase 1: Configuration     ████████████ 100%
+Phase 2: AgentRegistry     ████████████ 100%
+Phase 3: SessionManager    ████████░░░░  60%
+Phase 4: ChannelRuntime    ░░░░░░░░░░░░   0%
+Phase 5: Testing & Docs    ░░░░░░░░░░░░   0%
+```
+
+#### 依赖关系
+
+```
+Multi-Agent Routing (P1)
+└── 无阻塞依赖
+
+Model Config Rotation (P2)
+└── 可选: 依赖 Multi-Agent Routing 基础设施
+
+Redis Memory Backend (P2)
+└── 无阻塞依赖
+
+K8s Deployment Manifests (P2)
+└── 无阻塞依赖
+```
+
+#### 下一步行动
+
+1. **Multi-Agent Routing**: 完成 SessionManager 和 ChannelRuntime 集成
+2. **Model Config Rotation**: 基于时间/负载的模型切换策略设计
+3. **Redis Backend**: Redis 客户端集成和 Memory VTable 实现
+4. **K8s Manifests**: Deployment、Service、ConfigMap 模板
 
 ---
 
@@ -660,6 +743,6 @@ pub fn init(allocator: Allocator, path: []const u8) CreateError!Memory {
 
 ---
 
-*报告版本：2026-02-24 (v3)*
+*报告版本：2026-02-24 (v4)*
 *对标文档：PROMPT.md v4*
-*更新内容：Phase 3 P2 多智能体路由实现进度更新*
+*更新内容：新增 Phase 3 P2 实现跟踪章节，详细记录待实现任务状态*

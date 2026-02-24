@@ -19,6 +19,7 @@ const tools_mod = @import("tools/root.zig");
 const memory_mod = @import("memory/root.zig");
 const observability = @import("observability.zig");
 const PairingGuard = @import("security/pairing.zig").PairingGuard;
+const agent_registry = @import("agent/registry.zig");
 
 /// Maximum request body size (64KB) — prevents memory exhaustion.
 pub const MAX_BODY_SIZE: usize = 65_536;
@@ -658,10 +659,8 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16) !void {
         // Build provider holder from configured provider name.
         holder_opt = providers.ProviderHolder.fromConfig(allocator, cfg.default_provider, resolved_api_key);
 
-        // Build provider vtable from the holder.
+        // Build agent registry from config.
         if (holder_opt) |*h| {
-            const provider_i: providers.Provider = h.provider();
-
             // Optional memory backend.
             const db_path = std.fs.path.joinZ(allocator, &.{ cfg.workspace_dir, "memory.db" }) catch null;
             defer if (db_path) |p| allocator.free(p);
@@ -690,7 +689,10 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16) !void {
             var noop_obs = observability.NoopObserver{};
             const obs = noop_obs.observer();
 
-            session_mgr_opt = session_mod.SessionManager.init(allocator, cfg, provider_i, tools_slice, mem_opt, obs);
+            // Create AgentRegistry from multi-agent config (or legacy mode if disabled)
+            const agent_reg = try allocator.create(agent_registry.AgentRegistry);
+            agent_reg.* = try agent_registry.AgentRegistry.fromConfig(allocator, cfg.multi_agent, h);
+            session_mgr_opt = session_mod.SessionManager.init(allocator, cfg, agent_reg, tools_slice, mem_opt, obs);
         }
     }
     if (state.pairing_guard == null) {
@@ -952,9 +954,11 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16) !void {
                         const body = if (body_for_sig.len > 0) body_for_sig else null;
                         if (body) |b| {
                             const msg_text = jsonStringField(b, "text") orelse jsonStringField(b, "body");
+                            // Extract sender for session key (WhatsApp phone number)
+                            const sender_id = jsonStringField(b, "from") orelse "unknown";
                             if (msg_text) |mt| {
                                 if (session_mgr_opt) |*sm| {
-                                    const reply = sm.processMessage("whatsapp", mt) catch null;
+                                    const reply = sm.processMessage("whatsapp", sender_id, mt) catch null;
                                     if (reply) |r| {
                                         defer allocator.free(r);
                                         response_body = req_allocator.dupe(u8, r) catch "{\"status\":\"received\"}";
@@ -975,9 +979,11 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16) !void {
                         if (body) |b| {
                             // Try to extract message text from WhatsApp payload
                             const msg_text = jsonStringField(b, "text") orelse jsonStringField(b, "body");
+                            // Extract sender for session key (WhatsApp phone number)
+                            const sender_id = jsonStringField(b, "from") orelse "unknown";
                             if (msg_text) |mt| {
                                 if (session_mgr_opt) |*sm| {
-                                    const reply = sm.processMessage("whatsapp", mt) catch null;
+                                    const reply = sm.processMessage("whatsapp", sender_id, mt) catch null;
                                     if (reply) |r| {
                                         defer allocator.free(r);
                                         response_body = req_allocator.dupe(u8, r) catch "{\"status\":\"received\"}";

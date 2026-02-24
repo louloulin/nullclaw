@@ -6,6 +6,7 @@ const agent_root = @import("agent/root.zig");
 
 pub const Agent = agent_root.Agent;
 pub const run = agent_root.run;
+pub const registry = agent_root.registry;
 
 test {
     _ = agent_root;

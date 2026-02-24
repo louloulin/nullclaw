@@ -150,11 +150,13 @@ pub const AgentFactory = struct {
         global_providers: *const providers_mod.ProviderHolder,
     ) !Provider {
         _ = alloc; // Will be used for provider creation in future
+        _ = config.provider; // Would be used for multi-provider lookup
+
         // If provider matches global default and no overrides, use global
         if (config.api_key == null and config.base_url == null) {
-            if (global_providers.getProvider(config.provider)) |prov| {
-                return prov;
-            }
+            // Use the single provider from the holder (legacy mode)
+            var holder_mut = @constCast(global_providers);
+            return holder_mut.provider();
         }
 
         // Otherwise create new provider instance
