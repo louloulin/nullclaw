@@ -12,6 +12,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Config = @import("config.zig").Config;
 const Agent = @import("agent/root.zig").Agent;
+const agent_registry = @import("agent/registry.zig");
+const AgentFactory = agent_registry.AgentFactory;
+const AgentRegistry = agent_registry.AgentRegistry;
 const providers = @import("providers/root.zig");
 const Provider = providers.Provider;
 const memory_mod = @import("memory/root.zig");
@@ -28,6 +31,7 @@ const SecurityPolicy = @import("security/policy.zig").SecurityPolicy;
 
 pub const Session = struct {
     agent: Agent,
+    agent_id: []const u8, // ID of the agent factory this session uses
     created_at: i64,
     last_active: i64,
     last_consolidated: u64 = 0,
@@ -37,6 +41,7 @@ pub const Session = struct {
 
     pub fn deinit(self: *Session, allocator: Allocator) void {
         self.agent.deinit();
+        allocator.free(self.agent_id);
         allocator.free(self.session_key);
     }
 };
@@ -48,7 +53,7 @@ pub const Session = struct {
 pub const SessionManager = struct {
     allocator: Allocator,
     config: *const Config,
-    provider: Provider,
+    agent_registry: *AgentRegistry, // Multi-agent registry
     tools: []const Tool,
     mem: ?Memory,
     observer: Observer,
@@ -60,7 +65,7 @@ pub const SessionManager = struct {
     pub fn init(
         allocator: Allocator,
         config: *const Config,
-        provider: Provider,
+        agent_registry: *AgentRegistry, // Changed from Provider to AgentRegistry
         tools: []const Tool,
         mem: ?Memory,
         observer_i: Observer,
@@ -68,7 +73,7 @@ pub const SessionManager = struct {
         return .{
             .allocator = allocator,
             .config = config,
-            .provider = provider,
+            .agent_registry = agent_registry,
             .tools = tools,
             .mem = mem,
             .observer = observer_i,
