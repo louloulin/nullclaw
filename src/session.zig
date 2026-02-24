@@ -12,9 +12,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Config = @import("config.zig").Config;
 const Agent = @import("agent/root.zig").Agent;
-const agent_registry = @import("agent/registry.zig");
-const AgentFactory = agent_registry.AgentFactory;
-const AgentRegistry = agent_registry.AgentRegistry;
+const agent_registry_mod = @import("agent/registry.zig");
+const AgentFactory = agent_registry_mod.AgentFactory;
+const AgentRegistry = agent_registry_mod.AgentRegistry;
 const providers = @import("providers/root.zig");
 const Provider = providers.Provider;
 const memory_mod = @import("memory/root.zig");
@@ -92,7 +92,7 @@ pub const SessionManager = struct {
     }
 
     /// Find or create a session for the given key. Thread-safe.
-    pub fn getOrCreate(self: *SessionManager, session_key: []const u8) !*Session {
+    pub fn getOrCreate(self: *SessionManager, channel_type: []const u8, session_key: []const u8) !*Session {
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -105,13 +105,16 @@ pub const SessionManager = struct {
         const owned_key = try self.allocator.dupe(u8, session_key);
         errdefer self.allocator.free(owned_key);
 
+        // Select agent factory based on routing strategy
+        const agent_factory = try self.agent_registry.selectAgent(channel_type, session_key);
+
+        const owned_agent_id = try self.allocator.dupe(u8, agent_factory.id);
+        errdefer self.allocator.free(owned_agent_id);
+
         const session = try self.allocator.create(Session);
         errdefer self.allocator.destroy(session);
 
-        var agent = try Agent.fromConfig(
-            self.allocator,
-            self.config,
-            self.provider,
+        var agent = try agent_factory.createAgent(
             self.tools,
             self.mem,
             self.observer,
@@ -120,6 +123,7 @@ pub const SessionManager = struct {
 
         session.* = .{
             .agent = agent,
+            .agent_id = owned_agent_id,
             .created_at = std.time.timestamp(),
             .last_active = std.time.timestamp(),
             .last_consolidated = 0,
@@ -149,8 +153,8 @@ pub const SessionManager = struct {
 
     /// Process a message within a session context.
     /// Finds or creates the session, locks it, runs agent.turn(), returns owned response.
-    pub fn processMessage(self: *SessionManager, session_key: []const u8, content: []const u8) ![]const u8 {
-        const session = try self.getOrCreate(session_key);
+    pub fn processMessage(self: *SessionManager, channel_type: []const u8, session_key: []const u8, content: []const u8) ![]const u8 {
+        const session = try self.getOrCreate(channel_type, session_key);
 
         session.mutex.lock();
         defer session.mutex.unlock();
@@ -284,13 +288,41 @@ const MockProvider = struct {
     fn mockDeinit(_: *anyopaque) void {}
 };
 
-/// Create a test SessionManager with mock provider.
+/// Create a test SessionManager with mock registry.
 fn testSessionManager(allocator: Allocator, mock: *MockProvider, cfg: *const Config) SessionManager {
     var noop = observability.NoopObserver{};
+
+    // Create a minimal AgentFactory for the mock - use the simple MockProvider
+    const model_name_dup = "mock_model"; // Use a static string to simplify
+
+    const mock_factory = allocator.create(AgentFactory) catch unreachable;
+    mock_factory.* = AgentFactory{
+        .alloc = allocator,
+        .id = "mock_agent",
+        .provider = mock.provider(),
+        .model_name = model_name_dup,
+        .temperature = 0.7,
+        .max_tokens = null,
+        .system_prompt_override = null,
+        .reasoning_effort = null,
+    };
+
+    // Create a real AgentRegistry with one factory
+    const registry = allocator.create(AgentRegistry) catch unreachable;
+    registry.* = .{
+        .alloc = allocator,
+        .factories = .{},
+        .routing = &[_]agent_registry_mod.ChannelAgentRouting{},
+        .round_robin_counters = .{},
+    };
+
+    // Try to add factory (ignore errors in tests)
+    _ = registry.factories.put(allocator, "mock_agent", mock_factory.*) catch {};
+
     return SessionManager.init(
         allocator,
         cfg,
-        mock.provider(),
+        registry,
         &.{},
         null,
         noop.observer(),
@@ -322,9 +354,10 @@ test "getOrCreate creates new session for unknown key" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    const session = try sm.getOrCreate("telegram:chat1");
+    const session = try sm.getOrCreate("telegram", "telegram:chat1");
     try testing.expect(session.turn_count == 0);
     try testing.expectEqualStrings("telegram:chat1", session.session_key);
+    try testing.expectEqualStrings("mock_agent", session.agent_id);
 }
 
 test "getOrCreate returns same session for same key" {
@@ -333,8 +366,8 @@ test "getOrCreate returns same session for same key" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    const s1 = try sm.getOrCreate("key1");
-    const s2 = try sm.getOrCreate("key1");
+    const s1 = try sm.getOrCreate("telegram", "key1");
+    const s2 = try sm.getOrCreate("telegram", "key1");
     try testing.expect(s1 == s2); // pointer equality
 }
 
@@ -344,8 +377,8 @@ test "getOrCreate creates separate sessions for different keys" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    const s1 = try sm.getOrCreate("telegram:a");
-    const s2 = try sm.getOrCreate("discord:b");
+    const s1 = try sm.getOrCreate("telegram", "telegram:a");
+    const s2 = try sm.getOrCreate("discord", "discord:b");
     try testing.expect(s1 != s2);
 }
 
@@ -356,11 +389,11 @@ test "sessionCount reflects active sessions" {
     defer sm.deinit();
 
     try testing.expectEqual(@as(usize, 0), sm.sessionCount());
-    _ = try sm.getOrCreate("a");
+    _ = try sm.getOrCreate("telegram", "a");
     try testing.expectEqual(@as(usize, 1), sm.sessionCount());
-    _ = try sm.getOrCreate("b");
+    _ = try sm.getOrCreate("telegram", "b");
     try testing.expectEqual(@as(usize, 2), sm.sessionCount());
-    _ = try sm.getOrCreate("a"); // existing
+    _ = try sm.getOrCreate("telegram", "a"); // existing
     try testing.expectEqual(@as(usize, 2), sm.sessionCount());
 }
 
@@ -370,10 +403,11 @@ test "session has correct initial state" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    const s = try sm.getOrCreate("test:init");
+    const s = try sm.getOrCreate("telegram", "test:init");
     try testing.expectEqual(@as(u64, 0), s.turn_count);
     try testing.expect(!s.agent.has_system_prompt);
     try testing.expectEqual(@as(usize, 0), s.agent.historyLen());
+    try testing.expectEqualStrings("mock_agent", s.agent_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -386,7 +420,7 @@ test "processMessage returns mock response" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    const resp = try sm.processMessage("user:1", "hi");
+    const resp = try sm.processMessage("telegram", "user:1", "hi");
     defer testing.allocator.free(resp);
     try testing.expectEqualStrings("Hello from mock", resp);
 }
@@ -397,13 +431,13 @@ test "processMessage updates last_active" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    const session = try sm.getOrCreate("user:2");
+    const session = try sm.getOrCreate("telegram", "user:2");
     const before = session.last_active;
 
     // Small sleep so timestamp changes
     std.Thread.sleep(10 * std.time.ns_per_ms);
 
-    const resp = try sm.processMessage("user:2", "hello");
+    const resp = try sm.processMessage("telegram", "user:2", "hello");
     defer testing.allocator.free(resp);
 
     try testing.expect(session.last_active >= before);
@@ -415,13 +449,13 @@ test "processMessage increments turn_count" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    const resp1 = try sm.processMessage("user:3", "msg1");
+    const resp1 = try sm.processMessage("telegram", "user:3", "msg1");
     defer testing.allocator.free(resp1);
 
-    const session = try sm.getOrCreate("user:3");
+    const session = try sm.getOrCreate("telegram", "user:3");
     try testing.expectEqual(@as(u64, 1), session.turn_count);
 
-    const resp2 = try sm.processMessage("user:3", "msg2");
+    const resp2 = try sm.processMessage("telegram", "user:3", "msg2");
     defer testing.allocator.free(resp2);
     try testing.expectEqual(@as(u64, 2), session.turn_count);
 }
@@ -432,16 +466,16 @@ test "processMessage preserves session across calls" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    const resp1 = try sm.processMessage("persist:1", "first");
+    const resp1 = try sm.processMessage("telegram", "persist:1", "first");
     defer testing.allocator.free(resp1);
 
-    const session = try sm.getOrCreate("persist:1");
+    const session = try sm.getOrCreate("telegram", "persist:1");
     // After first processMessage: system prompt + user msg + assistant response
     try testing.expect(session.agent.historyLen() > 0);
 
     const history_before = session.agent.historyLen();
 
-    const resp2 = try sm.processMessage("persist:1", "second");
+    const resp2 = try sm.processMessage("telegram", "persist:1", "second");
     defer testing.allocator.free(resp2);
 
     // History should have grown (user msg + assistant response added)
@@ -454,14 +488,14 @@ test "processMessage different keys — independent sessions" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    const resp_a = try sm.processMessage("user:a", "hello a");
+    const resp_a = try sm.processMessage("telegram", "user:a", "hello a");
     defer testing.allocator.free(resp_a);
 
-    const resp_b = try sm.processMessage("user:b", "hello b");
+    const resp_b = try sm.processMessage("discord", "user:b", "hello b");
     defer testing.allocator.free(resp_b);
 
-    const sa = try sm.getOrCreate("user:a");
-    const sb = try sm.getOrCreate("user:b");
+    const sa = try sm.getOrCreate("telegram", "user:a");
+    const sb = try sm.getOrCreate("discord", "user:b");
     try testing.expect(sa != sb);
     try testing.expectEqual(@as(u64, 1), sa.turn_count);
     try testing.expectEqual(@as(u64, 1), sb.turn_count);
@@ -477,7 +511,7 @@ test "evictIdle removes old sessions" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    const session = try sm.getOrCreate("old:1");
+    const session = try sm.getOrCreate("telegram", "old:1");
     // Force last_active to the past
     session.last_active = std.time.timestamp() - 1000;
 
@@ -492,7 +526,7 @@ test "evictIdle preserves recent sessions" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    _ = try sm.getOrCreate("recent:1");
+    _ = try sm.getOrCreate("telegram", "recent:1");
     // This session was just created, last_active is now
 
     const evicted = sm.evictIdle(3600); // 1 hour threshold
@@ -507,9 +541,9 @@ test "evictIdle returns correct count" {
     defer sm.deinit();
 
     // Create 3 sessions, make 2 old
-    const s1 = try sm.getOrCreate("s1");
-    const s2 = try sm.getOrCreate("s2");
-    _ = try sm.getOrCreate("s3");
+    const s1 = try sm.getOrCreate("telegram", "s1");
+    const s2 = try sm.getOrCreate("telegram", "s2");
+    _ = try sm.getOrCreate("telegram", "s3");
 
     s1.last_active = std.time.timestamp() - 2000;
     s2.last_active = std.time.timestamp() - 2000;
@@ -546,7 +580,7 @@ test "concurrent getOrCreate same key — single Session created" {
     for (0..num_threads) |t| {
         handles[t] = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, struct {
             fn run(mgr: *SessionManager, out: **Session) void {
-                out.* = mgr.getOrCreate("shared:key") catch unreachable;
+                out.* = mgr.getOrCreate("telegram", "shared:key") catch unreachable;
             }
         }.run, .{ &sm, &sessions[t] });
     }
@@ -576,7 +610,7 @@ test "concurrent getOrCreate different keys — separate Sessions" {
         keys[t] = std.fmt.bufPrint(&key_bufs[t], "key:{d}", .{t}) catch "?";
         handles[t] = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, struct {
             fn run(mgr: *SessionManager, key: []const u8, out: **Session) void {
-                out.* = mgr.getOrCreate(key) catch unreachable;
+                out.* = mgr.getOrCreate("telegram", key) catch unreachable;
             }
         }.run, .{ &sm, keys[t], &sessions[t] });
     }
@@ -608,7 +642,7 @@ test "concurrent processMessage different keys — no crash" {
         handles[t] = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, struct {
             fn run(mgr: *SessionManager, key: []const u8, alloc: Allocator) void {
                 for (0..3) |_| {
-                    const resp = mgr.processMessage(key, "hello") catch return;
+                    const resp = mgr.processMessage("telegram", key, "hello") catch return;
                     alloc.free(resp);
                 }
             }
@@ -629,7 +663,7 @@ test "session last_consolidated defaults to zero" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    const s = try sm.getOrCreate("test:consolidation");
+    const s = try sm.getOrCreate("telegram", "test:consolidation");
     try testing.expectEqual(@as(u64, 0), s.last_consolidated);
 }
 
@@ -639,9 +673,10 @@ test "session initial state includes last_consolidated" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    const s = try sm.getOrCreate("test:fields");
+    const s = try sm.getOrCreate("telegram", "test:fields");
     try testing.expectEqual(@as(u64, 0), s.last_consolidated);
     try testing.expectEqual(@as(u64, 0), s.turn_count);
     try testing.expect(s.created_at > 0);
     try testing.expect(s.last_active > 0);
+    try testing.expectEqualStrings("mock_agent", s.agent_id);
 }

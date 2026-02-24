@@ -880,7 +880,7 @@ fn runChannelStart(allocator: std.mem.Allocator, args: []const []const u8) !void
             // Start periodic typing indicator while LLM is thinking
             typing.start(msg.sender);
 
-            const reply = session_mgr.processMessage(session_key, msg.content) catch |err| {
+            const reply = session_mgr.processMessage("telegram", session_key, msg.content) catch |err| {
                 typing.stop();
                 std.debug.print("  Agent error: {}\n", .{err});
                 const err_msg = switch (err) {

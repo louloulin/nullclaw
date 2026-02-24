@@ -801,7 +801,7 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16) !void {
                                 // Build session key using bearer token if available
                                 var sk_buf: [128]u8 = undefined;
                                 const session_key = std.fmt.bufPrint(&sk_buf, "webhook:{s}", .{bearer orelse "anon"}) catch "webhook:anon";
-                                const reply = sm.processMessage(session_key, msg_text) catch null;
+                                const reply = sm.processMessage("webchat", session_key, msg_text) catch null;
                                 if (reply) |r| {
                                     defer allocator.free(r);
                                     const json_resp = std.fmt.allocPrint(req_allocator, "{{\"status\":\"ok\",\"response\":\"{s}\"}}", .{r}) catch null;
@@ -889,7 +889,7 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16) !void {
                             if (session_mgr_opt) |*sm| {
                                 var kb: [64]u8 = undefined;
                                 const sk = std.fmt.bufPrint(&kb, "telegram:{d}", .{chat_id.?}) catch "telegram:0";
-                                const reply = sm.processMessage(sk, msg_text.?) catch null;
+                                const reply = sm.processMessage("telegram", sk, msg_text.?) catch null;
                                 if (reply) |r| {
                                     defer allocator.free(r);
                                     // Send reply back to Telegram

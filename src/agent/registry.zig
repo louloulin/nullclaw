@@ -33,9 +33,9 @@ const Memory = memory_mod.Memory;
 const observability = @import("../observability.zig");
 const Observer = observability.Observer;
 const config_types = @import("../config_types.zig");
-const AgentInstanceConfig = config_types.AgentInstanceConfig;
-const ChannelAgentRouting = config_types.ChannelAgentRouting;
-const MultiAgentConfig = config_types.MultiAgentConfig;
+pub const AgentInstanceConfig = config_types.AgentInstanceConfig;
+pub const ChannelAgentRouting = config_types.ChannelAgentRouting;
+pub const MultiAgentConfig = config_types.MultiAgentConfig;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // AgentFactory
@@ -213,7 +213,7 @@ pub const AgentRegistry = struct {
 
     /// Select an agent factory based on channel and routing mode
     pub fn selectAgent(
-        self: *const AgentRegistry,
+        self: *AgentRegistry,
         channel_type: []const u8,
         session_key: []const u8,
     ) !*AgentFactory {
@@ -273,11 +273,8 @@ pub const AgentRegistry = struct {
     }
 
     /// Get factory by ID (for direct lookup)
-    pub fn getFactory(self: *const AgentRegistry, id: []const u8) ?*AgentFactory {
-        if (self.factories.get(id)) |*factory| {
-            return factory;
-        }
-        return null;
+    pub fn getFactory(self: *AgentRegistry, id: []const u8) ?*AgentFactory {
+        return self.factories.getPtr(id);
     }
 
     /// Clean up resources
@@ -305,7 +302,7 @@ pub const AgentRegistry = struct {
 
     /// Sticky mode: same session always gets same agent
     fn selectSticky(
-        self: *const AgentRegistry,
+        self: *AgentRegistry,
         channel: []const u8,
         session: []const u8,
         agent_ids: []const []const u8,
@@ -331,7 +328,7 @@ pub const AgentRegistry = struct {
 
         // Get or create counter for this channel
         const counter_ptr = try self.round_robin_counters.getOrPut(self.alloc, channel);
-        if (!counter_ptr.exists) {
+        if (!counter_ptr.found_existing) {
             counter_ptr.key_ptr.* = try self.alloc.dupe(u8, channel);
             counter_ptr.value_ptr.* = 0;
         }
@@ -346,7 +343,7 @@ pub const AgentRegistry = struct {
 
     /// Random mode: random selection for each session
     fn selectRandom(
-        self: *const AgentRegistry,
+        self: *AgentRegistry,
         agent_ids: []const []const u8,
     ) !?*AgentFactory {
         if (agent_ids.len == 0) return null;
@@ -359,7 +356,7 @@ pub const AgentRegistry = struct {
 
     /// Default mode: always use default_agent or first in list
     fn selectDefault(
-        self: *const AgentRegistry,
+        self: *AgentRegistry,
         routing: ChannelAgentRouting,
     ) !?*AgentFactory {
         // Use default_agent if specified

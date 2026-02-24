@@ -9,6 +9,8 @@ const Config = @import("config.zig").Config;
 const telegram = @import("channels/telegram.zig");
 const session_mod = @import("session.zig");
 const providers = @import("providers/root.zig");
+const agent_registry = @import("agent/registry.zig");
+const AgentRegistry = agent_registry.AgentRegistry;
 const memory_mod = @import("memory/root.zig");
 const observability = @import("observability.zig");
 const tools_mod = @import("tools/root.zig");
@@ -49,7 +51,8 @@ pub const ProviderHolder = providers.ProviderHolder;
 pub const ChannelRuntime = struct {
     allocator: std.mem.Allocator,
     session_mgr: session_mod.SessionManager,
-    provider_holder: *ProviderHolder,
+    agent_registry: *AgentRegistry, // Changed from ProviderHolder
+    provider_holder: *ProviderHolder, // Keep for backward compatibility with legacy mode
     tools: []const tools_mod.Tool,
     mem: ?memory_mod.Memory,
     noop_obs: *observability.NoopObserver,
@@ -69,7 +72,14 @@ pub const ChannelRuntime = struct {
 
         holder.* = ProviderHolder.fromConfig(allocator, config.default_provider, resolved_key);
 
-        const provider_i = holder.provider();
+        // Agent Registry — creates multi-agent routing or legacy single-agent mode
+        const registry_ptr = try allocator.create(AgentRegistry);
+        errdefer allocator.destroy(registry_ptr);
+        registry_ptr.* = try AgentRegistry.fromConfig(
+            allocator,
+            config.multi_agent,
+            holder,
+        );
 
         // MCP tools
         const mcp_tools: ?[]const tools_mod.Tool = if (config.mcp_servers.len > 0)
@@ -114,14 +124,15 @@ pub const ChannelRuntime = struct {
         noop_obs.* = .{};
         const obs = noop_obs.observer();
 
-        // Session manager
-        const session_mgr = session_mod.SessionManager.init(allocator, config, provider_i, tools, mem_opt, obs);
+        // Session manager — now uses AgentRegistry instead of single Provider
+        const session_mgr = session_mod.SessionManager.init(allocator, config, registry_ptr, tools, mem_opt, obs);
 
         // Self — heap-allocated so pointers remain stable
         const self = try allocator.create(ChannelRuntime);
         self.* = .{
             .allocator = allocator,
             .session_mgr = session_mgr,
+            .agent_registry = registry_ptr,
             .provider_holder = holder,
             .tools = tools,
             .mem = mem_opt,
@@ -135,6 +146,8 @@ pub const ChannelRuntime = struct {
         self.session_mgr.deinit();
         if (self.tools.len > 0) alloc.free(self.tools);
         alloc.destroy(self.noop_obs);
+        self.agent_registry.deinit();
+        alloc.destroy(self.agent_registry);
         alloc.destroy(self.provider_holder);
         alloc.destroy(self);
     }
@@ -222,7 +235,7 @@ pub fn runTelegramLoop(
             // Typing indicator
             typing.start(msg.sender);
 
-            const reply = runtime.session_mgr.processMessage(session_key, msg.content) catch |err| {
+            const reply = runtime.session_mgr.processMessage("telegram", session_key, msg.content) catch |err| {
                 typing.stop();
                 log.err("Agent error: {}", .{err});
                 const err_msg: []const u8 = switch (err) {
