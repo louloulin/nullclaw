@@ -1,79 +1,105 @@
 # Multi-Agent Routing
 
-> **Status: Design Specification**
+> **Status: ✅ Implemented**
 >
-> This document describes planned architecture. The following components do NOT yet exist:
-> - `src/agent/router.zig` - AgentRouter implementation
-> - `AgentRoutingConfig` and `AgentRoute` structs in `src/config_types.zig`
-> - Router integration in `SessionManager`
->
-> Current state: `NamedAgentConfig` exists and is used by the `delegate` tool for subagent spawning.
-> Multi-agent routing requires the additional components documented here.
+> Multi-agent routing is fully implemented and available in NullClaw.
+> Implementation: `src/agent/registry.zig` (~470 lines)
+> Configuration: `src/config_types.zig` - `MultiAgentConfig`, `AgentInstanceConfig`, `ChannelAgentRouting`
 
 ## Overview
 
-Multi-Agent Routing enables channel-to-agent mapping, allowing different messaging channels (Telegram, Discord, Slack, etc.) to be routed to specialized agents with distinct configurations. This feature supports scenarios like:
+Multi-Agent Routing enables channel-to-agent mapping with intelligent routing strategies. This feature allows different messaging channels (Telegram, Discord, Slack, etc.) to route sessions to specialized agents with distinct provider, model, and system prompt configurations.
 
-- **Dedicated support agents**: Route customer inquiries to agents with support-specific system prompts
-- **Language-specific agents**: Route messages from different regions to agents trained in local languages
-- **Domain-specialized agents**: Route technical queries to engineering agents, sales queries to sales agents
-- **Priority-based routing**: Route VIP users to premium agents with faster models
+### Key Features
+
+- **Multiple Routing Strategies**: sticky, round_robin, random, default
+- **Provider Flexibility**: Each agent can use a different provider (Anthropic, OpenAI, OpenRouter, etc.)
+- **Model Selection**: Per-agent model configuration with custom temperature and settings
+- **System Prompt Overrides**: Agent-specific personas and behaviors
+- **Session Persistence**: Sticky mode maintains agent continuity across session lifetime
+
+### Use Cases
+
+- **Dedicated Support Agents**: Route customer inquiries to agents with support-specific system prompts
+- **Domain Specialization**: Route technical queries to agents with GPT-4, sales queries to agents with Claude
+- **Load Balancing**: Distribute sessions across multiple providers or models
+- **A/B Testing**: Test different models or prompts with random or round_robin routing
+- **Priority Routing**: Route VIP channels to premium models (Claude Opus vs Sonnet)
 
 ## Architecture
 
 ### Core Components
 
-1. **AgentRouter** (`src/agent/router.zig`) - Selects the appropriate agent based on channel, sender, and message context
-2. **NamedAgentConfig** (`src/config_types.zig`) - Configuration for named agents with provider/model/prompt settings
-3. **ChannelRuntime** (`src/channel_loop.zig`) - Uses the router to select agents for incoming messages
-4. **SessionManager** (`src/session.zig`) - Manages per-session agent instances
+1. **AgentFactory** (`src/agent/registry.zig`) - Factory for creating Agent instances with specific provider/model configuration
+2. **AgentRegistry** (`src/agent/registry.zig`) - Manages multiple factories with routing logic and strategy selection
+3. **Session** (`src/session.zig`) - Extended to track `agent_id` for multi-agent sessions
+4. **SessionManager** (`src/session.zig`) - Uses `AgentRegistry` for agent selection instead of single provider
+5. **ChannelRuntime** (`src/channel_loop.zig`) - Creates `AgentRegistry` from config and passes channel_type for routing
 
-### Configuration
+### Component Relationships
 
-Add named agents to your `config.json`:
+```
+Config (MultiAgentConfig)
+    ↓
+AgentRegistry
+    ├── AgentFactory[] (indexed by agent_id)
+    └── selectAgent(channel_type, session_key) → AgentFactory
+        ↓
+    AgentFactory.createAgent() → Agent
+        ↓
+Session (tracks agent_id)
+```
+
+## Configuration
+
+Enable multi-agent routing in your `config.json`:
 
 ```json
 {
-  "agents": [
-    {
-      "name": "support",
-      "provider": "anthropic",
-      "model": "claude-sonnet-4",
-      "system_prompt": "You are a helpful customer support agent. Be concise and empathetic."
-    },
-    {
-      "name": "engineering",
-      "provider": "openai",
-      "model": "gpt-4o",
-      "system_prompt": "You are a senior software engineer. Focus on technical accuracy."
-    },
-    {
-      "name": "sales",
-      "provider": "anthropic",
-      "model": "claude-sonnet-4",
-      "system_prompt": "You are a sales assistant. Be friendly and focus on value propositions."
-    }
-  ],
-  "agent_routing": {
-    "default_agent": "support",
-    "routes": [
+  "multi_agent": {
+    "enabled": true,
+    "agents": [
       {
-        "channels": ["telegram", "discord"],
-        "agent": "support"
+        "id": "claude-default",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-20250514",
+        "temperature": 0.7,
+        "system_prompt": "You are a helpful AI assistant."
       },
       {
-        "channels": ["slack"],
-        "senders": ["engineering-*", "dev-*"],
-        "agent": "engineering"
+        "id": "gpt4-coder",
+        "provider": "openai",
+        "model": "gpt-4o",
+        "temperature": 0.2,
+        "system_prompt": "You are an expert coding assistant. Focus on technical accuracy and best practices.",
+        "max_tokens": 4096
       },
       {
-        "channels": ["slack"],
-        "agent": "sales"
+        "id": "claude-opus-premium",
+        "provider": "anthropic",
+        "model": "claude-opus-4",
+        "temperature": 0.8,
+        "system_prompt": "You are a premium research assistant with broad knowledge and analytical capabilities."
+      }
+    ],
+    "routing": [
+      {
+        "channel_type": "telegram",
+        "mode": "round_robin",
+        "agent_ids": ["claude-default", "gpt4-coder"],
+        "default_agent": "claude-default"
       },
       {
-        "channels": ["*"],
-        "senders": ["vip-*", "premium-*"],
-        "agent": "premium"
+        "channel_type": "discord",
+        "mode": "sticky",
+        "agent_ids": ["claude-default"],
+        "default_agent": "claude-default"
+      },
+      {
+        "channel_type": "slack",
+        "mode": "random",
+        "agent_ids": ["gpt4-coder", "claude-opus-premium"],
+        "default_agent": "claude-opus-premium"
       }
     ]
   }
@@ -83,215 +109,495 @@ Add named agents to your `config.json`:
 ### Configuration Schema
 
 ```zig
-pub const AgentRoute = struct {
-    /// Channels to match (supports "*" wildcard). Empty = match all.
-    channels: []const []const u8 = &.{},
-    /// Sender patterns to match (supports "*" wildcard). Empty = match all.
-    senders: []const []const u8 = &.{},
-    /// Target agent name (must exist in agents list)
-    agent: []const u8,
-    /// Optional priority (higher = checked first). Default: 0.
-    priority: i32 = 0,
+/// Individual agent instance configuration
+pub const AgentInstanceConfig = struct {
+    /// Unique identifier for this agent (e.g., "claude-default", "gpt4-coder")
+    id: []const u8,
+
+    /// Provider name (anthropic, openai, openrouter, ollama, etc.)
+    provider: []const u8,
+
+    /// Model name (claude-sonnet-4, gpt-4o, etc.)
+    model: []const u8,
+
+    /// Optional: Temperature (0.0-1.0)
+    temperature: ?f64 = null,
+
+    /// Optional: Max tokens per response
+    max_tokens: ?u32 = null,
+
+    /// Optional: System prompt override
+    system_prompt: ?[]const u8 = null,
+
+    /// Optional: Reasoning effort (for Claude models)
+    reasoning_effort: ?[]const u8 = null,
+
+    /// Optional: Base URL override (for compatible endpoints)
+    base_url: ?[]const u8 = null,
 };
 
-pub const AgentRoutingConfig = struct {
-    /// Default agent when no route matches
-    default_agent: []const u8 = "default",
-    /// Ordered list of routing rules
-    routes: []const AgentRoute = &.{},
+/// Routing configuration for a channel
+pub const ChannelAgentRouting = struct {
+    /// Channel type this routing applies to (telegram, discord, slack, etc.)
+    channel_type: []const u8,
+
+    /// Routing strategy: sticky, round_robin, random, default
+    mode: []const u8 = "sticky",
+
+    /// List of agent IDs to route to (must match AgentInstanceConfig.id)
+    agent_ids: []const []const u8,
+
+    /// Optional: default agent if list is empty or selection fails
+    default_agent: ?[]const u8 = null,
+};
+
+/// Multi-agent configuration
+pub const MultiAgentConfig = struct {
+    /// Enable multi-agent routing (false = use legacy single-provider mode)
+    enabled: bool = false,
+
+    /// Agent instance definitions
+    agents: []AgentInstanceConfig = &.{},
+
+    /// Per-channel routing rules
+    routing: []ChannelAgentRouting = &.{},
 };
 ```
 
-## Routing Logic
+## Routing Strategies
 
-The router evaluates routes in priority order (highest first), then by definition order:
+### Sticky Mode (Default)
 
-1. **Channel Match**: Check if message channel matches route's `channels` list
-   - `["telegram", "discord"]` - matches Telegram OR Discord
-   - `["*"]` - matches any channel
-   - `[]` - matches any channel
+Same session always gets the same agent using hash-based selection. This maintains conversation continuity and context.
 
-2. **Sender Match**: Check if sender ID matches route's `senders` list
-   - `["user-123", "admin-*"]` - matches exact ID or pattern
-   - `["*"]` - matches any sender
-   - `[]` - matches any sender
+**Best for**: Long-running conversations, chatbots, support agents
 
-3. **First Match Wins**: Return the first route where both channel AND sender match
-
-4. **Fallback**: If no routes match, return `default_agent`
-
-### Example Routing Flow
-
+```json
+{
+  "channel_type": "telegram",
+  "mode": "sticky",
+  "agent_ids": ["agent-1", "agent-2"],
+  "default_agent": "agent-1"
+}
 ```
-Incoming message from Slack, sender: "dev-alice"
 
-1. Check route: channels=["telegram"], agent="support" → NO (channel mismatch)
-2. Check route: channels=["slack"], senders=["engineering-*", "dev-*"], agent="engineering"
-   → Channel matches (slack)
-   → Sender matches (dev-* matches dev-alice)
-   → Return "engineering"
+**How it works**:
+- Session key is hashed to select an agent
+- Same session key always gets same agent
+- Different sessions are distributed across available agents
 
-Result: Message routed to "engineering" agent
+### Round Robin Mode
+
+Distribute sessions across agents in sequential order. Each new session gets the next agent in the list.
+
+**Best for**: Load balancing, fair distribution, A/B testing
+
+```json
+{
+  "channel_type": "discord",
+  "mode": "round_robin",
+  "agent_ids": ["agent-1", "agent-2", "agent-3"]
+}
 ```
+
+**How it works**:
+- First session → agent-1
+- Second session → agent-2
+- Third session → agent-3
+- Fourth session → agent-1 (cycles back)
+
+### Random Mode
+
+Random selection for each new session. Sessions are distributed randomly across available agents.
+
+**Best for**: A/B testing, randomized experiments, avoiding bias
+
+```json
+{
+  "channel_type": "slack",
+  "mode": "random",
+  "agent_ids": ["claude-sonnet", "claude-opus", "gpt-4o"]
+}
+```
+
+**How it works**:
+- Each new session picks a random agent from the list
+- Distribution is roughly uniform over many sessions
+- No guarantee of equal distribution in small samples
+
+### Default Mode
+
+Always use the first agent in the list or the `default_agent` if specified.
+
+**Best for**: Simple routing, testing, single-agent scenarios
+
+```json
+{
+  "channel_type": "webchat",
+  "mode": "default",
+  "agent_ids": ["claude-default"],
+  "default_agent": "claude-default"
+}
+```
+
+**How it works**:
+- Always returns `default_agent` if specified
+- Otherwise returns first agent in `agent_ids`
+- No actual routing logic
 
 ## Implementation Details
 
-### AgentRouter API
+### AgentFactory API
 
 ```zig
-const AgentRouter = struct {
-    /// Initialize from config
-    pub fn init(allocator: Allocator, config: *const Config) !AgentRouter;
+/// Factory for creating Agent instances with specific provider/model configuration
+pub const AgentFactory = struct {
+    alloc: std.mem.Allocator,
+    id: []const u8,
+    provider: Provider,
+    model_name: []const u8,
+    temperature: f64,
+    max_tokens: ?u32,
+    system_prompt_override: ?[]const u8,
+    reasoning_effort: ?[]const u8,
 
-    /// Select agent for a given channel/sender combination
-    pub fn selectAgent(self: *AgentRouter, channel: []const u8, sender: []const u8) []const u8;
+    /// Create an AgentFactory from an AgentInstanceConfig
+    pub fn fromConfig(
+        alloc: std.mem.Allocator,
+        config: AgentInstanceConfig,
+        global_providers: *const ProviderHolder,
+    ) !AgentFactory;
 
-    /// Get full agent config by name
-    pub fn getAgentConfig(self: *AgentRouter, name: []const u8) ?NamedAgentConfig;
+    /// Create an Agent instance from this factory's configuration
+    pub fn createAgent(
+        self: *const AgentFactory,
+        tools: []const Tool,
+        mem: ?Memory,
+        observer: Observer,
+    ) !Agent;
 
-    /// Check if a named agent exists
-    pub fn hasAgent(self: *AgentRouter, name: []const u8) bool;
+    /// Clean up resources
+    pub fn deinit(self: *AgentFactory) void;
 };
 ```
 
-### Pattern Matching
-
-Sender patterns support glob-style wildcards:
-- `*` - matches any characters
-- `?` - matches single character
-- `prefix-*` - matches prefix followed by anything
-- `*-suffix` - matches anything ending with suffix
+### AgentRegistry API
 
 ```zig
-fn matchPattern(pattern: []const u8, value: []const u8) bool {
-    // Simple glob implementation
-    if (std.mem.eql(u8, pattern, "*")) return true;
-    if (std.mem.endsWith(u8, pattern, "*")) {
-        const prefix = pattern[0..pattern.len-1];
-        return std.mem.startsWith(u8, value, prefix);
-    }
-    if (std.mem.startsWith(u8, pattern, "*")) {
-        const suffix = pattern[1..];
-        return std.mem.endsWith(u8, value, suffix);
-    }
-    return std.mem.eql(u8, pattern, value);
-}
+/// Registry for managing multiple AgentFactory instances with routing strategies
+pub const AgentRegistry = struct {
+    alloc: std.mem.Allocator,
+    factories: std.StringHashMap(AgentFactory),
+    routing_configs: []ChannelAgentRouting,
+    round_robin_counters: std.StringHashMap(usize),
+
+    /// Create AgentRegistry from MultiAgentConfig
+    pub fn fromConfig(
+        alloc: std.mem.Allocator,
+        config: MultiAgentConfig,
+        provider_holder: *const ProviderHolder,
+    ) !AgentRegistry;
+
+    /// Select an agent factory based on channel_type and session_key
+    pub fn selectAgent(
+        self: *AgentRegistry,
+        channel_type: []const u8,
+        session_key: []const u8,
+    ) !*AgentFactory;
+
+    /// Get an agent factory by ID
+    pub fn getFactory(self: *AgentRegistry, agent_id: []const u8) ?*AgentFactory;
+
+    /// Check if multi-agent mode is enabled
+    pub fn isEnabled(self: *AgentRegistry) bool;
+
+    /// Clean up resources
+    pub fn deinit(self: *AgentRegistry) void;
+};
 ```
 
-### Session Integration (Planned)
+### Session Integration
 
-The `SessionManager` will create agent instances on-demand using the router:
+The `Session` struct tracks the assigned `agent_id` for multi-agent sessions:
 
 ```zig
-// PLANNED API - Not yet implemented
-pub fn processMessage(self: *SessionManager, session_key: []const u8, message: []const u8) ![]const u8 {
-    // Parse channel from session_key (e.g., "telegram:user-123")
-    const channel = extractChannel(session_key);
-    const sender = extractSender(session_key);
+pub const Session = struct {
+    // ... existing fields ...
+    agent_id: ?[]const u8 = null,  // NEW: tracks which agent this session uses
+    // ...
+};
+```
 
-    // Select agent via router
-    const agent_name = self.router.selectAgent(channel, sender);
-    const agent_cfg = self.router.getAgentConfig(agent_name);
+The `SessionManager` uses `AgentRegistry` for agent selection:
 
-    // Get or create session with the selected agent
-    const session = try self.getOrCreateSession(session_key, agent_cfg);
-    return session.agent.turn(message);
+```zig
+pub fn getOrCreate(
+    self: *SessionManager,
+    session_key: []const u8,
+    channel_type: []const u8,  // NEW: passed for routing
+    tools: []const Tool,
+    observer: Observer,
+) !*Session {
+    // If multi-agent enabled, select agent via registry
+    if (self.agent_registry) |registry| {
+        const factory = try registry.selectAgent(channel_type, session_key);
+        const agent = try factory.createAgent(tools, self.memory, observer);
+        session.agent_id = factory.id;  // Track agent assignment
+    }
+    // ...
 }
 ```
 
-**Current SessionManager** (`src/session.zig`) uses a single provider and does not yet support multi-agent routing.
+### ChannelRuntime Integration
 
-## Use Cases
+```zig
+// In src/channel_loop.zig
+const agent_registry = if (config.multi_agent.enabled)
+    try AgentRegistry.fromConfig(allocator, config.multi_agent, &provider_holder)
+else
+    null;
 
-### 1. Channel-Specific Agents
+// SessionManager uses registry for agent selection
+const session_mgr = try SessionManager.init(
+    allocator,
+    &memory,
+    tools,
+    .{ .agent_registry = agent_registry },  // Pass registry
+);
+
+// Telegram loop passes channel_type
+_ = try session_mgr.getOrCreate(
+    session_key,
+    "telegram",  // Channel type for routing
+    tools,
+    observer,
+);
+```
+
+## Usage Examples
+
+### Example 1: Channel-Specific Agents
 
 ```json
 {
-  "agents": [
-    {"name": "telegram-bot", "provider": "anthropic", "model": "claude-sonnet-4", "system_prompt": "..."},
-    {"name": "discord-bot", "provider": "openai", "model": "gpt-4o", "system_prompt": "..."}
-  ],
-  "agent_routing": {
-    "routes": [
-      {"channels": ["telegram"], "agent": "telegram-bot"},
-      {"channels": ["discord"], "agent": "discord-bot"}
+  "multi_agent": {
+    "enabled": true,
+    "agents": [
+      {
+        "id": "telegram-bot",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4",
+        "system_prompt": "You are a helpful Telegram bot assistant."
+      },
+      {
+        "id": "discord-bot",
+        "provider": "openai",
+        "model": "gpt-4o",
+        "system_prompt": "You are a knowledgeable Discord community moderator."
+      }
+    ],
+    "routing": [
+      {
+        "channel_type": "telegram",
+        "mode": "default",
+        "agent_ids": ["telegram-bot"]
+      },
+      {
+        "channel_type": "discord",
+        "mode": "default",
+        "agent_ids": ["discord-bot"]
+      }
     ]
   }
 }
 ```
 
-### 2. Sender-Based VIP Routing
+### Example 2: Load Balancing Across Providers
 
 ```json
 {
-  "agents": [
-    {"name": "premium", "provider": "anthropic", "model": "claude-opus-4", "system_prompt": "..."},
-    {"name": "standard", "provider": "anthropic", "model": "claude-sonnet-4", "system_prompt": "..."}
-  ],
-  "agent_routing": {
-    "default_agent": "standard",
-    "routes": [
-      {"senders": ["vip-*", "premium-*"], "agent": "premium"}
+  "multi_agent": {
+    "enabled": true,
+    "agents": [
+      {
+        "id": "claude-1",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4"
+      },
+      {
+        "id": "claude-2",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4"
+      },
+      {
+        "id": "gpt4",
+        "provider": "openai",
+        "model": "gpt-4o"
+      }
+    ],
+    "routing": [
+      {
+        "channel_type": "slack",
+        "mode": "round_robin",
+        "agent_ids": ["claude-1", "claude-2", "gpt4"]
+      }
     ]
   }
 }
 ```
 
-### 3. Multi-Tenant Workspace Routing
+### Example 3: A/B Testing Models
 
 ```json
 {
-  "agents": [
-    {"name": "acme-agent", "system_prompt": "You are the ACME Corp assistant..."},
-    {"name": "globex-agent", "system_prompt": "You are the Globex Inc assistant..."}
-  ],
-  "agent_routing": {
-    "routes": [
-      {"channels": ["slack"], "senders": ["acme-*"], "agent": "acme-agent"},
-      {"channels": ["slack"], "senders": ["globex-*"], "agent": "globex-agent"}
+  "multi_agent": {
+    "enabled": true,
+    "agents": [
+      {
+        "id": "test-a",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4",
+        "system_prompt": "You are Test Assistant A. Be concise and direct."
+      },
+      {
+        "id": "test-b",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4",
+        "system_prompt": "You are Test Assistant B. Be detailed and explanatory."
+      }
+    ],
+    "routing": [
+      {
+        "channel_type": "telegram",
+        "mode": "random",
+        "agent_ids": ["test-a", "test-b"]
+      }
     ]
   }
 }
 ```
+
+### Example 4: Specialized Domain Agents
+
+```json
+{
+  "multi_agent": {
+    "enabled": true,
+    "agents": [
+      {
+        "id": "coding-agent",
+        "provider": "openai",
+        "model": "gpt-4o",
+        "temperature": 0.2,
+        "system_prompt": "You are an expert software engineer. Focus on clean, efficient code with proper error handling."
+      },
+      {
+        "id": "writing-agent",
+        "provider": "anthropic",
+        "model": "claude-opus-4",
+        "temperature": 0.8,
+        "system_prompt": "You are a creative writing assistant. Help with storytelling, articles, and content creation."
+      },
+      {
+        "id": "research-agent",
+        "provider": "anthropic",
+        "model": "claude-opus-4",
+        "temperature": 0.5,
+        "system_prompt": "You are a research assistant. Provide accurate, well-sourced information with citations."
+      }
+    ],
+    "routing": [
+      {
+        "channel_type": "discord",
+        "mode": "sticky",
+        "agent_ids": ["coding-agent", "writing-agent", "research-agent"]
+      }
+    ]
+  }
+}
+```
+
+## Migration from Single-Agent Mode
+
+### Before (Legacy Single-Provider)
+
+```json
+{
+  "provider": "anthropic",
+  "model": "claude-sonnet-4",
+  "api_key": "sk-ant-..."
+}
+```
+
+### After (Multi-Agent)
+
+```json
+{
+  "providers": [
+    {
+      "name": "anthropic",
+      "api_key": "sk-ant-..."
+    }
+  ],
+  "multi_agent": {
+    "enabled": true,
+    "agents": [
+      {
+        "id": "default",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4"
+      }
+    ],
+    "routing": [
+      {
+        "channel_type": "telegram",
+        "mode": "default",
+        "agent_ids": ["default"]
+      }
+    ]
+  }
+}
+```
+
+**Key changes**:
+1. Move API keys to `providers` array with named providers
+2. Set `multi_agent.enabled = true`
+3. Define agents with `id`, `provider`, `model`
+4. Add routing rules per channel type
 
 ## Performance Considerations
 
-- Routes are evaluated in memory with O(n) complexity where n = number of routes
-- Pattern matching is optimized for common wildcard patterns
-- Agent configs are cached after first lookup
-- Consider using `priority` field for frequently-matched routes
+- **Memory**: Each `AgentFactory` holds a Provider instance. Memory usage scales with number of unique providers.
+- **Routing Selection**: O(1) lookup for all modes. Sticky mode uses hashing, round_robin uses counter.
+- **Session Creation**: Agent instances are created on-demand per session (not pre-created).
+- **Provider Pooling**: Multiple agents using the same provider share the underlying Provider instance.
 
 ## Error Handling
 
-- If a route references a non-existent agent, the router falls back to `default_agent`
-- If `default_agent` doesn't exist, the router falls back to the first configured agent
-- If no agents are configured, the router returns null (caller handles fallback to default agent)
+- **Missing Agent ID**: Falls back to `default_agent` or first agent in list
+- **Unknown Provider**: Returns error during initialization. Check provider names in `providers` config.
+- **Empty Agent List**: Returns error. At least one agent must be configured.
+- **Invalid Mode**: Defaults to "sticky" mode. Valid modes: sticky, round_robin, random, default.
 
-## Testing (After Implementation)
+## Testing
+
+Run multi-agent routing tests:
 
 ```bash
-# Run router tests (available after implementation)
-zig build test -- router
+# Test all registry tests
+zig build test --agent-registry
 
-# Test specific routing scenarios
-zig build test -- "AgentRouter.*"
+# Test specific routing strategy
+zig build test --AgentRegistry.selectAgent
+
+# Test session integration
+zig build test --SessionManager.multi_agent
 ```
-
-## Implementation Checklist
-
-- [ ] Add `AgentRoute` struct to `src/config_types.zig`
-- [ ] Add `AgentRoutingConfig` struct to `src/config_types.zig`
-- [ ] Create `src/agent/router.zig` with `AgentRouter` implementation
-- [ ] Add routing config parsing to config loader
-- [ ] Integrate router into `SessionManager` or `ChannelRuntime`
-- [ ] Add unit tests for pattern matching and route selection
-- [ ] Update integrations documentation
 
 ## Related Documentation
 
-- **Config Types**: `src/config_types.zig` - `NamedAgentConfig` struct (existing)
-- **Delegate Tool**: `src/tools/delegate.zig` - Uses `NamedAgentConfig` for subagents (existing)
-- **Session**: `src/session.zig` - Session management (existing, single-provider)
-- **Channel Loop**: `src/channel_loop.zig` - Channel runtime (existing)
-
-> Note: `named-agents.md`, `channels.md`, and `sessions.md` documentation pages do not yet exist.
+- **Configuration**: `src/config_types.zig` - `MultiAgentConfig`, `AgentInstanceConfig`, `ChannelAgentRouting`
+- **Implementation**: `src/agent/registry.zig` - `AgentRegistry`, `AgentFactory`
+- **Sessions**: `src/session.zig` - Multi-agent session management
+- **Channels**: `src/channel_loop.zig` - ChannelRuntime integration
+- **Providers**: `src/providers/root.zig` - Provider configuration and initialization
