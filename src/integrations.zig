@@ -144,6 +144,7 @@ const all_integrations_list = [_]IntegrationEntry{
     .{ .name = "Voice Wake Word", .description = "Voice wake word detection", .category = .tools_automation, .status = .available },
     .{ .name = "Talk Mode", .description = "Continuous voice conversation", .category = .tools_automation, .status = .available },
     .{ .name = "Gmail", .description = "Email triggers via Pub/Sub", .category = .tools_automation, .status = .available },
+    .{ .name = "Location", .description = "GPS and IP geolocation", .category = .tools_automation, .status = .available },
     .{ .name = "1Password", .description = "Secure credentials", .category = .tools_automation, .status = .coming_soon },
     .{ .name = "Weather", .description = "Forecasts & conditions", .category = .tools_automation, .status = .coming_soon },
     .{ .name = "Canvas", .description = "Visual workspace + A2UI", .category = .tools_automation, .status = .available },

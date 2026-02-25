@@ -100,6 +100,7 @@ pub const path_security = @import("path_security.zig");
 pub const process_util = @import("process_util.zig");
 pub const canvas = @import("canvas.zig");
 pub const tailscale = @import("tailscale.zig");
+pub const location = @import("location.zig");
 
 // ── Core types ──────────────────────────────────────────────────────
 
@@ -288,6 +289,8 @@ pub fn allTools(
         event_bus: ?*@import("../bus.zig").Bus = null,
         /// Enable Tailscale serve/funnel tools
         tailscale_enabled: bool = false,
+        /// Enable location services (IP-based geolocation, device location)
+        location_enabled: bool = true,
     },
 ) ![]Tool {
     var list: std.ArrayList(Tool) = .{};
@@ -459,6 +462,17 @@ pub fn allTools(
         const tst = try allocator.create(tailscale.TailscaleTool);
         tst.* = .{ .workspace_dir = workspace_dir };
         try list.append(allocator, tst.tool());
+    }
+
+    // Location services (IP geolocation, device GPS)
+    if (opts.location_enabled) {
+        const lt = try allocator.create(location.LocationTool);
+        lt.* = .{};
+        try list.append(allocator, lt.tool());
+
+        const devloc = try allocator.create(location.DeviceLocationTool);
+        devloc.* = .{};
+        try list.append(allocator, devloc.tool());
     }
 
     // MCP tools (pre-initialized externally)

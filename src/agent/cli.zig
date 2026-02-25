@@ -108,6 +108,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .http_enabled = cfg.http_request.enabled,
         .browser_enabled = cfg.browser.enabled,
         .tailscale_enabled = true,
+        .location_enabled = true,
         .mcp_tools = mcp_tools,
         .agents = cfg.agents,
         .fallback_api_key = resolved_api_key,

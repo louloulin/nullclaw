@@ -1,0 +1,45 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nullclaw-config
+  namespace: nullclaw
+  labels:
+    app: nullclaw
+data:
+  # Default LLM Provider Configuration
+  DEFAULT_PROVIDER: "openrouter"
+  DEFAULT_MODEL: "anthropic/claude-sonnet-4"
+  DEFAULT_TEMPERATURE: "0.7"
+
+  # Gateway Configuration
+  GATEWAY_PORT: "8080"
+  GATEWAY_HOST: "0.0.0.0"
+  ALLOW_PUBLIC_BIND: "true"
+
+  # Memory Backend (sqlite, redis, markdown, lucid, none)
+  MEMORY_BACKEND: "sqlite"
+  MEMORY_PATH: "/nullclaw-data/.nullclaw/memory.db"
+
+  # Redis Configuration (if MEMORY_BACKEND=redis)
+  REDIS_HOST: "redis-service"
+  REDIS_PORT: "6379"
+  REDIS_DB: "0"
+  REDIS_KEY_PREFIX: "nullclaw:memory:"
+
+  # Workspace Directory
+  NULLCLAW_WORKSPACE: "/nullclaw-data/workspace"
+
+  # Logging Configuration
+  LOG_LEVEL: "info"
+  LOG_FORMAT: "text"  # or "json" for structured logging
+
+  # Tool Configuration
+  # Channel names to enable (comma-separated or "all")
+  ENABLED_CHANNELS: "all"
+
+  # Optional: Max tokens per request
+  # MAX_TOKENS: "4096"
+
+  # Optional: Streaming response delay (milliseconds)
+  # STREAM_DELAY: "50"

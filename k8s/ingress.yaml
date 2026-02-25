@@ -1,0 +1,59 @@
+---
+# Ingress configuration for external access
+# Requires an Ingress Controller (nginx-ingress, traefik, contour, etc.)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: nullclaw-ingress
+  namespace: nullclaw
+  labels:
+    app: nullclaw
+  annotations:
+    # Example: nginx-ingress annotations
+    kubernetes.io/ingress.class: "nginx"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    nginx.ingress.kubernetes.io/websocket-services: "nullclaw-service"
+
+    # Example: cert-manager for TLS (uncomment if using cert-manager)
+    # cert-manager.io/cluster-issuer: "letsencrypt-prod"
+
+    # Example: rate limiting
+    # nginx.ingress.kubernetes.io/limit-rps: "10"
+    # nginx.ingress.kubernetes.io/limit-connections: "5"
+
+spec:
+  # TLS configuration (uncomment if using TLS)
+  # tls:
+  #   - hosts:
+  #       - nullclaw.yourdomain.com
+  #     secretName: nullclaw-tls
+
+  rules:
+    - host: nullclaw.yourdomain.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: nullclaw-service
+                port:
+                  number: 8080
+
+    # Alternative: path-based routing under existing domain
+    # - host: api.yourdomain.com
+    #   http:
+    #     paths:
+    #       - path: /nullclaw
+    #         pathType: Prefix
+    #         backend:
+    #           service:
+    #             name: nullclaw-service
+    #             port:
+    #               number: 8080
+---
+# For internal cluster access only (no external ingress)
+# Use port-forward: kubectl port-forward -n nullclaw svc/nullclaw-service 8080:8080
