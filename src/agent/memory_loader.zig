@@ -55,12 +55,12 @@ pub fn enrichMessage(
     user_message: []const u8,
 ) ![]const u8 {
     const context = try loadContext(allocator, mem, user_message);
+    defer allocator.free(context);
+
     if (context.len == 0) {
-        allocator.free(context);
         return try allocator.dupe(u8, user_message);
     }
 
-    defer allocator.free(context);
     return try std.fmt.allocPrint(allocator, "{s}{s}", .{ context, user_message });
 }
 
