@@ -1,1348 +1,3033 @@
-# NullClaw 升级改造计划 v1.2
-## 目标：构建顶级 OpenClaw
+# NullClaw vs OpenClaw/Claude Agent SDK 差距分析与改进计划 v1.3
 
-**分析日期**: 2026-02-26
-**对比基准**: ZeroClaw (Rust, 88,875 行代码)
-**当前状态**: NullClaw (Zig, 87,725 行代码)
-
----
-
-## 🔍 ZeroClaw 深度分析
-
-### ZeroClaw 项目结构 (27 个核心模块)
-
-```
-zeroclaw/src/
-├── agent/              # Agent 核心引擎 (6 个文件)
-│   ├── agent.rs       # Agent 结构体与生命周期管理
-│   ├── dispatcher.rs  # Tool 调度器 (XML/JSON 格式)
-│   ├── loop_.rs       # 主循环 (compaction, streaming, approval)
-│   ├── classifier.rs  # 意图分类器
-│   ├── memory_loader.rs # 记忆加载器
-│   └── prompt.rs      # Prompt 模板系统
-├── runtime/            # Runtime 抽象层 (跨平台适配)
-│   └── traits.rs      # RuntimeAdapter trait
-├── tools/              # 工具系统 (30+ 工具, ~14K 行)
-│   ├── traits.rs      # Tool trait 定义
-│   ├── browser.rs     # 浏览器自动化 (2401 行, fantoccini)
-│   ├── composio.rs    # Composio 集成 (1110 行)
-│   ├── schema.rs      # 工具 Schema (838 行)
-│   ├── http_request.rs # HTTP 客户端 (882 行)
-│   ├── git_operations.rs # Git 操作 (813 行)
-│   ├── delegate.rs    # 子代理委托 (577 行)
-│   └── ...
-├── memory/             # 记忆系统 (11 个后端)
-│   ├── traits.rs      # Memory trait
-│   ├── sqlite.rs      # SQLite 持久化
-│   ├── postgres.rs    # PostgreSQL 后端
-│   ├── lucid.rs       # Lucid (cloud)
-│   ├── vector.rs      # 向量检索
-│   ├── chunker.rs     # 文本分块
-│   ├── embeddings.rs  # 向量嵌入
-│   └── response_cache.rs # 响应缓存
-├── channels/           # 通道系统 (16 个通道)
-├── providers/          # LLM Provider 抽象
-├── observability/      # 可观测性系统 (6 个后端)
-│   ├── traits.rs      # Observer trait
-│   ├── prometheus.rs  # Prometheus 指标导出
-│   ├── otel.rs        # OpenTelemetry 集成
-│   └── log.rs         # 日志观察者
-├── tunnel/             # 隧道系统 (4 个实现)
-├── approval/           # 审批流系统
-├── cost/               # 成本追踪
-├── rag/                # RAG 检索增强
-├── hardware/           # 硬件抽象层
-├── peripherals/        # 外设管理
-├── skills/             # 技能系统
-├── skillforge/         # 技能锻造 (AI 辅助开发)
-├── cron/               # Cron 调度 (增强版)
-├── service/            # 系统服务管理
-├── doctor/             # 诊断工具
-├── heartbeat/          # 心跳监控
-├── gateway/            # HTTP Gateway (Axum)
-├── daemon/             # 守护进程
-├── security/           # 安全策略
-└── config/             # 配置管理
-```
-
-### ZeroClaw 核心架构特性
-
-#### 1. Agent 循环引擎 (loop_.rs, ~1000+ 行)
-
-**关键特性**:
-- **Auto-compaction**: 自动对话历史压缩 (保留最近 20 条消息)
-- **Streaming**: 流式输出 (最小 80 字符块)
-- **Credential Scrubbing**: 自动脱敏敏感信息
-- **Approval Integration**: 内嵌审批流
-- **Tool Loop Limit**: 默认最多 10 次工具调用迭代
-
-```rust
-// 核心常量
-const DEFAULT_MAX_TOOL_ITERATIONS: usize = 10;
-const COMPACTION_KEEP_RECENT_MESSAGES: usize = 20;
-const COMPACTION_MAX_SOURCE_CHARS: usize = 12_000;
-const STREAM_CHUNK_MIN_CHARS: usize = 80;
-```
-
-**对比 NullClaw**:
-- ✅ NullClaw 已有基础 agent loop
-- ❌ 缺少 auto-compaction
-- ❌ 缺少 credential scrubbing
-- ❌ 缺少 tool iteration limit
-
-#### 2. Tool Dispatcher (dispatcher.rs, ~400+ 行)
-
-**两种模式**:
-- **XmlToolDispatcher**: XML 格式工具调用 (`<tool>...</tool>`)
-- **OpenAIToolDispatcher**: OpenAI function calling 格式
-
-**核心能力**:
-- 解析 LLM 响应中的工具调用
-- 格式化工具执行结果
-- 生成工具使用说明
-- 管理工具调用 ID
-
-**对比 NullClaw**:
-- ✅ NullClaw 已有基础 dispatcher
-- ❌ 只支持 XML 格式
-- ❌ 缺少 OpenAI function calling 支持
-
-#### 3. Memory 系统 (traits.rs, 11 个后端)
-
-**Memory Trait**:
-```rust
-pub trait Memory: Send + Sync {
-    async fn store(&self, key: &str, content: &str,
-                   category: MemoryCategory, session_id: Option<&str>) -> Result<()>;
-    async fn recall(&self, query: &str, limit: usize,
-                    session_id: Option<&str>) -> Result<Vec<MemoryEntry>>;
-    async fn get(&self, key: &str) -> Result<Option<MemoryEntry>>;
-    async fn list(&self, category: Option<&MemoryCategory>,
-                  session_id: Option<&str>) -> Result<Vec<MemoryEntry>>;
-    async fn forget(&self, key: &str) -> Result<bool>;
-    async fn count(&self) -> Result<usize>;
-    async fn health_check(&self) -> bool;
-}
-```
-
-**支持的后端**:
-- **SQLite**: 本地持久化
-- **PostgreSQL**: 生产级分布式存储
-- **Lucid**: 云端记忆服务
-- **Vector**: 向量检索 (HNSW 索引)
-- **ResponseCache**: LLM 响应缓存
-- **None**: 空实现 (测试用)
-
-**对比 NullClaw**:
-- ✅ 已有 SQLite + Vector
-- ❌ 缺少 PostgreSQL 支持
-- ❌ 缺少 Response Cache
-- ❌ 缺少 Lucid cloud backend
-
-#### 4. Observability 系统 (6 个观察者)
-
-**Observer Trait**:
-```rust
-pub trait Observer: Send + Sync {
-    fn name(&self) -> &str;
-    fn record_event(&self, event: ObserverEvent);
-    fn flush(&self) -> Result<()>;
-}
-```
-
-**实现的观察者**:
-- **LogObserver**: 结构化日志
-- **PrometheusObserver**: Prometheus 指标导出 (13KB)
-- **OTelObserver**: OpenTelemetry OTLP 导出 (19KB)
-- **MultiObserver**: 组合多个观察者
-- **VerboseObserver**: 详细调试模式
-
-**核心指标**:
-- `agent_messages_total`: 消息总数
-- `agent_tool_calls_total`: 工具调用总数
-- `agent_errors_total`: 错误总数
-- `agent_latency_seconds`: 延迟直方图
-- `agent_active_sessions`: 活跃会话
-- `agent_memory_usage_bytes`: 内存使用
-
-**对比 NullClaw**:
-- ❌ 完全缺失 (P0 优先级)
-
-#### 5. Tunnel 系统 (4 个实现)
-
-**Tunnel Trait**:
-```rust
-pub trait Tunnel: Send + Sync {
-    fn name(&self) -> &str;
-    async fn start(&self, local_host: &str, local_port: u16) -> Result<String>;
-    async fn stop(&self) -> Result<()>;
-    async fn health_check(&self) -> bool;
-    fn public_url(&self) -> Option<String>;
-}
-```
-
-**支持的隧道**:
-- **CloudflareTunnel**: `cloudflared`
-- **TailscaleTunnel**: `tailscale funnel`
-- **NgrokTunnel**: `ngrok`
-- **CustomTunnel**: 自定义命令
-
-**对比 NullClaw**:
-- ❌ 完全缺失 (P1 优先级)
-
-#### 6. Approval 审批流系统
-
-**ApprovalRequest**:
-```rust
-pub struct ApprovalRequest {
-    pub id: String,
-    pub tool_name: String,
-    pub params: Value,
-    pub risk_score: f64,  // 0.0-1.0
-    pub requested_at: DateTime<Utc>,
-}
-```
-
-**Approver 实现**:
-- **CliApprover**: 终端交互式审批
-- **ChannelApprover**: 通道审批 (Telegram 按钮, Slack)
-- **AutoApprover**: 基于规则的自动审批
-
-**配置示例**:
-```toml
-[approval]
-mode = "interactive"  # interactive/auto/deny
-
-[approval.rules]
-allow_tools = ["memory_store", "schedule"]
-deny_tools = ["shell", "file_write"]
-risk_threshold = 0.7
-```
-
-**对比 NullClaw**:
-- ❌ 完全缺失 (P1 优先级)
+**日期**: 2026-02-26
+**版本**: v1.3 (完整版，含 Claude Agent SDK 对比)
+**状态**: 已更新
 
 ---
 
-### Zig 生态库调研与映射
+## 📊 执行摘要
 
-针对 ZeroClaw 的 Rust 依赖，分析 Zig 生态替代方案：
+### 当前状态对比
 
-| Rust Crate | Zig 替代 | 成熟度 | 推荐度 |
-|------------|----------|--------|--------|
-| **tokio** (async runtime) | ziglang/std (async) | ⭐⭐⭐⭐⭐ | ✅ 原生支持 |
-| **reqwest** (HTTP) | zig/http, fetch.zig | ⭐⭐⭐⭐ | ✅ 已有实现 |
-| **serde** (JSON) | zig/std/json | ⭐⭐⭐⭐⭐ | ✅ 标准库 |
-| **rusqlite** | sqlite.zig (zkg) | ⭐⭐⭐⭐ | ✅ 已使用 |
-| **postgres** | postgres.zig (zkg) | ⭐⭐⭐ | 🔶 需验证 |
-| **prometheus** | 自定义 exporter | ⭐⭐⭐⭐ | ✅ 简单协议 |
-| **opentelemetry** | otel.zig (需开发) | ⭐⭐ | 🔶 需实现 |
-| **fantoccini** (browser) | puppeteer.zig (需开发) | ⭐⭐ | 🔶 可用子进程 |
-| **axum** (HTTP server) | zig/http (已实现) | ⭐⭐⭐⭐ | ✅ 已有 gateway |
-| **cron** | cron.zig (已有) | ⭐⭐⭐⭐ | ✅ 已使用 |
-| **regex** | zig/std/regex | ⭐⭐⭐⭐ | ✅ 标准库 |
+| 维度 | OpenClaw | Claude Agent SDK | NullClaw | 差距评估 |
+|------|----------|------------------|----------|----------|
+| **代码规模** | ~565K TS 行 | N/A (SDK) | ~175K Zig 行 | ✅ NullClaw 精简 |
+| **运行时内存** | >1GB (Node.js) | N/A | ~1MB | ✅ NullClaw 优势 |
+| **二进制大小** | N/A (解释型) | N/A | ~678KB | ✅ NullClaw 优势 |
+| **Agent SDK** | Pi Agent SDK | 自研完整框架 | 自研基础实现 | ⚠️ 功能差距 |
+| **渠道数量** | 13+ 内置 + 扩展 | N/A | 22 内置 | ✅ NullClaw 领先 |
+| **提供商** | 22+ | 多模型支持 | 8 内置 | ⚠️ 需扩展 |
+| **工具数量** | ~40 工具 | 内置 + MCP | 45 工具 | ✅ 基本满足 |
+| **插件系统** | 完整插件架构 | MCP 协议 | Vtable 接口 | ⚠️ 需 MCP 支持 |
+| **多 Agent** | 完整编排系统 | Sub-agent 支持 | 简单子 Agent | ⚠️ 需增强 |
+| **内存系统** | 长期记忆 | Memory Tool | 向量+FTS5 | ✅ 技术先进 |
+| **MCP 支持** | 无 | ✅ 原生支持 | 无 | 🔴 关键差距 |
+| **Agent Skills** | 无 | ✅ 技能框架 | 无 | 🔴 关键差距 |
+| **事件驱动** | 钩子系统 | 事件循环 | 简单事件 | ⚠️ 需增强 |
 
-#### 重点推荐库 (zkg)
+### 核心差距识别
 
-**1. HTTP 客户端增强**
-```zig
-// fetch.zig - 现代化 HTTP 客户端
-// https://github.com/truemedian/fetch.zig
-// 特性: HTTP/1.1, HTTP/2, 连接池, 流式请求
-```
+#### 🔴 关键差距 (Critical)
+1. **MCP 集成**: 缺少 Model Context Protocol 支持 (Claude Agent SDK 核心)
+2. **Agent Skills**: 缺少技能框架和动态提示注入
+3. **Agent SDK 集成**: 缺少专业 Agent 框架
+4. **多 Agent 编排**: 缺少复杂协作能力
+5. **插件系统**: 扩展机制不够完善
+6. **钩子系统**: 缺少生命周期钩子
+7. **上下文管理**: 历史压缩能力有限
 
-**2. Prometheus 集成**
-```zig
-// 自身实现 Prometheus HTTP exporter
-// 协议简单: HTTP /metrics 端点返回文本格式
-// 参考: https://prometheus.io/docs/instrumenting/exposition_formats/
-```
+#### 🟡 重要差距 (Important)
+6. **网关架构**: 缺少统一的 WebSocket 网关
+7. **Canvas Host**: 缺少 Agent 可编辑 UI
+8. **工具策略**: 权限控制粒度不够
+9. **沙盒系统**: 缺少多层安全隔离
+10. **配置系统**: 配置管理不够灵活
 
-**3. OpenTelemetry OTLP**
-```zig
-// 需开发 OTLP gRPC/HTTP 客户端
-// 协议文档: https://opentelemetry.io/docs/reference/specification/protocol/otlp/
-// 可用: protobuf-zig (zkg) 处理 protobuf 编码
-```
-
-**4. PostgreSQL 驱动**
-```zig
-// postgres.zig - zkg 包
-// 特性: 连接池, prepared statements, 流式查询
-```
-
-**5. 向量数据库**
-```zig
-// 当前已用 SQLite + FTS5
-// 可选: hnsw.zig (HNSW 索引) 或远程 Qdrant HTTP API
-```
+#### 🟢 次要差距 (Minor)
+11. **UI 界面**: 缺少 Web 控制界面
+12. **设备配对**: 缺少安全远程访问
+13. **健康监控**: 缺少系统健康检查
+14. **日志诊断**: 日志系统不够完善
 
 ---
 
-### Claude Agent SDK 对比分析
+## 🔍 OpenClaw 架构深度分析
 
-**ZeroClaw vs Claude Agent SDK**:
+### 1. Agent SDK 集成
 
-| 特性 | ZeroClaw | Claude Agent SDK | 差距分析 |
-|------|----------|------------------|----------|
-| **语言** | Rust | TypeScript (Node.js) | 不同生态 |
-| **工具调用** | XML/JSON 两种格式 | 原生 MCP (Model Context Protocol) | ✅ ZeroClaw 更灵活 |
-| **流式输出** | ✅ 手动分块 | ✅ SSE 流式 | 持平 |
-| **工具验证** | Schema JSON | Zod runtime validation | ✅ SDK 更严格 |
-| **子代理委托** | ✅ Delegate Tool | ✅ Sub-agent routing | 持平 |
-| **对话历史压缩** | ✅ Auto-compaction | ❌ 无 | ✅ ZeroClaw 优势 |
-| **成本追踪** | ✅ 内置 | ❌ 无 | ✅ ZeroClaw 优势 |
-| **审批流** | ✅ 多模式 | ❌ 无 | ✅ ZeroClaw 优势 |
-| **可观测性** | ✅ Prometheus + OTel | ❌ 基础日志 | ✅ ZeroClaw 优势 |
-| **记忆系统** | ✅ 11 个后端 | ❌ 简单数组 | ✅ ZeroClaw 优势 |
-| **多 Provider** | ✅ 10+ LLM | ✅ Anthropic only | ✅ ZeroClaw 开放 |
-| **运行时抽象** | ✅ Native/Docker/WASM | ❌ Node.js only | ✅ ZeroClaw 跨平台 |
-| **启动时间** | <10ms | ~500ms (Node.js) | ✅ ZeroClaw 极快 |
-| **内存占用** | <5MB | >100MB | ✅ ZeroClaw 极轻 |
+#### 核心实现
+OpenClaw 基于 **Pi Agent SDK** (`@mariozechner/pi-agent-core`) 构建其 Agent 能力:
 
-**结论**: ZeroClaw 在企业级能力、跨平台部署、性能优化方面 **显著优于** Claude Agent SDK。
-
----
-
-### NullClaw 需填补的关键差距
-
-基于以上分析，NullClaw 需要重点实现：
-
-#### **P0 - 基础设施 (4-6 周)**
-1. ✅ **Runtime 抽象层** - 参考 `zeroclaw/src/runtime/traits.rs`
-2. ✅ **Observability 系统** - Prometheus + OTLP
-3. ✅ **Agent Loop 增强** - Auto-compaction + Credential scrubbing
-
-#### **P1 - 企业级 (3-4 周)**
-4. ✅ **Tunnel 系统** - 4 个隧道实现
-5. ✅ **Approval 审批流** - CLI + Channel + Auto
-6. ✅ **Cost 追踪** - 内置成本估算
-7. ✅ **Tool Dispatcher 增强** - OpenAI function calling
-
-#### **P2 - 高级功能 (3-4 周)**
-8. ✅ **RAG 系统** - Chunker + Embeddings + Retriever
-9. ✅ **Memory 后端扩展** - PostgreSQL + ResponseCache
-10. ✅ **Service 管理** - Systemd/Launchd
-
-#### **Zig 依赖安装**
-```bash
-# PostgreSQL 驱动
-zig fetch --save=postgres https://github.com/kubkon/postgres-zig
-
-# Prometheus (无需外部库, 自实现)
-# OpenTelemetry (需实现 OTLP 客户端)
-
-# 硬件抽象
-# Linux GPIO (rppal 等价: 需寻找或实现)
-# USB 设备: nusb (Rust) → 需找 Zig 等价或 C 绑定
+```typescript
+// src/agents/pi-embedded-runner/run.ts
+export async function runEmbeddedPiAgent(
+  params: RunEmbeddedPiAgentParams
+): Promise<EmbeddedPiRunResult>
 ```
 
----
+#### 关键特性
 
-## 📊 核心对比分析
+**1. 嵌入式运行时**
+- Agent 作为嵌入式会话运行
+- 支持流式响应
+- 低延迟交互
 
-### 1. 架构对比
-
-| 维度 | NullClaw (当前) | ZeroClaw (目标) | 差距分析 |
-|------|----------------|-----------------|----------|
-| **语言** | Zig | Rust | Zig 更轻量，保持优势 ✅ |
-| **代码行数** | 87,725 行 | 88,875 行 | 基本持平 |
-| **内存占用** | ~678KB | <5MB | NullClaw 更优 ✅ |
-| **启动时间** | <10ms | <10ms | 持平 ✅ |
-| **模块化** | 6 个核心模块 | 27 个模块 | **差距显著** ❌ |
-| **文档** | 1 个 README | 45 个文档文件 | **差距巨大** ❌ |
-| **测试覆盖** | 基础测试 | E2E/Fuzz/Benchmark | **需增强** ❌ |
-
-### 2. 功能模块对比
-
-#### ✅ NullClaw 已实现（与 ZeroClaw 对齐）
-
-**Channels (23 vs 16)**
-- ✅ CLI, Discord, Email, Gmail, Google Chat, iMessage, IRC
-- ✅ Lark, LINE, Matrix, OneBot, QQ, Signal, Slack
-- ✅ Telegram, Teams, WebChat, WhatsApp, DingTalk
-- ✅ Dispatch (多通道路由), MaixCAM (嵌入式)
-
-**Tools (45 vs 30)**
-- ✅ Browser, Camera, Canvas, Composio, Cron (全套)
-- ✅ File (Read/Write/Edit/Append), Git, Hardware (Info/Memory/I2C/SPI)
-- ✅ HTTP Request, Image, Location, Memory (Store/Recall/Forget)
-- ✅ Message, Pushover, Schedule, Screenshot, Screen Record
-- ✅ Shell, Spawn, TTS, Wake Word, Whisper, Web Fetch/Search
-- ✅ Tailscale (VPN 工具)
-
-**Providers**
-- ✅ OpenAI, Anthropic, Google Gemini, Azure, AWS Bedrock
-- ✅ OpenRouter, Together AI, Groq, X.AI, DeepSeek
-- ✅ Moonshot, Zhipu AI, Ollama (本地)
-
-**Memory**
-- ✅ SQLite 持久化存储
-- ✅ 向量检索 (Vector Search)
-- ✅ 响应缓存 (Response Cache)
-
-**Security**
-- ✅ 路径安全 (Path Security)
-- ✅ 权限验证
-
-**Agent**
-- ✅ 核心 Agent 循环
-- ✅ 工具调用
-- ✅ 多模态支持
-
-#### ❌ NullClaw 缺失（需从 ZeroClaw 移植）
-
-### **P0 - 核心基础设施（Critical）**
-
-#### 1. Runtime 抽象层 ⭐⭐⭐⭐⭐
-**优先级**: 最高
-**复杂度**: 高
-**预计工作量**: 3-5 天
-
-**ZeroClaw 实现**:
-```rust
-// src/runtime/traits.rs
-pub trait RuntimeAdapter: Send + Sync {
-    fn name(&self) -> &str;
-    fn has_shell_access(&self) -> bool;
-    fn has_filesystem_access(&self) -> bool;
-    fn storage_path(&self) -> PathBuf;
-    fn supports_long_running(&self) -> bool;
-    fn memory_budget(&self) -> u64;
-    fn build_shell_command(&self, command: &str, workspace_dir: &Path)
-        -> anyhow::Result<tokio::process::Command>;
-}
+**2. 系统提示覆盖**
+```typescript
+createSystemPromptOverride()
 ```
+- 动态修改系统提示
+- 上下文注入
+- 工具能力描述
 
-**NullClaw 需实现**:
-- `src/runtime/traits.zig` - Runtime trait 定义
-- `src/runtime/native.zig` - 原生运行时
-- `src/runtime/docker.zig` - Docker 容器运行时
-- `src/runtime/wasm.zig` - WASM 运行时（24KB 实现）
-
-**价值**:
-- 统一平台抽象，支持容器化部署
-- 为边缘设备、嵌入式场景铺路
-- 支持沙箱隔离执行
-
----
-
-#### 2. Observability 可观测性系统 ⭐⭐⭐⭐⭐
-**优先级**: 最高
-**复杂度**: 中
-**预计工作量**: 4-6 天
-
-**ZeroClaw 实现**:
+**3. 沙盒支持**
+```typescript
+buildEmbeddedSandboxInfo()
 ```
-src/observability/
-├── traits.rs        - Observer trait
-├── log.rs           - 日志后端
-├── prometheus.rs    - Prometheus 指标 (13KB)
-├── otel.rs          - OpenTelemetry 集成 (19KB)
-├── multi.rs         - 多观察者组合
-└── verbose.rs       - 详细调试模式
+- 工作区隔离
+- 文件系统访问限制
+- 网络访问控制
+
+**4. 历史压缩**
+```typescript
+compactEmbeddedPiSession()
 ```
+- 智能压缩长对话
+- 保留关键信息
+- Token 优化
 
-**NullClaw 需实现**:
-- `src/observability/traits.zig` - Observer trait
-- `src/observability/log.zig` - 基础日志
-- `src/observability/prometheus.zig` - Prometheus exporter
-- `src/observability/otel.zig` - OTLP 协议支持
-- `src/observability/metrics.zig` - 指标收集器
+**5. 多轮工具调用**
+- 自动迭代
+- 错误恢复
+- 结果验证
 
-**核心指标**:
-```zig
-pub const Metrics = struct {
-    messages_total: Counter,
-    tool_calls_total: Counter,
-    errors_total: Counter,
-    latency_histogram: Histogram,
-    active_sessions: Gauge,
-    memory_usage: Gauge,
+### 2. 工具/函数调用系统
+
+#### 工具定义 (`src/agents/tools/`)
+
+**基础工具类型**:
+```typescript
+export type AnyAgentTool = AgentTool<any, unknown>;
+
+export type OpenClawPluginToolContext = {
+  config?: OpenClawConfig;
+  workspaceDir?: string;
+  agentDir?: string;
+  agentId?: string;
+  sessionKey?: string;
+  messageChannel?: string;
+  agentAccountId?: string;
+  sandboxed?: boolean;
 };
 ```
 
-**价值**:
-- 生产环境必备监控能力
-- 性能瓶颈可视化
-- 故障诊断加速
+#### 内置工具类别
 
----
+**1. Bash 工具** (`bash-tools.ts`)
+- Shell 命令执行
+- PTY 交互
+- 流式输出
 
-#### 3. Cron 调度系统增强 ⭐⭐⭐⭐
-**优先级**: 高
-**复杂度**: 中
-**预计工作量**: 3-4 天
+**2. 渠道工具** (`channel-tools.ts`)
+- 跨渠道消息发送
+- 消息格式化
+- 媒体处理
 
-**ZeroClaw 实现**:
-```rust
-// src/cron/store.rs (26KB)
-pub struct CronJob {
-    pub id: String,
-    pub schedule: Schedule,  // Cron/At/Every
-    pub job_type: JobType,   // Shell/Agent
-    pub command: String,
-    pub prompt: Option<String>,
-    pub delivery: DeliveryConfig,
-    pub next_run: DateTime<Utc>,
-    pub last_run: Option<DateTime<Utc>>,
-    pub last_status: Option<String>,
-}
+**3. OpenClaw 工具** (`openclaw-tools.ts`)
+- 核心功能工具
+- 配置管理
+- 状态查询
 
-// 支持多种调度模式
-pub enum Schedule {
-    Cron { expr: String, tz: Option<String> },
-    At { at: DateTime<Utc> },        // 一次性任务
-    Every { every_ms: u64 },         // 间隔执行
-}
-```
+**4. 子 Agent 工具** (`subagent-spawn.ts`)
+- 多 Agent 协作
+- 任务委托
+- 结果聚合
 
-**NullClaw 需增强**:
-- 添加 `cron_runs` 表记录执行历史
-- 支持 `cron pause/resume` 命令
-- 支持 `--at` 一次性任务
-- 支持 `--every` 间隔任务
-- 时区支持 (`tz` 参数)
-- 失败重试机制
+**5. 文件操作工具**
+- 读写文件
+- 搜索文件
+- 编辑文件
 
-**价值**:
-- 完善的任务调度能力
-- 可靠的执行保证
+**6. 媒体处理工具**
+- 图像处理
+- 音频处理
+- 视频处理
 
----
+#### 工具策略
 
-### **P1 - 企业级功能（High）**
-
-#### 4. Tunnel 隧道系统 ⭐⭐⭐⭐
-**优先级**: 高
-**复杂度**: 中高
-**预计工作量**: 5-7 天
-
-**ZeroClaw 实现**:
-```rust
-// src/tunnel/mod.rs
-pub trait Tunnel: Send + Sync {
-    fn name(&self) -> &str;
-    async fn start(&self, local_host: &str, local_port: u16) -> Result<String>;
-    async fn stop(&self) -> Result<()>;
-    async fn health_check(&self) -> bool;
-    fn public_url(&self) -> Option<String>;
-}
-
-// 实现变体
-- CloudflareTunnel  // cloudflared 集成
-- TailscaleTunnel   // ts + funnel
-- NgrokTunnel       // ngrok 集成
-- CustomTunnel      // 自定义命令
-```
-
-**NullClaw 需实现**:
-- `src/tunnel/traits.zig` - Tunnel trait
-- `src/tunnel/cloudflare.zig` - Cloudflare Tunnel
-- `src/tunnel/tailscale.zig` - Tailscale Funnel
-- `src/tunnel/ngrok.zig` - Ngrok 支持
-- `src/tunnel/custom.zig` - 自定义隧道
-
-**配置示例**:
-```toml
-[tunnel]
-provider = "cloudflare"
-
-[tunnel.cloudflare]
-token = "your-cloudflare-token"
-
-[tunnel.tailscale]
-funnel = true
-hostname = "mybot"
-```
-
-**价值**:
-- 内网穿透，无需公网 IP
-- 支持 Webhook 接收
-- 远程调试能力
-
----
-
-#### 5. Approval 审批流系统 ⭐⭐⭐⭐
-**优先级**: 高
-**复杂度**: 中
-**预计工作量**: 3-4 天
-
-**ZeroClaw 实现**:
-```rust
-// src/approval/mod.rs
-pub struct ApprovalRequest {
-    pub id: String,
-    pub tool_name: String,
-    pub params: Value,
-    pub risk_score: f64,
-    pub requested_at: DateTime<Utc>,
-}
-
-pub trait Approver: Send + Sync {
-    async fn request_approval(&self, req: ApprovalRequest) -> Result<bool>;
+**策略管道** (`tool-policy-pipeline.ts`):
+```typescript
+export function createToolPolicyPipeline(
+    policies: ToolPolicy[]
+): ToolPolicy {
+    // 多层权限检查
+    // 1. 工具可见性检查
+    // 2. 权限验证
+    // 3. 沙盒限制
+    // 4. 参数验证
 }
 ```
 
-**NullClaw 需实现**:
-- `src/approval/traits.zig` - Approver trait
-- `src/approval/cli.zig` - CLI 交互式审批
-- `src/approval/channel.zig` - 通道审批（Telegram 按钮）
-- `src/approval/auto.zig` - 自动审批规则
+**策略类型**:
+- **工具显示策略** (`tool-display.ts`): 控制工具可见性
+- **沙盒工具策略** (`sandbox-tool-policy.ts`): 沙盒环境工具限制
+- **权限策略**: 细粒度权限控制
 
-**配置示例**:
-```toml
-[approval]
-mode = "interactive"  # interactive/auto/deny
+### 3. 内存与上下文管理
 
-[approval.rules]
-allow_tools = ["memory_store", "schedule"]
-deny_tools = ["shell", "file_write"]
-risk_threshold = 0.7
-```
+#### 会话管理
 
-**价值**:
-- 敏感操作人工确认
-- 企业安全合规
-- 风险控制
+**会话存储** (`src/sessions/session-store.ts`):
+```typescript
+export class SessionStore {
+    private sessions: Map<string, Session>;
 
----
-
-#### 6. Cost 成本追踪 ⭐⭐⭐
-**优先级**: 中高
-**复杂度**: 低
-**预计工作量**: 2-3 天
-
-**ZeroClaw 实现**:
-```rust
-// src/cost/mod.rs
-pub struct CostTracker {
-    pub provider: String,
-    pub model: String,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cost_usd: f64,
-}
-
-pub fn estimate_cost(provider: &str, model: &str, input: u64, output: u64) -> f64;
-```
-
-**NullClaw 需实现**:
-- `src/cost/tracker.zig` - 成本追踪器
-- `src/cost/pricing.zig` - 价格表
-- `src/cost/report.zig` - 成本报告
-
-**命令示例**:
-```bash
-nullclaw cost report --period today
-nullclaw cost estimate --prompt "Hello" --model gpt-4
-```
-
-**价值**:
-- 成本可视化
-- 预算控制
-- 模型选择优化
-
----
-
-### **P2 - 高级功能（Medium）**
-
-#### 7. RAG 检索增强生成 ⭐⭐⭐⭐
-**优先级**: 中高
-**复杂度**: 高
-**预计工作量**: 7-10 天
-
-**ZeroClaw 实现**:
-```rust
-// src/rag/mod.rs (12KB)
-pub struct RAGSystem {
-    chunker: Chunker,           // 文本分块
-    embeddings: Embeddings,      // 向量嵌入
-    vector_store: VectorStore,   // 向量存储
-    retriever: Retriever,        // 检索器
-}
-
-pub trait RAGBackend {
-    async fn index_document(&self, path: &Path) -> Result<()>;
-    async fn search(&self, query: &str, k: usize) -> Result<Vec<Document>>;
+    create(sessionKey: string): Session;
+    get(sessionKey: string): Session | undefined;
+    delete(sessionKey: string): void;
 }
 ```
 
-**NullClaw 需实现**:
-- `src/rag/chunker.zig` - 智能分块
-- `src/rag/embeddings.zig` - Embedding 生成
-- `src/rag/retriever.zig` - 混合检索
-- `src/rag/indexer.zig` - 索引管理
+**会话键生成** (`src/sessions/session-key.ts`):
+```typescript
+export function createSessionKey(
+    channel: string,
+    accountId: string,
+    peer?: string
+): string;
+```
 
-**工具扩展**:
-```json
-{
-  "name": "rag_index",
-  "description": "索引文档到知识库",
-  "parameters": {
-    "path": "/path/to/docs",
-    "recursive": true
-  }
+#### 上下文窗口保护
+
+```typescript
+// src/agents/context-window-guard.ts
+export const CONTEXT_WINDOW_HARD_MIN_TOKENS = 4096;
+export const CONTEXT_WINDOW_WARN_BELOW_TOKENS = 8192;
+
+export function evaluateContextWindowGuard(
+    currentTokens: number,
+    maxTokens: number
+): GuardAction;
+```
+
+#### 历史管理
+
+**DM 历史限制**:
+```typescript
+function getDmHistoryLimitFromSessionKey(
+    sessionKey: string
+): number;
+```
+
+**历史压缩**:
+```typescript
+async function compactEmbeddedPiSession(
+    session: EmbeddedPiSession,
+    options: CompactionOptions
+): Promise<CompactionResult>;
+```
+
+### 4. 多 Agent 编排
+
+#### 子 Agent 注册 (`src/agents/subagent-registry.ts`)
+
+```typescript
+export type SubagentRegistry = {
+  subagents: Map<string, SubagentDefinition>;
+  store: SubagentStore;
+  announcer: SubagentAnnouncer;
+};
+
+export async function spawnSubagent(
+  params: SpawnSubagentParams
+): Promise<SubagentSpawnResult>;
+```
+
+#### Agent 路由 (`src/routing/resolve-route.ts`)
+
+```typescript
+export type ResolveAgentRouteInput = {
+  cfg: OpenClawConfig;
+  channel: string;
+  accountId?: string | null;
+  peer?: RoutePeer | null;
+  guildId?: string | null;
+  teamId?: string | null;
+  memberRoleIds?: string[];
+};
+
+export type ResolvedAgentRoute = {
+  agentId: string;
+  channel: string;
+  accountId: string;
+  sessionKey: string;
+  mainSessionKey: string;
+  matchedBy: "binding.peer" | "binding.guild" | "default" | ...;
+};
+```
+
+#### 绑定系统
+
+**绑定类型**:
+- **对等绑定**: 特定用户 → 特定 Agent
+- **频道绑定**: 整个频道 → Agent
+- **账户绑定**: 服务账户 → Agent
+- **角色绑定**: Discord/Slack 角色 → Agent
+
+**绑定配置**:
+```typescript
+type BindingConfig = {
+  kind: "peer" | "channel" | "account" | "role";
+  agentId: string;
+  channel: string;
+  criteria: BindingCriteria;
+};
+```
+
+### 5. 事件处理与工作流
+
+#### 钩子系统 (`src/hooks/types.ts`)
+
+**钩子事件类型**:
+```typescript
+type PluginHookName =
+  | "gateway:start" | "gateway:stop"
+  | "session:start" | "session:end"
+  | "message:received" | "message:sending" | "message:sent"
+  | "agent:start" | "agent:end"
+  | "tool:before" | "tool:after" | "tool:result:persist"
+  | "compaction:before" | "compaction:after"
+  | "llm:input" | "llm:output";
+```
+
+#### 钩子执行 (`src/plugins/hooks.ts`)
+
+```typescript
+export function createHookRunner(
+  registry: PluginRegistry,
+  options: HookRunnerOptions = {}
+) {
+  // 按优先级排序
+  // 并行执行 fire-and-forget 钩子
+  // 顺序执行带返回值的钩子
+  // 错误处理与日志
 }
 ```
 
-**价值**:
-- 私有知识库问答
-- 文档智能检索
-- 上下文增强
+### 6. 网关架构
+
+#### 网关核心 (`src/gateway/server.impl.ts`)
+
+```typescript
+export type GatewayServerOptions = {
+  bind?: "loopback" | "lan" | "tailnet" | "auto";
+  host?: string;
+  controlUiEnabled?: boolean;
+  openAiChatCompletionsEnabled?: boolean;
+  openResponsesEnabled?: boolean;
+  auth?: GatewayAuthConfig;
+  tailscale?: GatewayTailscaleConfig;
+};
+
+export async function startGatewayServer(
+  options: GatewayServerOptions
+): Promise<GatewayServer>;
+```
+
+#### 网关组件
+
+**核心组件**:
+- **WebSocket 服务器**: 客户端通信
+- **HTTP 服务器**: Control UI、Canvas Host、API 端点
+- **频道管理器** (`server-channels.ts`): 渠道生命周期
+- **Agent 事件处理** (`server-chat.ts`): Agent 消息事件
+- **节点注册表** (`node-registry.ts`): 远程节点管理
+- **健康监控** (`channel-health-monitor.ts`): 频道健康检查
+
+#### WebSocket 协议
+
+**连接握手**:
+```typescript
+type ConnectRequest = {
+  type: "req";
+  id: string;
+  method: "connect";
+  params: {
+    version: string;
+    role?: "client" | "node";
+    auth?: { token?: string };
+    capabilities?: string[];
+    device?: {
+      id: string;
+      name: string;
+      os: string;
+      arch: string;
+    };
+  };
+};
+```
+
+**事件类型**:
+- `agent`: Agent 执行进度/流式响应
+- `chat`: 聊天消息事件
+- `presence`: 在线状态变更
+- `health`: 健康快照
+- `tick`: 定期心跳
+- `heartbeat`: 频道心跳
+- `cron`: 定时任务触发
+
+### 7. 插件系统
+
+#### 插件清单 (`src/plugins/manifest.ts`)
+
+```typescript
+export type PluginManifest = {
+  id: string;
+  configSchema: Record<string, unknown>;
+  kind?: PluginKind;
+  channels?: string[];
+  providers?: string[];
+  skills?: string[];
+  name?: string;
+  description?: string;
+  version?: string;
+  uiHints?: Record<string, PluginConfigUiHint>;
+};
+```
+
+#### 插件 API (`src/plugins/types.ts`)
+
+**插件类型**:
+```typescript
+// 工厂函数
+export type OpenClawPluginToolFactory = (
+  ctx: OpenClawPluginToolContext
+) => AnyAgentTool | AnyAgentTool[] | null | undefined;
+
+// 网关方法
+export type OpenClawPluginGatewayMethod = {
+  method: string;
+  handler: GatewayRequestHandler;
+};
+
+// 提供商认证
+export type ProviderPlugin = {
+  id: string;
+  label: string;
+  docsPath?: string;
+  aliases?: string[];
+  envVars?: string[];
+  models?: ModelProviderConfig;
+  auth: ProviderAuthMethod[];
+  formatApiKey?: (cred: AuthProfileCredential) => string;
+  refreshOAuth?: (cred: OAuthCredential) => Promise<OAuthCredential>;
+};
+```
+
+#### 插件发现与加载
+
+**加载顺序**:
+1. 配置路径: `plugins.load.paths`
+2. 工作区扩展: `<workspace>/.openclaw/extensions/`
+3. 全局扩展: `~/.openclaw/extensions/`
+4. 内置扩展: `extensions/` (需显式启用)
+
+**运行时加载**:
+- 使用 `jiti` 动态导入
+- 配置验证不执行插件代码
+- 基于 JSON Schema 验证
 
 ---
 
-#### 8. Service 服务管理 ⭐⭐⭐
-**优先级**: 中
-**复杂度**: 中
-**预计工作量**: 3-4 天
+## 🤖 Claude Agent SDK 深度分析
 
-**ZeroClaw 实现**:
-```rust
-// src/service/mod.rs
-pub enum ServiceCommands {
-    Install,   // 安装 systemd 服务
-    Start,     // 启动服务
-    Stop,      // 停止服务
-    Status,    // 查看状态
-    Uninstall, // 卸载服务
-}
+### 1. 核心架构
+
+Claude Agent SDK (2025) 是 Anthropic 推出的生产级 Agent 开发框架，采用 **事件驱动架构** 和 **Agentic Loop** 设计模式。
+
+#### Agentic Loop ( Gather → Act → Verify )
+
+```
+┌─────────────────────────────────────────────────────────┐
+│              Claude Agent SDK Core Loop                 │
+├─────────────────────────────────────────────────────────┤
+│  1. Gather Context → Agentic Search + Memory Folders    │
+│  2. Take Action    → Tools + Sub-agents + MCP           │
+│  3. Verify & Update→ Structured Notes + Compaction      │
+└─────────────────────────────────────────────────────────┘
 ```
 
-**NullClaw 需实现**:
-- `src/service/systemd.zig` - Linux systemd 集成
-- `src/service/launchd.zig` - macOS launchd 集成
-- `src/service/windows.zig` - Windows 服务集成
+#### 核心组件
 
-**命令示例**:
-```bash
-nullclaw service install
-nullclaw service start
-nullclaw service status
-```
+| 组件 | 描述 | NullClaw 对比 |
+|------|------|---------------|
+| **Agent Skills** | 模块化任务包 (SKILL.md) | ❌ 无 |
+| **MCP 集成** | Model Context Protocol 支持 | ❌ 无 |
+| **Context Engineering** | 上下文工程优于提示工程 | ⚠️ 部分 |
+| **Sub-agents** | 并行子 Agent 执行 | ⚠️ 简单实现 |
+| **Memory Tool** | 文件化持久存储 | ✅ 已实现 |
+| **Compaction** | 自动历史压缩 | ✅ 已实现 |
 
-**价值**:
-- 生产环境自动启动
-- 进程守护
-- 故障自愈
+### 2. Agent Skills 框架
 
+**Agent Skills** 是 Anthropic 2025年10月推出的核心功能，用于模块化、可复用的任务工作流。
+
+#### Skill 结构
+
+```yaml
+# SKILL.md 示例
+---
+name: processing-pdfs
+description: Extract and analyze PDF documents
+tools:
+  - read
+  - bash
+  - web_search
 ---
 
-#### 9. Doctor 诊断工具 ⭐⭐⭐
-**优先级**: 中
-**复杂度**: 低
-**预计工作量**: 2 天
-
-**ZeroClaw 实现**:
-```rust
-// src/doctor/mod.rs
-pub struct DiagnosticReport {
-    pub channel_status: Vec<ChannelHealth>,
-    pub provider_status: Vec<ProviderHealth>,
-    pub config_issues: Vec<ConfigIssue>,
-    pub system_info: SystemInfo,
-}
-
-pub fn run_diagnostics(config: &Config) -> DiagnosticReport;
+# 技能指令
+When processing PDFs:
+1. First check file size and type
+2. Use appropriate extraction tool
+3. Validate extracted content
+4. Store results in structured format
 ```
 
-**NullClaw 需实现**:
-- `src/doctor/checks.zig` - 检查项
-- `src/doctor/report.zig` - 报告生成
-- `src/doctor/fixes.zig` - 自动修复
+#### Skill vs 普通工具对比
 
-**命令示例**:
-```bash
-nullclaw doctor --fix
+| 特性 | 普通工具 | Skill 工具 |
+|------|----------|------------|
+| 本质 | 直接执行器 | 提示注入 + 上下文修改 |
+| Token 开销 | ~100 tokens | ~1,500+ tokens/轮 |
+| 上下文 | 静态 | 动态 (每轮修改) |
+| 适用场景 | 简单任务 | 复杂引导工作流 |
+| 跨产品 | 否 | ✅ Claude.ai + Code + Platform |
+
+### 3. MCP (Model Context Protocol) 集成
+
+MCP 是 Anthropic 推动的开放标准，被称为 **"AI 集成的 USB-C"**。
+
+#### MCP 核心概念
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                   MCP Architecture                      │
+├─────────────────────────────────────────────────────────┤
+│  MCP Client (Claude) ←→ MCP Server (External Tools)     │
+├─────────────────────────────────────────────────────────┤
+│  • Tools: 类型化操作 (GitHub, Slack, Drive...)          │
+│  • Resources: 数据源 (数据库, API, 文件系统)            │
+│  • Prompts: 可复用模板                                  │
+├─────────────────────────────────────────────────────────┤
+│  Transport: stdio (本地) / HTTP+SSE (远程)              │
+│  Security: OAuth 2.1, TLS, 沙盒, 权限范围               │
+└─────────────────────────────────────────────────────────┘
 ```
 
-**检查项**:
-- ✅ 配置文件语法
-- ✅ API Key 有效性
-- ✅ 通道连接性
-- ✅ 数据库健康
-- ✅ 网络连通性
+#### MCP Code Execution (2025-11-04 发布)
 
-**价值**:
-- 快速故障定位
-- 新手友好
+**革命性特性**: Agent 生成 Python 代码调用工具，而非传递 50+ 工具 schema。
 
----
+```python
+# Agent 生成的代码示例
+# 无需在 prompt 中加载所有工具 schema
 
-#### 10. Heartbeat 心跳监控 ⭐⭐⭐
-**优先级**: 中
-**复杂度**: 低
-**预计工作量**: 2-3 天
+def analyze_repository():
+    files = github.list_files("owner/repo")
+    for file in files:
+        if file.endswith('.py'):
+            content = github.read_file(file)
+            issues = code_analyzer.check(content)
+            if issues:
+                github.create_issue(title=f"Issues in {file}", body=issues)
 
-**ZeroClaw 实现**:
-```rust
-// src/heartbeat/mod.rs
-pub struct HeartbeatService {
-    interval: Duration,
-    endpoint: String,
-    last_beat: Instant,
-}
-
-pub async fn start_heartbeat(config: &Config) -> Result<()>;
+analyze_repository()
 ```
 
-**NullClaw 需实现**:
-- `src/heartbeat/service.zig` - 心跳服务
-- `src/heartbeat/webhook.zig` - Webhook 推送
+**优势**:
+- 支持 **100+ 工具** 而不膨胀上下文
+- 复杂工作流 (循环、条件、错误处理)
+- 代码可审查、可调试
 
-**配置示例**:
-```toml
-[heartbeat]
-enabled = true
-interval_sec = 60
-endpoint = "https://monitor.example.com/heartbeat"
-```
+### 4. 工具系统对比
 
-**价值**:
-- 实例存活监控
-- 告警触发
+#### Claude Agent SDK 内置工具
 
----
+| 工具 | 描述 | 需权限 | NullClaw 对应 |
+|------|------|--------|---------------|
+| Agent | 运行子 Agent | 否 | `delegate` |
+| Bash | 执行 shell | ✅ | `shell` |
+| Edit | 精准文件编辑 | ✅ | `file_edit` |
+| Read/Write | 文件操作 | 否/✅ | `file_read/write` |
+| WebSearch | 网络搜索 | ✅ | `web_search` |
+| MCP | 外部工具集成 | 可变 | ❌ 无 |
 
-#### 11. Migration 迁移工具 ⭐⭐
-**优先级**: 低
-**复杂度**: 低
-**预计工作量**: 2 天
+#### 2025 新特性时间线
 
-**ZeroClaw 实现**:
-```rust
-// src/migration.rs (37KB)
-pub fn migrate_openclaw(source: &Path, dest: &Path, dry_run: bool) -> Result<()>;
-```
-
-**NullClaw 需实现**:
-- `src/migration/openclaw.zig` - OpenClaw 迁移
-- `src/migration/zeroclaw.zig` - ZeroClaw 迁移
-
-**命令示例**:
-```bash
-nullclaw migrate openclaw --source ~/.openclaw/workspace
-nullclaw migrate zeroclaw --dry-run
-```
-
-**价值**:
-- 用户迁移友好
-- 降低切换成本
-
----
-
-### **P3 - 扩展能力（Lower）**
-
-#### 12. Hardware 硬件抽象层 ⭐⭐⭐
-**优先级**: 中
-**复杂度**: 中高
-**预计工作量**: 5-7 天
-
-**ZeroClaw 实现**:
-```rust
-// src/hardware/mod.rs
-pub trait HardwareDevice: Send + Sync {
-    fn name(&self) -> &str;
-    fn device_type(&self) -> DeviceType;
-    async fn read(&self) -> Result<Vec<u8>>;
-    async fn write(&self, data: &[u8]) -> Result<()>;
-}
-
-// 支持设备
-- GPIO
-- I2C
-- SPI
-- UART
-- PWM
-```
-
-**NullClaw 现状**:
-- ✅ 已有 `i2c.zig`, `spi.zig`, `hardware_info.zig`, `hardware_memory.zig`
-- ❌ 缺少统一 HAL 抽象
-
-**需增强**:
-- `src/hardware/hal.zig` - 硬件抽象层
-- `src/hardware/gpio.zig` - GPIO 控制
-- `src/hardware/uart.zig` - UART 通信
-- `src/hardware/pwm.zig` - PWM 控制
-- `src/hardware/discover.zig` - 设备发现
-
-**价值**:
-- 嵌入式场景支持
-- IoT 设备控制
-
----
-
-#### 13. Skills 技能系统 ⭐⭐⭐
-**优先级**: 中
-**复杂度**: 中高
-**预计工作量**: 5-7 天
-
-**ZeroClaw 实现**:
-```rust
-// src/skills/mod.rs (28KB)
-pub struct Skill {
-    pub name: String,
-    pub version: String,
-    pub tools: Vec<Tool>,
-    pub prompts: Vec<String>,
-}
-
-pub fn install_skill(source: &str) -> Result<Skill>;
-pub fn list_skills() -> Vec<Skill>;
-```
-
-**NullClaw 需实现**:
-- `src/skills/manager.zig` - 技能管理器
-- `src/skills/loader.zig` - 动态加载
-- `src/skills/registry.zig` - 技能注册表
-
-**命令示例**:
-```bash
-nullclaw skill install https://example.com/skills/weather
-nullclaw skill list
-nullclaw skill remove weather
-```
-
-**价值**:
-- 插件化扩展
-- 社区贡献
-
----
-
-#### 14. SkillForge 技能锻造 ⭐⭐
-**优先级**: 低
-**复杂度**: 高
-**预计工作量**: 7-10 天
-
-**ZeroClaw 实现**:
-```rust
-// src/skillforge/mod.rs
-pub mod evaluate;  // 技能评估
-pub mod integrate; // 技能集成
-pub mod scout;     // 技能发现
-```
-
-**NullClaw 需实现**:
-- `src/skillforge/scout.zig` - 自动发现技能
-- `src/skillforge/evaluate.zig` - 质量评估
-- `src/skillforge/integrate.zig` - 自动集成
-
-**价值**:
-- AI 辅助技能开发
-- 自动化测试
-
----
-
-#### 15. Peripherals 外设管理 ⭐⭐
-**优先级**: 低
-**复杂度**: 中
-**预计工作量**: 3-5 天
-
-**ZeroClaw 实现**:
-```rust
-// src/peripherals/mod.rs
-pub struct Peripheral {
-    pub name: String,
-    pub driver: Box<dyn Driver>,
-    pub config: Value,
-}
-```
-
-**NullClaw 需实现**:
-- `src/peripherals/registry.zig` - 外设注册
-- `src/peripherals/hotplug.zig` - 热插拔支持
-
-**价值**:
-- USB 设备管理
-- 即插即用
-
----
-
-## 📋 实施路线图
-
-### Phase 1: 核心基础设施（4-6 周）
-
-**Week 1-2: Runtime + Observability**
-- [ ] Runtime trait 设计与实现
-- [ ] Native/Docker/WASM 运行时
-- [ ] Observability trait 设计
-- [ ] Prometheus 集成
-- [ ] 基础指标收集
-
-**Week 3-4: Cron + Tunnel**
-- [ ] Cron 系统增强（runs 表、pause/resume）
-- [ ] Tunnel trait 设计
-- [ ] Cloudflare/Tailscale/Ngrok 集成
-- [ ] 隧道健康检查
-
-**Week 5-6: Approval + Cost**
-- [ ] Approval 审批流
-- [ ] CLI 交互式审批
-- [ ] Channel 审批（按钮）
-- [ ] Cost 追踪器
-- [ ] 成本报告命令
-
----
-
-### Phase 2: 企业级功能（3-4 周）
-
-**Week 7-8: RAG + Service**
-- [ ] RAG 系统架构
-- [ ] 文本分块算法
-- [ ] 向量嵌入集成
-- [ ] 混合检索实现
-- [ ] Service 管理命令
-- [ ] Systemd/Launchd 集成
-
-**Week 9-10: Doctor + Heartbeat + Migration**
-- [ ] Doctor 诊断工具
-- [ ] 自动修复逻辑
-- [ ] Heartbeat 服务
-- [ ] Migration 工具
-- [ ] 兼容性测试
-
----
-
-### Phase 3: 扩展能力（3-4 周）
-
-**Week 11-12: Hardware + Skills**
-- [ ] HAL 抽象层
-- [ ] GPIO/UART/PWM 支持
-- [ ] 设备发现机制
-- [ ] Skills 管理器
-- [ ] 动态加载器
-
-**Week 13-14: SkillForge + Peripherals**
-- [ ] 技能发现与评估
-- [ ] 自动集成测试
-- [ ] 外设热插拔
-- [ ] 完整测试套件
-
----
-
-## 🎯 成功指标
-
-### 技术指标
-
-| 指标 | 当前 | 目标 | 验证方法 |
-|------|------|------|----------|
-| **模块数** | 6 | 20+ | `find src -type d \| wc -l` |
-| **测试覆盖** | ~30% | 80%+ | `zig build test --coverage` |
-| **文档完整度** | 1 个 README | 40+ 文档 | `find docs -name "*.md" \| wc -l` |
-| **启动时间** | <10ms | <10ms | `/usr/bin/time nullclaw --help` |
-| **内存占用** | 678KB | <1MB | `/usr/bin/time -l nullclaw status` |
-| **代码质量** | 基础 | Clippy 级别 | `zig fmt --check` |
-
-### 功能指标
-
-| 功能 | 当前 | 目标 |
+| 日期 | 特性 | 描述 |
 |------|------|------|
-| **Channels** | 23 | 25+ |
-| **Tools** | 45 | 50+ |
-| **Providers** | 13 | 15+ |
-| **Runtime 支持** | 1 (Native) | 3 (Native/Docker/WASM) |
-| **Observability** | 无 | Prometheus + OTLP |
-| **Tunnel 支持** | 0 | 4 (CF/TS/Ngrok/Custom) |
+| 2025-09-29 | Agent SDK | 生产级工具包 |
+| 2025-10-16 | Agent Skills | 技能框架 |
+| 2025-10-20 | 安全增强 | 文件系统/网络沙盒 |
+| 2025-11-04 | MCP Code Execution | 代码生成工具调用 |
+| 2025-Q4 | Memory Tool (Beta) | 文件化持久上下文 |
+| 2025-Q4 | Context Editing | 自动工具调用清理 |
+
+### 5. 与 NullClaw 的关键差距
+
+#### 🔴 Critical Gaps (关键差距)
+
+1. **MCP 支持**
+   - Claude SDK: 原生 MCP 客户端
+   - NullClaw: 无 MCP 支持
+   - **影响**: 无法集成外部 MCP 服务器 (GitHub, Slack, 等)
+
+2. **Agent Skills**
+   - Claude SDK: 完整的技能框架
+   - NullClaw: 无动态提示注入
+   - **影响**: 缺少模块化、可复用的工作流
+
+3. **Code Execution 模式**
+   - Claude SDK: 生成代码调用工具
+   - NullClaw: 直接工具调用
+   - **影响**: 工具数量受限，复杂工作流困难
+
+#### 🟡 Important Gaps (重要差距)
+
+4. **Context Engineering**
+   - Claude SDK: 结构化笔记、智能压缩
+   - NullClaw: 基础压缩实现
+   - **差距**: 上下文管理精细度
+
+5. **Sub-agent 编排**
+   - Claude SDK: 并行子 Agent、结果聚合
+   - NullClaw: 简单子 Agent
+   - **差距**: 复杂任务分解能力
+
+#### 🟢 Minor Gaps (次要差距)
+
+6. **权限系统**
+   - Claude SDK: 细粒度允许/拒绝列表
+   - NullClaw: 基础安全策略
+   - **差距**: 权限控制粒度
+
+### 6. 改进建议 (基于 Claude SDK)
+
+#### 短期 (1-2 月)
+
+1. **MCP 客户端实现**
+   ```zig
+   // src/mcp/client.zig
+   pub const McpClient = struct {
+       transport: Transport,  // stdio or HTTP+SSE
+       servers: std.StringHashMap(McpServer),
+
+       pub fn connect(self: *Self, server_config: McpServerConfig) !void;
+       pub fn listTools(self: *Self) []McpTool;
+       pub fn callTool(self: *Self, tool_name: []const u8, args: json.Value) !json.Value;
+   };
+   ```
+
+2. **Agent Skills 框架**
+   ```zig
+   // src/skills/manager.zig
+   pub const SkillManager = struct {
+       skills: std.StringHashMap(Skill),
+
+       pub fn loadSkill(self: *Self, skill_path: []const u8) !void;
+       pub fn injectSkillPrompt(self: *Self, skill_id: []const u8, context: *Context) !void;
+   };
+   ```
+
+#### 中期 (3-6 月)
+
+3. **代码执行模式**
+   - 集成 Zig 脚本引擎或 Lua
+   - 实现工具调用的代码生成
+
+4. **增强上下文管理**
+   - 结构化笔记系统
+   - 智能上下文编辑
+
+#### 长期 (6-12 月)
+
+5. **完整 MCP 生态**
+   - 内置 MCP 服务器
+   - 社区 MCP 市场
 
 ---
 
-## 🔧 开发指南
+## 🔬 NullClaw 当前架构分析
 
-### 代码规范
+### 1. Agent 实现
 
-**Zig 风格**:
+#### 核心结构 (`src/agent/root.zig`)
+
 ```zig
-// Trait 定义
-pub const RuntimeAdapter = struct {
-    name: *const fn (*RuntimeAdapter) []const u8,
-    has_shell_access: *const fn (*RuntimeAdapter) bool,
-    has_filesystem_access: *const fn (*RuntimeAdapter) bool,
-    storage_path: *const fn (*RuntimeAdapter) []const u8,
-    supports_long_running: *const fn (*RuntimeAdapter) bool,
-    memory_budget: *const fn (*RuntimeAdapter) u64,
+pub const Agent = struct {
+    allocator: std.mem.Allocator,
+    provider: Provider,
+    tools: []const Tool,
+    tool_specs: []const ToolSpec,
+    mem: ?Memory,
+    observer: Observer,
+    model_name: []const u8,
+    temperature: f64,
+    workspace_dir: []const u8,
+    max_tool_iterations: u32,
+    max_history_messages: u32,
+    auto_save: bool,
+    token_limit: u64 = 0,
+    max_tokens: ?u32 = null,
+    reasoning_effort: ?[]const u8 = null,
+    message_timeout_secs: u64 = 0,
+    compaction_keep_recent: u32 = 10,
+    compaction_max_summary_chars: u32 = 2000,
+    compaction_max_source_chars: u32 = 8000,
+
+    /// 可选的安全策略
+    policy: ?*const SecurityPolicy = null,
+
+    /// 流式回调
+    stream_callback: ?providers.StreamCallback = null,
+    stream_ctx: ?*anyopaque = null,
+
+    /// 对话历史
+    history: std.ArrayListUnmanaged(OwnedMessage) = .empty,
+
+    /// Token 统计
+    total_tokens: u64 = 0,
+
+    /// 系统提示状态
+    has_system_prompt: bool = false,
+
+    /// 压缩状态
+    last_turn_compacted: bool = false,
+    context_was_compacted: bool = false,
+};
+```
+
+#### 已有功能
+
+**✅ 已实现**:
+- 基础 turn 循环
+- 工具调用分发 (`dispatcher.zig`)
+- 历史管理
+- 历史压缩 (`compaction.zig`)
+- 系统提示 (`prompt.zig`)
+- 内存加载 (`memory_loader.zig`)
+- 流式响应支持
+
+**❌ 缺失**:
+- Agent 状态机
+- 错误恢复策略
+- 工具编排优化
+- 动态提示注入
+
+### 2. 工具系统
+
+#### 工具统计
+
+```
+总工具数: 45
+文件数: 45
+```
+
+#### 工具分类
+
+**文件操作** (9):
+- file_read, file_write, file_append, file_edit
+- path_security
+
+**Shell/进程** (5):
+- shell, spawn, git
+
+**网络** (3):
+- web_search, web_fetch, http_request
+
+**硬件** (7):
+- hardware_info, hardware_memory
+- camera, screenshot, screen_record
+- spi, i2c
+
+**语音** (5):
+- whisper, tts, wake_word, talk_mode
+- browser_open
+
+**内存** (3):
+- memory_store, memory_recall, memory_forget
+
+**调度** (4):
+- cron_add, cron_remove, cron_update, cron_run, cron_runs
+
+**其他** (9):
+- delegate, image, composio, location
+- message, pushover, tailscale, schedule, schema
+
+#### 工具接口
+
+```zig
+// src/tools/root.zig
+pub const Tool = struct {
+    name: []const u8,
+    description: []const u8,
+    parameters: Schema,
+    execute: *const fn (ctx: *Context) anyerror!Result,
+};
+```
+
+**现状**: ✅ 基础接口完善,⚠️ 缺少策略系统
+
+### 3. 渠道系统
+
+#### 渠道统计
+
+```
+总渠道数: 22
+```
+
+#### 渠道列表
+
+**主流渠道** (13):
+- telegram, discord, slack, whatsapp, signal
+- irc, matrix, line, qq, webchat
+
+**企业渠道** (4):
+- teams, dingtalk, lark, google_chat
+
+**特殊渠道** (5):
+- email, gmail, imessage, onebot, maixcam
+
+#### 渠道接口
+
+```zig
+// src/channels/root.zig
+pub const Channel = struct {
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        deinit: *const fn (channel: *Channel) void,
+        start: *const fn (channel: *Channel) anyerror!void,
+        stop: *const fn (channel: *Channel) anyerror!void,
+        send: *const fn (channel: *Channel, msg: Message) anyerror!void,
+    };
+};
+```
+
+**现状**: ✅ Vtable 接口完善,✅ 22 个内置渠道
+
+### 4. 提供商系统
+
+#### 提供商列表
+
+**主流提供商** (8):
+- anthropic, openai, gemini, ollama
+- openrouter, compatible, reliable, router
+
+**CLI 工具** (3):
+- claude_cli, codex_cli, openai_codex
+
+**工具** (3):
+- scrub, api_key, factory, helpers, sse
+
+#### 支持特性
+
+**✅ 已实现**:
+- 流式响应
+- 多模态 (图像)
+- 工具调用 (OpenAI/Anthropic 格式)
+- API 密钥管理
+- 错误处理
+- 响应缓存 (reliable)
+
+**现状**: ✅ 功能完善
+
+### 5. 内存系统
+
+#### 实现 (`src/memory/root.zig`)
+
+**SQLite + FTS5**:
+```zig
+pub const Memory = struct {
+    db: *sqlite.SQLite,
+    allocator: std.mem.Allocator,
+
+    pub fn store(memory: *Self, content: []const u8) !MemoryEntry;
+    pub fn recall(memory: *Self, query: []const u8) ![]MemoryEntry;
+    pub fn forget(memory: *Self, id: i64) !void;
+};
+```
+
+**特性**:
+- ✅ 向量嵌入 (支持多种嵌入模型)
+- ✅ 全文搜索 (FTS5)
+- ✅ 持久化存储
+- ✅ 语义检索
+
+**现状**: ✅ 技术先进
+
+### 6. 安全系统
+
+#### 安全策略 (`src/security/policy.zig`)
+
+```zig
+pub const SecurityPolicy = struct {
+    autonomy_level: AutonomyLevel,
+    rate_limits: std.StringHashMap(u64),
+    workspace_dir: []const u8,
+
+    pub fn checkAutonomy(policy: *Self, action: []const u8) !void;
+    pub fn checkRateLimit(policy: *Self, tool: []const u8) !void;
+};
+```
+
+**现状**: ⚠️ 基础实现,缺少细粒度控制
+
+---
+
+## 📋 详细差距分析
+
+### 差距 1: Agent SDK 集成
+
+#### OpenClaw 能力
+
+| 能力 | 描述 | 优先级 |
+|------|------|--------|
+| 嵌入式运行时 | 高效的会话管理 | P0 |
+| 系统提示覆盖 | 动态提示注入 | P1 |
+| 沙盒隔离 | 工作区隔离 | P0 |
+| 流式响应 | 实时流式输出 | ✅ |
+| 错误恢复 | 重试和回退 | P1 |
+| 工具调用优化 | 多步骤优化 | P1 |
+
+#### NullClaw 现状
+
+- ✅ 基础 Agent 实现
+- ✅ 流式响应
+- ⚠️ 简单错误处理
+- ❌ 缺少状态机
+- ❌ 缺少恢复策略
+
+#### 改进方案
+
+**增强 Agent 实现** (不集成外部 SDK):
+
+```zig
+// src/agent/state_machine.zig (新增)
+pub const AgentState = enum {
+    idle,
+    thinking,
+    tool_executing,
+    waiting_for_user,
+    error,
+    compacting,
 };
 
-// 实现示例
-pub const NativeRuntime = struct {
-    base: RuntimeAdapter,
+pub const AgentStateMachine = struct {
+    current_state: AgentState,
+    previous_state: ?AgentState,
+    error_count: u32,
 
-    pub fn name(self: *NativeRuntime) []const u8 {
-        return "native";
+    pub fn transition(machine: *Self, new_state: AgentState) !void {
+        // 状态转换验证
+        // 错误恢复
+        // 状态持久化
     }
 
-    pub fn has_shell_access(self: *NativeRuntime) bool {
+    pub fn handleError(machine: *Self, err: anyerror) ! RecoveryAction {
+        machine.error_count += 1;
+
+        if (machine.error_count < 3) {
+            return RecoveryAction{ .retry = .{ .delay_ms = machine.error_count * 1000 } };
+        } else {
+            return RecoveryAction{ .fallback = "safe_mode" };
+        }
+    }
+};
+```
+
+```zig
+// src/agent/error_recovery.zig (新增)
+pub const ErrorRecoveryStrategy = enum {
+    retry,
+    fallback_to_safe_mode,
+    ask_user,
+    abort,
+};
+
+pub const ErrorRecovery = struct {
+    max_retries: u32 = 3,
+    retry_delay_ms: u32 = 1000,
+
+    pub fn recover(
+        recovery: *Self,
+        agent: *Agent,
+        err: anyerror,
+    ) !ErrorRecoveryResult {
+        // 分析错误类型
+        // 选择恢复策略
+        // 执行恢复操作
+    }
+};
+```
+
+---
+
+### 差距 2: 多 Agent 编排
+
+#### OpenClaw 能力
+
+| 组件 | 描述 | NullClaw |
+|------|------|----------|
+| 子 Agent 注册 | Agent 注册表 | ❌ |
+| 路由系统 | 智能路由 | ❌ |
+| 绑定系统 | 多种绑定 | ❌ |
+| Agent 通信 | 消息传递 | ❌ |
+| 生命周期 | 完整管理 | ⚠️ 部分 |
+
+#### NullClaw 现状
+
+```zig
+// src/subagent.zig - 简单实现
+pub fn spawnSubagent(
+    allocator: std.mem.Allocator,
+    provider: Provider,
+    prompt: []const u8,
+    tools: []const Tool,
+) !SubagentResult
+```
+
+#### 改进方案
+
+**1. Agent 注册表**
+
+```zig
+// src/agent/registry.zig (新增)
+pub const AgentRegistry = struct {
+    allocator: std.mem.Allocator,
+    agents: std.StringHashMap(AgentDefinition),
+    store: AgentStore,
+    announcer: AgentAnnouncer,
+
+    pub fn init(allocator: std.mem.Allocator) !Self;
+    pub fn deinit(registry: *Self) void;
+
+    pub fn register(
+        registry: *Self,
+        def: AgentDefinition,
+    ) !void;
+
+    pub fn resolve(
+        registry: *Self,
+        agent_id: []const u8,
+    ) ?AgentDefinition;
+
+    pub fn spawn(
+        registry: *Self,
+        agent_id: []const u8,
+        ctx: *SpawnContext,
+    ) !Agent;
+};
+
+pub const AgentDefinition = struct {
+    id: []const u8,
+    name: []const u8,
+    description: []const u8,
+    system_prompt: []const u8,
+    tools: [][]const u8,
+    model: []const u8,
+    temperature: f64,
+};
+```
+
+**2. 路由系统**
+
+```zig
+// src/routing/router.zig (新增)
+pub const Router = struct {
+    allocator: std.mem.Allocator,
+    bindings: std.ArrayList(Binding),
+
+    pub fn init(allocator: std.mem.Allocator) Self;
+    pub fn deinit(router: *Self) void;
+
+    pub fn addBinding(router: *Self, binding: Binding) !void;
+
+    pub fn resolveRoute(
+        router: *Self,
+        channel: []const u8,
+        peer: ?Peer,
+        guild_id: ?[]const u8,
+    ) !ResolvedRoute;
+
+    pub fn matchBindings(
+        router: *Self,
+        ctx: *MatchContext,
+    ) []const Binding;
+};
+
+pub const Binding = struct {
+    kind: enum {
+        peer,      // 特定用户
+        channel,   // 整个频道
+        account,   // 服务账户
+        role,      // 角色
+    },
+    agent_id: []const u8,
+    channel: []const u8,
+    priority: u32,
+    criteria: union(enum) {
+        peer_id: []const u8,
+        channel_id: []const u8,
+        account_id: []const u8,
+        role_id: []const u8,
+    },
+};
+
+pub const ResolvedRoute = struct {
+    agent_id: []const u8,
+    channel: []const u8,
+    account_id: []const u8,
+    session_key: []const u8,
+    main_session_key: []const u8,
+    matched_by: enum {
+        peer_binding,
+        channel_binding,
+        account_binding,
+        role_binding,
+        default,
+    },
+};
+```
+
+**3. Agent 通信**
+
+```zig
+// src/agent/messaging.zig (新增)
+pub const AgentMessage = struct {
+    id: []const u8,
+    from: []const u8,
+    to: []const u8,
+    content: Content,
+    timestamp: i64,
+    reply_to: ?[]const u8 = null,
+};
+
+pub const Content = union(enum) {
+    text: []const u8,
+    data: std.StringHashMap(Value),
+    tool_call: ToolCall,
+    tool_result: ToolResult,
+};
+
+pub const AgentMessenger = struct {
+    allocator: std.mem.Allocator,
+    inbox: std.StringHashMap(std.ArrayList(AgentMessage)),
+    outbox: std.ArrayList(AgentMessage),
+
+    pub fn send(messenger: *Self, msg: AgentMessage) !void;
+    pub fn receive(messenger: *Self, agent_id: []const u8) ?AgentMessage;
+    pub fn broadcast(messenger: *Self, msg: AgentMessage) !void;
+};
+```
+
+---
+
+### 差距 3: 插件系统
+
+#### OpenClaw 插件架构
+
+**清单系统**:
+```typescript
+type PluginManifest = {
+  id: string;
+  configSchema: Record<string, unknown>;
+  kind?: PluginKind;
+  channels?: string[];
+  providers?: string[];
+  skills?: string[];
+  name?: string;
+  description?: string;
+  version?: string;
+  uiHints?: Record<string, PluginConfigUiHint>;
+};
+```
+
+**插件类型**:
+- 工具插件
+- 网关方法
+- 提供商插件
+- 命令处理
+
+**发现机制**:
+1. 配置路径加载
+2. 工作区扩展
+3. 全局扩展
+4. 内置扩展
+
+#### NullClaw 现状
+
+- ✅ Vtable 接口 (渠道/工具)
+- ✅ 配置类型定义
+- ❌ 缺少插件清单
+- ❌ 缺少动态加载
+- ❌ 缺少插件发现
+
+#### 改进方案
+
+**1. 插件清单**
+
+```zig
+// src/plugins/manifest.zig (新增)
+pub const PluginManifest = struct {
+    id: []const u8,
+    name: []const u8,
+    version: []const u8,
+    description: []const u8,
+    kind: PluginKind,
+    channels: [][]const u8,
+    providers: [][]const u8,
+    tools: [][]const u8,
+    config_schema: ?ConfigSchema,
+
+    pub fn loadFromFile(
+        allocator: std.mem.Allocator,
+        path: []const u8,
+    ) !PluginManifest;
+
+    pub fn validate(
+        manifest: *const PluginManifest,
+    ) !void;
+};
+
+pub const PluginKind = enum {
+    channel,
+    provider,
+    tool,
+    skill,
+    extension,
+};
+
+pub const ConfigSchema = struct {
+    type: SchemaType,
+    properties: std.StringHashMap(Property),
+    required: [][]const u8,
+};
+
+pub const SchemaType = enum {
+    object,
+    string,
+    number,
+    boolean,
+    array,
+};
+
+pub const Property = struct {
+    type: SchemaType,
+    description: []const u8,
+    default: ?Value = null,
+    required: bool = false,
+};
+```
+
+**2. 插件加载器**
+
+```zig
+// src/plugins/loader.zig (新增)
+pub const PluginLoader = struct {
+    allocator: std.mem.Allocator,
+    search_paths: [][]const u8,
+    registry: *PluginRegistry,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        registry: *PluginRegistry,
+    ) !Self;
+
+    pub fn deinit(loader: *Self) void;
+
+    pub fn discover(
+        loader: *Self,
+    ) ![]PluginManifest;
+
+    pub fn load(
+        loader: *Self,
+        manifest: PluginManifest,
+    ) !Plugin;
+
+    pub fn unload(
+        loader: *Self,
+        plugin_id: []const u8,
+    ) !void;
+
+    pub fn reload(
+        loader: *Self,
+        plugin_id: []const u8,
+    ) !void;
+
+    fn searchDirectory(
+        loader: *Self,
+        dir: []const u8,
+    ) ![]PluginManifest;
+
+    fn loadPluginLibrary(
+        loader: *Self,
+        path: []const u8,
+    ) !*anyopaque;
+};
+```
+
+**3. 插件注册表**
+
+```zig
+// src/plugins/registry.zig (新增)
+pub const PluginRegistry = struct {
+    allocator: std.mem.Allocator,
+    plugins: std.StringHashMap(Plugin),
+    tools: std.StringHashMap(ToolFactory),
+    channels: std.StringHashMap(ChannelFactory),
+    providers: std.StringHashMap(ProviderFactory),
+
+    pub fn init(allocator: std.mem.Allocator) Self;
+    pub fn deinit(registry: *Self) void;
+
+    // 注册工具工厂
+    pub fn registerTool(
+        registry: *Self,
+        factory: ToolFactory,
+    ) !void;
+
+    // 注册渠道工厂
+    pub fn registerChannel(
+        registry: *Self,
+        factory: ChannelFactory,
+    ) !void;
+
+    // 注册提供商工厂
+    pub fn registerProvider(
+        registry: *Self,
+        factory: ProviderFactory,
+    ) !void;
+
+    // 解析插件
+    pub fn resolve(
+        registry: *Self,
+        plugin_id: []const u8,
+    ) ?Plugin;
+
+    // 获取工具
+    pub fn getTool(
+        registry: *Self,
+        tool_name: []const u8,
+    ) ?ToolFactory;
+
+    // 获取渠道
+    pub fn getChannel(
+        registry: *Self,
+        channel_name: []const u8,
+    ) ?ChannelFactory;
+};
+
+pub const ToolFactory = struct {
+    name: []const u8,
+    create: *const fn (allocator: std.mem.Allocator) anyerror!Tool,
+};
+
+pub const ChannelFactory = struct {
+    name: []const u8,
+    create: *const fn (
+        allocator: std.mem.Allocator,
+        config: ChannelConfig,
+    ) anyerror!Channel,
+};
+
+pub const ProviderFactory = struct {
+    name: []const u8,
+    create: *const fn (
+        allocator: std.mem.Allocator,
+        config: ProviderConfig,
+    ) anyerror!Provider,
+};
+```
+
+---
+
+### 差距 4: 钩子系统
+
+#### OpenClaw 钩子事件
+
+```typescript
+type PluginHookName =
+  | "gateway:start" | "gateway:stop"
+  | "session:start" | "session:end"
+  | "message:received" | "message:sending" | "message:sent"
+  | "agent:start" | "agent:end"
+  | "tool:before" | "tool:after" | "tool:result:persist"
+  | "compaction:before" | "compaction:after"
+  | "llm:input" | "llm:output";
+```
+
+#### NullClaw 现状
+
+- ❌ 完全缺失
+- ⚠️ 部分硬编码通知
+
+#### 改进方案
+
+**1. 钩子类型**
+
+```zig
+// src/hooks/types.zig (新增)
+pub const HookName = enum {
+    // 网关钩子
+    gateway_start,
+    gateway_stop,
+
+    // 会话钩子
+    session_start,
+    session_end,
+
+    // 消息钩子
+    message_received,
+    message_sending,
+    message_sent,
+
+    // Agent 钩子
+    agent_start,
+    agent_end,
+
+    // 工具钩子
+    tool_before,
+    tool_after,
+    tool_result_persist,
+
+    // 压缩钩子
+    compaction_before,
+    compaction_after,
+
+    // LLM 钩子
+    llm_input,
+    llm_output,
+
+    pub fn toString(self: HookName) []const u8 {
+        return switch (self) {
+            .gateway_start => "gateway:start",
+            .gateway_stop => "gateway:stop",
+            .session_start => "session:start",
+            .session_end => "session:end",
+            .message_received => "message:received",
+            .message_sending => "message:sending",
+            .message_sent => "message:sent",
+            .agent_start => "agent:start",
+            .agent_end => "agent:end",
+            .tool_before => "tool:before",
+            .tool_after => "tool:after",
+            .tool_result_persist => "tool:result:persist",
+            .compaction_before => "compaction:before",
+            .compaction_after => "compaction:after",
+            .llm_input => "llm:input",
+            .llm_output => "llm:output",
+        };
+    }
+};
+
+pub const Hook = struct {
+    name: HookName,
+    priority: u32,
+    handler: Handler,
+    async: bool,
+    id: []const u8,
+
+    pub const Handler = union(enum) {
+        fire_and_forget: *const fn (ctx: *Context) anyerror!void,
+        returns_value: *const fn (ctx: *Context) anyerror!?Value,
+    };
+};
+
+pub const Context = struct {
+    allocator: std.mem.Allocator,
+    event_data: std.StringHashMap(Value),
+    metadata: std.StringHashMap([]const u8),
+
+    pub fn init(allocator: std.mem.Allocator) Self {
+        return .{
+            .allocator = allocator,
+            .event_data = std.StringHashMap(Value).init(allocator),
+            .metadata = std.StringHashMap([]const u8).init(allocator),
+        };
+    }
+
+    pub fn deinit(ctx: *Self) void {
+        var iter = ctx.event_data.iterator();
+        while (iter.next()) |entry| {
+            // 清理 Value
+        }
+        ctx.event_data.deinit();
+
+        var meta_iter = ctx.metadata.iterator();
+        while (meta_iter.next()) |entry| {
+            ctx.allocator.free(entry.value_ptr.*);
+        }
+        ctx.metadata.deinit();
+    }
+
+    pub fn setData(
+        ctx: *Self,
+        key: []const u8,
+        value: Value,
+    ) !void {
+        try ctx.event_data.put(key, value);
+    }
+
+    pub fn getData(
+        ctx: *Self,
+        key: []const u8,
+    ) ?Value {
+        return ctx.event_data.get(key);
+    }
+
+    pub fn setMetadata(
+        ctx: *Self,
+        key: []const u8,
+        value: []const u8,
+    ) !void {
+        const copy = try ctx.allocator.dupe(u8, value);
+        try ctx.metadata.put(key, copy);
+    }
+};
+```
+
+**2. 钩子注册表**
+
+```zig
+// src/hooks/registry.zig (新增)
+pub const HookRegistry = struct {
+    allocator: std.mem.Allocator,
+    hooks: std.AutoHashMap(HookName, std.ArrayList(Hook)),
+
+    pub fn init(allocator: std.mem.Allocator) Self {
+        return .{
+            .allocator = allocator,
+            .hooks = std.AutoHashMap(HookName, std.ArrayList(Hook)).init(allocator),
+        };
+    }
+
+    pub fn deinit(registry: *Self) void {
+        var iter = registry.hooks.iterator();
+        while (iter.next()) |entry| {
+            for (entry.value_ptr.items) |hook| {
+                registry.allocator.free(hook.id);
+            }
+            entry.value_ptr.deinit();
+        }
+        registry.hooks.deinit();
+    }
+
+    pub fn register(
+        registry: *Self,
+        hook: Hook,
+    ) !void {
+        const list = try registry.hooks.getOrPut(hook.name, .{});
+        if (!list.found) {
+            list.value_ptr.* = std.ArrayList(Hook).init(registry.allocator);
+        }
+        try list.value_ptr.append(hook);
+    }
+
+    pub fn unregister(
+        registry: *Self,
+        name: HookName,
+        handler: Handler,
+    ) !void {
+        if (registry.hooks.get(name)) |list| {
+            for (list.items, 0..) |hook, i| {
+                if (std.meta.eql(handler, hook.handler)) {
+                    _ = list.orderedRemove(i);
+                    registry.allocator.free(hook.id);
+                    return;
+                }
+            }
+        }
+        return error.HookNotFound;
+    }
+
+    pub fn getHooks(
+        registry: *Self,
+        name: HookName,
+    ) []const Hook {
+        if (registry.hooks.get(name)) |list| {
+            return list.items;
+        }
+        return &.{};
+    }
+};
+```
+
+**3. 钩子执行器**
+
+```zig
+// src/hooks/executor.zig (新增)
+pub const HookExecutor = struct {
+    allocator: std.mem.Allocator,
+    registry: *HookRegistry,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        registry: *HookRegistry,
+    ) Self {
+        return .{
+            .allocator = allocator,
+            .registry = registry,
+        };
+    }
+
+    pub fn execute(
+        executor: *Self,
+        name: HookName,
+        ctx: *Context,
+    ) !ExecutionResult {
+        const hooks = executor.registry.getHooks(name);
+
+        // 按优先级排序
+        const sorted_hooks = try executor.sortByPriority(hooks);
+        defer executor.allocator.free(sorted_hooks);
+
+        var results = std.ArrayList(HookResult).init(executor.allocator);
+
+        // 执行钩子
+        for (sorted_hooks) |hook| {
+            const result = try executor.executeHook(hook, ctx);
+            try results.append(result);
+        }
+
+        return ExecutionResult{
+            .hooks = results.items,
+            .success = true,
+        };
+    }
+
+    fn executeHook(
+        executor: *Self,
+        hook: Hook,
+        ctx: *Context,
+    ) !HookResult {
+        const start_time = std.time.nanoTimestamp();
+
+        const result = if (hook.async)
+            try executor.executeAsync(hook, ctx)
+        else
+            try executor.executeSync(hook, ctx);
+
+        const end_time = std.time.nanoTimestamp();
+        const duration_ns = end_time - start_time;
+
+        return HookResult{
+            .hook_id = hook.id,
+            .success = result,
+            .duration_ns = duration_ns,
+        };
+    }
+
+    fn executeSync(
+        executor: *Self,
+        hook: Hook,
+        ctx: *Context,
+    ) !bool {
+        return switch (hook.handler) {
+            .fire_and_forget => |fn_ptr| {
+                try fn_ptr(ctx);
+                return true;
+            },
+            .returns_value => |fn_ptr| {
+                _ = try fn_ptr(ctx);
+                return true;
+            },
+        };
+    }
+
+    fn executeAsync(
+        executor: *Self,
+        hook: Hook,
+        ctx: *Context,
+    ) !bool {
+        _ = executor;
+        _ = hook;
+        _ = ctx;
+        // TODO: 实现异步执行
+        // 可以使用线程池
+        return error.NotImplemented;
+    }
+
+    fn sortByPriority(
+        executor: *Self,
+        hooks: []const Hook,
+    ) ![]const Hook {
+        const sorted = try executor.allocator.dupe(Hook, hooks);
+        std.sort.insertion(Hook, sorted, {}, compareHooks);
+        return sorted;
+    }
+};
+
+fn compareHooks(
+    context: void,
+    a: Hook,
+    b: Hook,
+) std.math.Order {
+    _ = context;
+    return std.math.order(a.priority, b.priority);
+}
+
+pub const ExecutionResult = struct {
+    hooks: []const HookResult,
+    success: bool,
+};
+
+pub const HookResult = struct {
+    hook_id: []const u8,
+    success: bool,
+    duration_ns: i64,
+};
+```
+
+---
+
+### 差距 5: 上下文管理
+
+#### OpenClaw 实现
+
+**上下文窗口保护**:
+```typescript
+export const CONTEXT_WINDOW_HARD_MIN_TOKENS = 4096;
+export const CONTEXT_WINDOW_WARN_BELOW_TOKENS = 8192;
+
+evaluateContextWindowGuard()
+```
+
+**智能压缩**:
+- 保留关键信息
+- 生成摘要
+- Token 优化
+
+#### NullClaw 现状
+
+**已有实现** (`src/agent/compaction.zig`):
+```zig
+pub const DEFAULT_COMPACTION_KEEP_RECENT: u32 = 10;
+pub const DEFAULT_COMPACTION_MAX_SUMMARY_CHARS: u32 = 2000;
+pub const DEFAULT_COMPACTION_MAX_SOURCE_CHARS: u32 = 8000;
+
+pub fn compactHistory(
+    agent: *Agent,
+    allocator: std.mem.Allocator,
+) !void
+```
+
+**现状**:
+- ✅ 基础压缩
+- ✅ 最近消息保留
+- ⚠️ 压缩策略简单
+- ❌ 缺少智能评估
+
+#### 改进方案
+
+**1. 上下文窗口保护**
+
+```zig
+// src/agent/context_guard.zig (新增)
+pub const ContextWindowGuard = struct {
+    hard_min_tokens: u64 = 4096,
+    warn_below_tokens: u64 = 8192,
+    max_tokens: u64,
+
+    pub fn init(max_tokens: u64) Self {
+        return .{
+            .max_tokens = max_tokens,
+        };
+    }
+
+    pub fn evaluate(
+        guard: *Self,
+        current_tokens: u64,
+    ) GuardAction {
+        if (current_tokens < guard.hard_min_tokens) {
+            return GuardAction{
+                .force_compact = true,
+            };
+        } else if (current_tokens < guard.warn_below_tokens) {
+            return GuardAction{
+                .warn = true,
+                .remaining_tokens = current_tokens,
+            };
+        }
+        return GuardAction{
+            .ok = true,
+        };
+    }
+
+    pub fn shouldCompact(
+        guard: *Self,
+        agent: *Agent,
+    ) bool {
+        const token_count = agent.estimateTokens();
+        const action = guard.evaluate(token_count);
+        return action == .force_compact;
+    }
+};
+
+pub const GuardAction = union(enum) {
+    ok: bool,
+    warn: bool,
+    force_compact: bool,
+    remaining_tokens: u64,
+};
+```
+
+**2. 智能压缩策略**
+
+```zig
+// src/agent/compaction_strategy.zig (新增)
+pub const CompactionStrategy = struct {
+    allocator: std.mem.Allocator,
+    keep_recent: u32,
+    max_summary_chars: u32,
+    max_source_chars: u32,
+    preserve_tools: bool = true,
+    preserve_errors: bool = true,
+    preserve_user_messages: bool = true,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        options: CompactionOptions,
+    ) Self {
+        return .{
+            .allocator = allocator,
+            .keep_recent = options.keep_recent,
+            .max_summary_chars = options.max_summary_chars,
+            .max_source_chars = options.max_source_chars,
+            .preserve_tools = options.preserve_tools,
+            .preserve_errors = options.preserve_errors,
+            .preserve_user_messages = options.preserve_user_messages,
+        };
+    }
+
+    pub fn shouldCompact(
+        strategy: *Self,
+        agent: *Agent,
+    ) bool {
+        const token_count = agent.estimateTokens();
+        const message_count = agent.history.items.len;
+
+        return token_count > strategy.max_source_chars or
+            message_count > agent.max_history_messages;
+    }
+
+    pub fn selectMessagesToCompact(
+        strategy: *Self,
+        messages: []const OwnedMessage,
+    ) !CompactionPlan {
+        var plan = CompactionPlan.init(strategy.allocator);
+
+        for (messages) |msg| {
+            if (strategy.shouldPreserve(msg)) {
+                try plan.keep.append(msg);
+            } else {
+                try plan.compact.append(msg);
+            }
+        }
+
+        return plan;
+    }
+
+    fn shouldPreserve(
+        strategy: *Self,
+        msg: OwnedMessage,
+    ) bool {
+        // 保留最近的用户消息
+        if (strategy.preserve_user_messages and msg.role == .user) {
+            return true;
+        }
+
+        const content = msg.content;
+
+        // 保留工具调用
+        if (strategy.preserve_tools) {
+            if (std.mem.indexOf(u8, content, "tool_result") != null or
+                std.mem.indexOf(u8, content, "tool_use") != null)
+            {
+                return true;
+            }
+        }
+
+        // 保留错误
+        if (strategy.preserve_errors) {
+            if (std.mem.indexOf(u8, content, "error") != null or
+                std.mem.indexOf(u8, content, "failed") != null)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+};
+
+pub const CompactionOptions = struct {
+    keep_recent: u32 = 10,
+    max_summary_chars: u32 = 2000,
+    max_source_chars: u32 = 8000,
+    preserve_tools: bool = true,
+    preserve_errors: bool = true,
+    preserve_user_messages: bool = true,
+};
+
+pub const CompactionPlan = struct {
+    keep: std.ArrayList(OwnedMessage),
+    compact: std.ArrayList(OwnedMessage),
+
+    pub fn init(allocator: std.mem.Allocator) Self {
+        return .{
+            .keep = std.ArrayList(OwnedMessage).init(allocator),
+            .compact = std.ArrayList(OwnedMessage).init(allocator),
+        };
+    }
+
+    pub fn deinit(plan: *Self) void {
+        plan.keep.deinit();
+        plan.compact.deinit();
+    }
+};
+```
+
+**3. Token 计数器**
+
+```zig
+// src/agent/token_counter.zig (新增)
+pub const TokenCounter = struct {
+    // 使用启发式方法估算 Token
+    // 英文: ~4 字符/token
+    // 中文: ~1.5 字符/token
+    // 代码: ~2 字符/token
+
+    pub fn countTokens(text: []const u8) u64 {
+        var english_chars: u64 = 0;
+        var chinese_chars: u64 = 0;
+        var code_chars: u64 = 0;
+
+        var i: u64 = 0;
+        while (i < text.len) {
+            const byte = text[i];
+            if (byte < 0x80) {
+                // ASCII
+                if (byte == ' ' or byte == '\n' or byte == '\t') {
+                    // 忽略空白
+                } else if (byte >= '0' and byte <= '9') {
+                    code_chars += 1;
+                } else {
+                    english_chars += 1;
+                }
+                i += 1;
+            } else if (byte >= 0xE0 and byte <= 0xEF) {
+                // UTF-8 中文 (3 字节)
+                chinese_chars += 1;
+                i += 3;
+            } else {
+                // 其他 Unicode
+                i += 1;
+            }
+        }
+
+        const english_tokens = @floatToInt(u64, @intToFloat(f64, english_chars) / 4.0);
+        const chinese_tokens = @floatToInt(u64, @intToFloat(f64, chinese_chars) / 1.5);
+        const code_tokens = @floatToInt(u64, @intToFloat(f64, code_chars) / 2.0);
+
+        return english_tokens + chinese_tokens + code_tokens;
+    }
+
+    pub fn countMessageTokens(msg: ChatMessage) u64 {
+        // 基础 Token 加上开销
+        const base_tokens = countTokens(msg.content);
+        const overhead: u64 = 10; // 元数据开销
+        return base_tokens + overhead;
+    }
+
+    pub fn countHistoryTokens(
+        messages: []const ChatMessage,
+    ) u64 {
+        var total: u64 = 0;
+        for (messages) |msg| {
+            total += countMessageTokens(msg);
+        }
+        return total;
+    }
+};
+```
+
+---
+
+### 差距 6: 网关架构
+
+#### OpenClaw 网关
+
+**组件**:
+- WebSocket 服务器
+- HTTP 服务器
+- 频道管理器
+- Agent 事件处理
+- 节点注册表
+- 健康监控
+
+#### NullClaw 现状
+
+- ✅ WebSocket 服务器 (`src/websocket_server.zig`)
+- ✅ WebChat 频道
+- ⚠️ 缺少统一网关
+- ❌ 缺少节点管理
+- ❌ 缺少健康监控
+
+#### 改进方案
+
+**1. 网关服务器**
+
+```zig
+// src/gateway/server.zig (新增)
+pub const GatewayServer = struct {
+    allocator: std.mem.Allocator,
+    config: GatewayConfig,
+    ws_server: *WsServer,
+    http_server: *HttpServer,
+    channel_manager: *ChannelManager,
+    node_registry: *NodeRegistry,
+    health_monitor: *HealthMonitor,
+    running: bool,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        config: GatewayConfig,
+    ) !Self;
+
+    pub fn deinit(server: *Self) void;
+
+    pub fn start(server: *Self) !void {
+        server.running = true;
+
+        // 启动 WebSocket 服务器
+        try server.ws_server.start();
+
+        // 启动 HTTP 服务器
+        try server.http_server.start();
+
+        // 启动健康监控
+        try server.health_monitor.start();
+
+        log.info("Gateway server started on {s}:{d}", .{
+            server.config.host,
+            server.config.port,
+        });
+    }
+
+    pub fn stop(server: *Self) !void {
+        server.running = false;
+
+        // 停止健康监控
+        try server.health_monitor.stop();
+
+        // 停止 HTTP 服务器
+        try server.http_server.stop();
+
+        // 停止 WebSocket 服务器
+        try server.ws_server.stop();
+
+        log.info("Gateway server stopped", .{});
+    }
+
+    pub fn handleConnect(
+        server: *Self,
+        conn: *WsConn,
+        req: ConnectRequest,
+    ) !ConnectResponse {
+        // 验证认证
+        if (server.config.auth) |auth| {
+            if (!try server.authenticate(req.auth, auth)) {
+                return ConnectResponse{
+                    .ok = false,
+                    .error = "Authentication failed",
+                };
+            }
+        }
+
+        // 注册客户端
+        const client_id = try server.generateClientId();
+
+        return ConnectResponse{
+            .ok = true,
+            .client_id = client_id,
+            .server_info = .{
+                .version = "1.0.0",
+                .capabilities = &[_][]const u8{
+                    "agent",
+                    "chat",
+                    "health",
+                },
+            },
+        };
+    }
+
+    fn authenticate(
+        server: *Self,
+        client_auth: ?Auth,
+        server_auth: AuthConfig,
+    ) !bool {
+        _ = server;
+        _ = client_auth;
+        _ = server_auth;
+        // TODO: 实现 Token 验证
         return true;
     }
+
+    fn generateClientId(server: *Self) ![]const u8 {
+        const timestamp = std.time.nanoTimestamp();
+        const random = std.crypto.random.int(u64);
+        return std.fmt.allocPrint(
+            server.allocator,
+            "client_{x}_{x}",
+            .{ timestamp, random },
+        );
+    }
+};
+
+pub const GatewayConfig = struct {
+    bind: BindMode,
+    host: []const u8,
+    port: u16,
+    auth: ?AuthConfig = null,
+    control_ui: bool = false,
+    openai_chat: bool = false,
+};
+
+pub const BindMode = enum {
+    loopback,
+    lan,
+    tailnet,
+    auto,
+};
+
+pub const AuthConfig = struct {
+    token: []const u8,
+    type: AuthType,
+};
+
+pub const AuthType = enum {
+    bearer,
+    basic,
+    custom,
+};
+
+pub const ConnectRequest = struct {
+    version: []const u8,
+    role: ?ClientRole,
+    auth: ?Auth,
+    capabilities: [][]const u8,
+    device: ?DeviceInfo,
+};
+
+pub const ClientRole = enum {
+    client,
+    node,
+};
+
+pub const Auth = struct {
+    token: []const u8,
+    type: AuthType,
+};
+
+pub const DeviceInfo = struct {
+    id: []const u8,
+    name: []const u8,
+    os: []const u8,
+    arch: []const u8,
+};
+
+pub const ConnectResponse = struct {
+    ok: bool,
+    client_id: ?[]const u8 = null,
+    server_info: ?ServerInfo = null,
+    error: ?[]const u8 = null,
+};
+
+pub const ServerInfo = struct {
+    version: []const u8,
+    capabilities: [][]const u8,
 };
 ```
 
-### 测试策略
+**2. 频道管理器**
 
-**单元测试**:
 ```zig
-test "runtime native name" {
-    var runtime = NativeRuntime.init(allocator);
-    defer runtime.deinit();
+// src/gateway/channel_manager.zig (新增)
+pub const ChannelManager = struct {
+    allocator: std.mem.Allocator,
+    channels: std.StringHashMap(ChannelContext),
+    health_monitor: *HealthMonitor,
 
-    try std.testing.expectEqualStrings("native", runtime.name());
-}
+    pub fn init(
+        allocator: std.mem.Allocator,
+        health_monitor: *HealthMonitor,
+    ) Self {
+        return .{
+            .allocator = allocator,
+            .channels = std.StringHashMap(ChannelContext).init(allocator),
+            .health_monitor = health_monitor,
+        };
+    }
+
+    pub fn deinit(manager: *Self) void {
+        var iter = manager.channels.iterator();
+        while (iter.next()) |entry| {
+            entry.value_ptr.deinit();
+        }
+        manager.channels.deinit();
+    }
+
+    pub fn startChannel(
+        manager: *Self,
+        channel_id: []const u8,
+        config: ChannelConfig,
+    ) !void {
+        const ctx = try ChannelContext.init(manager.allocator, config);
+        try manager.channels.put(channel_id, ctx);
+
+        log.info("Channel {s} started", .{channel_id});
+    }
+
+    pub fn stopChannel(
+        manager: *Self,
+        channel_id: []const u8,
+    ) !void {
+        const entry = manager.channels.fetchRemove(channel_id) orelse
+            return error.ChannelNotFound;
+
+        entry.value.deinit();
+
+        log.info("Channel {s} stopped", .{channel_id});
+    }
+
+    pub fn getChannelStatus(
+        manager: *Self,
+        channel_id: []const u8,
+    ) ?ChannelStatus {
+        const ctx = manager.channels.get(channel_id) orelse return null;
+
+        return ChannelStatus{
+            .id = channel_id,
+            .running = ctx.running,
+            .uptime_seconds = ctx.getUptime(),
+            .message_count = ctx.message_count,
+            .error_count = ctx.error_count,
+        };
+    }
+
+    pub fn listChannels(manager: *Self) []ChannelStatus {
+        const statuses = try manager.allocator.alloc(ChannelStatus, manager.channels.count());
+
+        var i: usize = 0;
+        var iter = manager.channels.iterator();
+        while (iter.next()) |entry| {
+            statuses[i] = manager.getChannelStatus(entry.key_ptr.*).?;
+            i += 1;
+        }
+
+        return statuses;
+    }
+};
+
+pub const ChannelContext = struct {
+    allocator: std.mem.Allocator,
+    config: ChannelConfig,
+    running: bool,
+    start_time: i64,
+    message_count: u64,
+    error_count: u64,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        config: ChannelConfig,
+    ) !Self {
+        return .{
+            .allocator = allocator,
+            .config = config,
+            .running = false,
+            .start_time = std.time.nanoTimestamp(),
+            .message_count = 0,
+            .error_count = 0,
+        };
+    }
+
+    pub fn deinit(ctx: *Self) void {
+        // 清理资源
+    }
+
+    pub fn getUptime(ctx: *Self) u64 {
+        const now = std.time.nanoTimestamp();
+        const elapsed_ns = now - ctx.start_time;
+        return @intCast(u64, elapsed_ns / 1_000_000_000); // 转换为秒
+    }
+};
+
+pub const ChannelStatus = struct {
+    id: []const u8,
+    running: bool,
+    uptime_seconds: u64,
+    message_count: u64,
+    error_count: u64,
+};
 ```
 
-**集成测试**:
-```zig
-test "cron scheduler integration" {
-    var scheduler = CronScheduler.init(allocator);
-    defer scheduler.deinit();
+**3. 节点注册表**
 
-    const job = try scheduler.add_job("0 9 * * *", "echo hello");
-    try std.testing.expect(job.id.len > 0);
-}
+```zig
+// src/gateway/node_registry.zig (新增)
+pub const NodeRegistry = struct {
+    allocator: std.mem.Allocator,
+    nodes: std.StringHashMap(Node),
+
+    pub fn init(allocator: std.mem.Allocator) Self {
+        return .{
+            .allocator = allocator,
+            .nodes = std.StringHashMap(Node).init(allocator),
+        };
+    }
+
+    pub fn deinit(registry: *Self) void {
+        var iter = registry.nodes.iterator();
+        while (iter.next()) |entry| {
+            entry.value_ptr.deinit(registry.allocator);
+        }
+        registry.nodes.deinit();
+    }
+
+    pub fn register(
+        registry: *Self,
+        node: Node,
+    ) !void {
+        try registry.nodes.put(node.id, node);
+
+        log.info("Node {s} registered", .{node.id});
+    }
+
+    pub fn unregister(
+        registry: *Self,
+        node_id: []const u8,
+    ) !void {
+        const entry = registry.nodes.fetchRemove(node_id) orelse
+            return error.NodeNotFound;
+
+        entry.value.deinit(registry.allocator);
+
+        log.info("Node {s} unregistered", .{node_id});
+    }
+
+    pub fn getNode(
+        registry: *Self,
+        node_id: []const u8,
+    ) ?Node {
+        return registry.nodes.get(node_id);
+    }
+
+    pub fn listActiveNodes(
+        registry: *Self,
+    ) []const Node {
+        const active = std.ArrayList(Node).init(registry.allocator);
+
+        var iter = registry.nodes.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.status == .online) {
+                active.append(entry.value_ptr.*) catch {};
+            }
+        }
+
+        return active.toOwnedSlice() catch &.{};
+    }
+
+    pub fn heartbeat(
+        registry: *Self,
+        node_id: []const u8,
+    ) !void {
+        const node = registry.nodes.getPtr(node_id) orelse
+            return error.NodeNotFound;
+
+        node.last_seen = std.time.nanoTimestamp();
+
+        // 检查是否离线太久
+        const now = std.time.nanoTimestamp();
+        const elapsed_secs = (now - node.last_seen) / 1_000_000_000;
+
+        if (elapsed_secs > 60) {
+            node.status = .offline;
+        } else {
+            node.status = .online;
+        }
+    }
+};
+
+pub const Node = struct {
+    id: []const u8,
+    name: []const u8,
+    os: []const u8,
+    arch: []const u8,
+    capabilities: [][]const u8,
+    last_seen: i64,
+    status: NodeStatus,
+
+    pub fn deinit(node: *Node, allocator: std.mem.Allocator) void {
+        allocator.free(node.id);
+        allocator.free(node.name);
+        allocator.free(node.os);
+        allocator.free(node.arch);
+
+        for (node.capabilities) |cap| {
+            allocator.free(cap);
+        }
+        allocator.free(node.capabilities);
+    }
+};
+
+pub const NodeStatus = enum {
+    online,
+    offline,
+    degraded,
+};
 ```
 
-**E2E 测试**:
-```bash
-# tests/e2e/runtime_test.zig
-nullclaw daemon --runtime docker &
-sleep 2
-nullclaw send "hello" --channel cli
-nullclaw stop
+**4. 健康监控**
+
+```zig
+// src/gateway/health_monitor.zig (新增)
+pub const HealthMonitor = struct {
+    allocator: std.mem.Allocator,
+    checks: std.ArrayList(HealthCheck),
+    interval: u64, // seconds
+    running: bool,
+    thread: ?std.Thread,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        interval: u64,
+    ) Self {
+        return .{
+            .allocator = allocator,
+            .checks = std.ArrayList(HealthCheck).init(allocator),
+            .interval = interval,
+            .running = false,
+            .thread = null,
+        };
+    }
+
+    pub fn deinit(monitor: *Self) void {
+        for (monitor.checks.items) |check| {
+            monitor.allocator.free(check.name);
+        }
+        monitor.checks.deinit();
+    }
+
+    pub fn start(monitor: *Self) !void {
+        monitor.running = true;
+
+        // 启动监控线程
+        monitor.thread = try std.Thread.spawn(
+            .{},
+            monitorThread,
+            .{monitor},
+        );
+
+        log.info("Health monitor started", .{});
+    }
+
+    pub fn stop(monitor: *Self) !void {
+        monitor.running = false;
+
+        if (monitor.thread) |thread| {
+            thread.join();
+            monitor.thread = null;
+        }
+
+        log.info("Health monitor stopped", .{});
+    }
+
+    pub fn registerCheck(
+        monitor: *Self,
+        check: HealthCheck,
+    ) !void {
+        try monitor.checks.append(check);
+
+        log.info("Registered health check: {s}", .{check.name});
+    }
+
+    pub fn getHealthSnapshot(
+        monitor: *Self,
+    ) HealthSnapshot {
+        var snapshot = HealthSnapshot.init(monitor.allocator);
+
+        for (monitor.checks.items) |check| {
+            const result = check.check_fn() catch |err| {
+                return HealthCheckResult{
+                    .name = check.name,
+                    .healthy = false,
+                    .message = @errorName(err),
+                    .timestamp = std.time.nanoTimestamp(),
+                };
+            };
+
+            try snapshot.results.append(result);
+        }
+
+        return snapshot;
+    }
+
+    fn monitorThread(monitor: *Self) void {
+        while (monitor.running) {
+            // 执行所有健康检查
+            for (monitor.checks.items) |check| {
+                const result = check.check_fn() catch |err| {
+                    log.err(
+                        "Health check {s} failed: {s}",
+                        .{ check.name, @errorName(err) },
+                    );
+                    continue;
+                };
+
+                if (!result.healthy) {
+                    log.warn(
+                        "Health check {s}: {s}",
+                        .{ check.name, result.message },
+                    );
+                }
+            }
+
+            // 等待下一次检查
+            std.time.sleep(monitor.interval * 1_000_000_000);
+        }
+    }
+};
+
+pub const HealthCheck = struct {
+    name: []const u8,
+    check_fn: *const fn () anyerror!HealthCheckResult,
+    interval: u64,
+};
+
+pub const HealthCheckResult = struct {
+    healthy: bool,
+    message: []const u8,
+    timestamp: i64,
+};
+
+pub const HealthSnapshot = struct {
+    results: std.ArrayList(HealthCheckResult),
+    timestamp: i64,
+
+    pub fn init(allocator: std.mem.Allocator) Self {
+        return .{
+            .results = std.ArrayList(HealthCheckResult).init(allocator),
+            .timestamp = std.time.nanoTimestamp(),
+        };
+    }
+
+    pub fn deinit(snapshot: *Self) void {
+        for (snapshot.results.items) |result| {
+            snapshot.allocator.free(result.message);
+        }
+        snapshot.results.deinit();
+    }
+};
 ```
 
 ---
 
-## 📚 文档规划
+## 🎯 改进优先级与路线图 (v1.3 更新)
 
-### 必需文档（P0）
+### Phase 0: MCP 与 Agent Skills (P0+) - 2-3 周 ⭐ 新增
 
+**目标**: 对齐 Claude Agent SDK 核心能力
+
+| ID | 任务 | 预计工时 | 依赖 | 状态 | 优先级 |
+|----|------|---------|------|------|--------|
+| 0.1 | **MCP 客户端实现** | 5-7 天 | 无 | 🔴 新增 | P0 |
+| 0.2 | **MCP 工具桥接** | 3-5 天 | 0.1 | 🔴 新增 | P0 |
+| 0.3 | **Agent Skills 框架** | 5-7 天 | 无 | 🔴 新增 | P0 |
+| 0.4 | **动态提示注入** | 3-5 天 | 0.3 | 🔴 新增 | P1 |
+| 0.5 | **代码执行模式** | 7-10 天 | 0.1 | 🟡 新增 | P1 |
+
+**MCP 实现细节**:
+```zig
+// Phase 0.1: MCP 客户端
+pub const McpClient = struct {
+    transport: Transport,  // stdio | HTTP+SSE
+    servers: std.StringHashMap(McpServer),
+    tools: std.StringHashMap(McpTool),
+
+    pub fn connect(self: *Self, config: McpServerConfig) !void;
+    pub fn listTools(self: *Self) ![]McpTool;
+    pub fn callTool(self: *Self, name: []const u8, args: json.Value) !json.Value;
+};
+
+// Phase 0.3: Agent Skills
+pub const SkillManager = struct {
+    skills: std.StringHashMap(Skill),
+
+    pub fn loadSkill(self: *Self, path: []const u8) !void;
+    pub fn injectPrompt(self: *Self, skill_id: []const u8, ctx: *AgentContext) !void;
+    pub fn matchSkill(self: *Self, intent: []const u8) ?Skill;
+};
 ```
-docs/
-├── README.md                    # 总览
-├── SUMMARY.md                   # 文档目录
-├── getting-started/
-│   ├── installation.md         # 安装指南
-│   ├── quick-start.md          # 快速开始
-│   └── configuration.md        # 配置说明
-├── reference/
-│   ├── commands-reference.md   # 命令参考
-│   ├── config-reference.md     # 配置参考
-│   ├── providers-reference.md  # Provider 参考
-│   ├── channels-reference.md   # Channel 参考
-│   └── tools-reference.md      # Tool 参考
-├── operations/
-│   ├── runbook.md              # 运维手册
-│   ├── deployment.md           # 部署指南
-│   └── monitoring.md           # 监控指南
-├── architecture/
-│   ├── runtime.md              # Runtime 架构
-│   ├── observability.md        # 可观测性
-│   └── security.md             # 安全架构
-└── troubleshooting.md          # 故障排查
+
+### Phase 1: 核心基础 (P0) - 4-6 周
+
+**目标**: 建立核心架构基础
+
+| ID | 任务 | 预计工时 | 依赖 | 状态 |
+|----|------|---------|------|------|
+| 1.1 | Agent 注册表系统 | 3-5 天 | 无 | ⏳ 待开始 |
+| 1.2 | 路由系统实现 | 5-7 天 | 1.1 | ⏳ 待开始 |
+| 1.3 | 钩子系统框架 | 5-7 天 | 无 | ⏳ 待开始 |
+| 1.4 | 插件清单系统 | 3-5 天 | 无 | ⏳ 待开始 |
+| 1.5 | 网关服务器架构 (Zap+Tokamak) | 7-10 天 | 1.1, 1.2 | ⏳ 待开始 |
+| 1.6 | 沙盒系统基础 | 7-10 天 | 无 | ⏳ 待开始 |
+| 1.7 | 上下文管理增强 | 5-7 天 | 无 | ⏳ 待开始 |
+| 1.8 | 工具策略系统 | 5-7 天 | 1.3 | ⏳ 待开始 |
+
+### Phase 2: 高级特性 (P1) - 4-6 周
+
+**目标**: 实现高级编排能力
+
+| ID | 任务 | 预计工时 | 依赖 | 状态 |
+|----|------|---------|------|------|
+| 2.1 | 子 Agent 编排 | 7-10 天 | 1.1, 1.2 | ⏳ 待开始 |
+| 2.2 | 绑定系统 | 5-7 天 | 1.2 | ⏳ 待开始 |
+| 2.3 | Agent 通信机制 | 5-7 天 | 1.1 | ⏳ 待开始 |
+| 2.4 | 插件动态加载 | 7-10 天 | 1.4 | ⏳ 待开始 |
+| 2.5 | 插件发现机制 | 3-5 天 | 2.4 | ⏳ 待开始 |
+| 2.6 | 生命周期管理 | 5-7 天 | 1.3 | ⏳ 待开始 |
+| 2.7 | 错误恢复策略 | 5-7 天 | 1.1 | ⏳ 待开始 |
+| 2.8 | 流式优化 | 3-5 天 | 无 | ⏳ 待开始 |
+
+### Phase 3: 生态完善 (P2) - 2-4 周
+
+**目标**: 完善生态系统
+
+| ID | 任务 | 预计工时 | 依赖 | 状态 |
+|----|------|---------|------|------|
+| 3.1 | Web 控制界面 | 10-14 天 | 1.5 | ⏳ 待开始 |
+| 3.2 | 设备配对系统 | 7-10 天 | 1.5 | ⏳ 待开始 |
+| 3.3 | 健康监控增强 | 5-7 天 | 1.5 | ⏳ 待开始 |
+| 3.4 | 日志诊断系统 | 5-7 天 | 无 | ⏳ 待开始 |
+| 3.5 | 配置管理 UI | 5-7 天 | 3.1 | ⏳ 待开始 |
+| 3.6 | 审计日志 | 5-7 天 | 1.8 | ⏳ 待开始 |
+
+---
+
+## 🛠️ Zig 生态调研 (2025 更新)
+
+### Zig 包管理 (2025)
+
+Zig 0.11+ 使用 **`zig fetch`** 和 **`build.zig.zon`** 作为官方包管理系统:
+
+```zig
+// build.zig.zon 示例
+.{
+    .name = "nullclaw",
+    .version = "1.2.0",
+    .dependencies = .{
+        .sqlite = .{
+            .url = "https://github.com/vrischmann/zig-sqlite/archive/refs/heads/master.tar.gz",
+            .hash = "1220...",
+        },
+        .okredis = .{
+            .url = "https://github.com/kristoff-it/zig-okredis/archive/refs/heads/master.tar.gz",
+            .hash = "1220...",
+        },
+        .zimdjson = .{
+            .url = "https://github.com/Validark/zimdjson/archive/refs/heads/main.tar.gz",
+            .hash = "1220...",
+        },
+    },
+}
 ```
 
-### 可选文档（P1）
+### 可复用的 Zig 库
 
+#### HTTP/WebSocket (2025 推荐)
+
+| 库 | 用途 | 状态 | 推荐度 |
+|----|------|------|--------|
+| **Zap** ⚡ | HTTP 服务器 + WebSocket | 活跃开发 | ⭐⭐⭐⭐⭐ |
+| **http.zig** | HTTP 基础库 | 稳定 | ⭐⭐⭐⭐ |
+| **tokamak** 🔥 | 异步运行时 | 成熟 | ⭐⭐⭐⭐⭐ |
+| **websocket_server.zig** | 自研实现 | 已使用 | ✅ 保留 |
+
+**推荐架构**:
 ```
-docs/
-├── tutorials/
-│   ├── first-bot.md            # 第一个机器人
-│   ├── custom-channel.md       # 自定义通道
-│   └── custom-tool.md          # 自定义工具
-├── advanced/
-│   ├── rag-integration.md      # RAG 集成
-│   ├── multi-tenant.md         # 多租户
-│   └── cluster.md              # 集群部署
-└── contributing/
-    ├── development.md          # 开发指南
-    ├── testing.md              # 测试指南
-    └── documentation.md        # 文档贡献
+Tokamak (async runtime)
+    ↓
+Zap (HTTP/WebSocket server)
+    ↓
+Application Logic
+```
+
+#### JSON (2025 更新)
+
+| 库 | 描述 | 性能 | 推荐度 |
+|----|------|------|--------|
+| **zimdjson** | SIMD JSON 解析 (simdjson Zig 移植) | GB/s 级 | ⭐⭐⭐⭐⭐ |
+| **std.json** | 标准库 JSON | 中等 | ⭐⭐⭐ |
+| **zig-json5** | JSON5 支持 | 中等 | ⭐⭐⭐ |
+
+**建议**: 使用 **zimdjson** 处理大 JSON，标准库处理简单场景。
+
+#### 数据库
+
+| 库 | 描述 | Stars | 推荐度 |
+|----|------|-------|--------|
+| **zig-sqlite** ⭐498 | SQLite 包装器 | 498 | ⭐⭐⭐⭐⭐ |
+| **zig-okredis** ⭐249 | 零分配 Redis 客户端 | 249 | ⭐⭐⭐⭐⭐ |
+| **redis-cuckoofilter** ⭐233 | Cuckoo 过滤器 | 233 | ⭐⭐⭐ |
+
+**zig-sqlite 特性**:
+- 编译时检查绑定参数
+- 支持系统 SQLite 和捆绑源码
+- 线程安全多模式
+
+#### 异步运行时 (2025)
+
+| 库 | 描述 | 状态 | 推荐度 |
+|----|------|------|--------|
+| **tokamak** | 类 Tokio 异步运行时 | 成熟 | ⭐⭐⭐⭐⭐ |
+| **zig-async** | 实验性异步 | 不成熟 | ⭐⭐ |
+
+**建议**: 使用 **Tokamak** 构建高性能并发应用，或继续使用线程 + 事件循环。
+
+#### 加密
+
+| 库 | 描述 | 推荐度 |
+|----|------|--------|
+| **zig-crypto** | 纯 Zig 加密 | ⭐⭐⭐⭐ |
+| **openssl-zig** | OpenSSL 绑定 | ⭐⭐⭐⭐ |
+
+#### 日志
+
+| 库 | 描述 | 推荐度 |
+|----|------|--------|
+| **zig-log** | 结构化日志 | ⭐⭐⭐⭐ |
+| **std.log.scoped** | 标准库 (已使用) | ✅ 保留 |
+
+### 新库推荐 (2025)
+
+#### 1. Zap + Tokamak 组合
+用于构建高性能网关服务器:
+
+```zig
+// build.zig.zon
+.{
+    .dependencies = .{
+        .tokamak = .{
+            .url = "https://github.com/cztomsik/tokamak/archive/main.tar.gz",
+            .hash = "1220...",
+        },
+        .zap = .{
+            .url = "https://github.com/zigzap/zap/archive/master.tar.gz",
+            .hash = "1220...",
+        },
+    },
+}
+```
+
+#### 2. zimdjson 高性能 JSON
+```zig
+const zimdjson = @import("zimdjson");
+
+// 解析 GB 级 JSON
+var parser = zimdjson.Parser.init(allocator);
+defer parser.deinit();
+
+const doc = try parser.parse(big_json_string);
+```
+
+#### 3. zig-okredis 零分配 Redis
+```zig
+const okredis = @import("okredis");
+
+// 零分配 Redis 客户端
+var client = okredis.Client.init(allocator, "127.0.0.1", 6379);
+defer client.deinit();
+```
+
+### 需要新开发的组件
+
+#### 1. MCP 客户端
+**新需求**: 实现 Model Context Protocol 客户端
+```zig
+// src/mcp/client.zig
+pub const McpClient = struct {
+    transport: Transport,  // stdio or HTTP+SSE
+    servers: std.StringHashMap(McpServer),
+
+    pub fn connect(self: *Self, config: McpServerConfig) !void;
+    pub fn listTools(self: *Self) []McpTool;
+    pub fn callTool(self: *Self, name: []const u8, args: json.Value) !json.Value;
+};
+```
+
+#### 2. Agent Skills 框架
+**新需求**: 动态技能加载和提示注入
+```zig
+// src/skills/manager.zig
+pub const SkillManager = struct {
+    skills: std.StringHashMap(Skill),
+
+    pub fn loadSkill(self: *Self, path: []const u8) !void;
+    pub fn injectPrompt(self: *Self, skill_id: []const u8, ctx: *Context) !void;
+};
+```
+
+#### 3. Agent 编排引擎
+**不使用外部库**, 参考 Pi Agent SDK 和 Claude SDK 自行实现
+
+#### 4. 插件加载器
+**不使用外部库**, 使用动态库加载:
+- Linux: `dlopen`
+- macOS: `dlopen`
+- Windows: `LoadLibraryA`
+
+#### 5. 沙盒系统
+使用平台原生能力:
+- Linux: Landlock, seccomp
+- macOS: sandbox_exec
+- Windows: Job Objects
+
+---
+
+## 📦 依赖安装
+
+### 系统依赖
+
+#### Linux (Ubuntu/Debian)
+```bash
+# HTTP/WebSocket
+sudo apt install libcurl4-openssl-dev
+
+# 数据库
+sudo apt install sqlite3 libsqlite3-dev
+
+# 沙盒
+sudo apt install liblandlock-dev bubblewrap firejail
+
+# 加密
+sudo apt install libssl-dev
+
+# 音频 (语音功能)
+sudo apt install portaudio19-dev
+```
+
+#### macOS
+```bash
+# 使用 Homebrew
+brew install curl sqlite3 openssl
+
+# 沙盒 (macOS 内置)
+# 无需额外安装
+
+# 音频
+brew install portaudio
+```
+
+### Zig 包管理
+
+修改 `build.zig` 添加依赖:
+
+```zig
+// 在 build.zig 中添加
+const sqlite_pkg = b.dependency("sqlite", .{
+    .target = target,
+    .optimize = optimize,
+});
+
+// 添加到模块
+exe.root_module.addImport("sqlite", sqlite_pkg.module("sqlite"));
 ```
 
 ---
 
-## 🚀 快速启动任务
+## 🧪 测试策略
 
-### 本周可开始的任务（Week 1）
+### 单元测试
+- 每个模块必须有测试
+- 使用 Zig 内置测试框架
+- 目标覆盖率: >80%
 
-#### Task 1: Runtime Trait 设计
-```bash
-# 创建文件
-touch src/runtime/{traits,native,docker,wasm}.zig
+### 集成测试
+- 测试模块间交互
+- 使用测试配置
+- Mock 外部依赖
 
-# 定义 trait
-pub const RuntimeAdapter = struct {
-    // ... (参考 ZeroClaw)
-};
+### 端到端测试
+- 完整工作流测试
+- 使用真实环境
+- 自动化测试套件
 
-// 实现测试
-test "runtime trait" {
-    // ...
-}
-```
+---
 
-#### Task 2: Observability 架构
-```bash
-# 创建模块
-mkdir -p src/observability
-touch src/observability/{traits,log,prometheus,otel,metrics}.zig
+## 📚 文档计划
 
-# 定义 Observer trait
-pub const Observer = struct {
-    name: *const fn (*Observer) []const u8,
-    record_event: *const fn (*Observer, Event) void,
-    // ...
-};
-```
+### 代码文档
+- 每个公共 API 必须有文档注释
+- 复杂逻辑必须有解释
+- 使用 `zig doc` 生成文档
 
-#### Task 3: Cron 增强
-```bash
-# 修改现有 cron 模块
-vim src/tools/cron_add.zig
-vim src/tools/cron_list.zig
+### 架构文档
+- 系统架构图
+- 模块交互图
+- 数据流图
 
-# 添加 pause/resume
-touch src/tools/cron_pause.zig
-touch src/tools/cron_resume.zig
-```
+### 用户文档
+- 快速入门指南
+- 配置参考
+- API 文档
+- 插件开发指南
 
 ---
 
 ## 🎓 学习资源
 
-### ZeroClaw 参考代码
+### Agent 开发
+- LangChain: https://python.langchain.com/
+- AutoGen: https://microsoft.github.io/autogen/
+- Pi Agent SDK: 参考 OpenClaw 代码
 
-**必读文件**:
-1. `zeroclaw/src/runtime/traits.rs` - Runtime 抽象
-2. `zeroclaw/src/observability/mod.rs` - Observability 工厂
-3. `zeroclaw/src/tunnel/mod.rs` - Tunnel trait
-4. `zeroclaw/src/cron/store.rs` - Cron 持久化
-5. `zeroclaw/src/approval/mod.rs` - Approval 流程
+### Zig 语言
+- Zig 官方文档: https://ziglang.org/documentation/master/
+- Zig Learn: https://ziglearn.org/
+- Zig Guide: https://zig.guide/
 
-**参考文档**:
-1. `zeroclaw/docs/commands-reference.md` - 命令设计
-2. `zeroclaw/docs/config-reference.md` - 配置规范
-3. `zeroclaw/docs/operations-runbook.md` - 运维实践
-
-### Zig 最佳实践
-
-**内存管理**:
-```zig
-// 使用 arena allocator 避免泄漏
-var arena = std.heap.ArenaAllocator.init(allocator);
-defer arena.deinit();
-
-// 使用 GPA 检测泄漏
-var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-defer std.debug.assert(!gpa.deinit());
-```
-
-**错误处理**:
-```zig
-// 显式错误集
-pub const RuntimeError = error{
-    NotImplemented,
-    PermissionDenied,
-    ResourceExhausted,
-};
-
-// 使用 try/? 简化
-pub fn start(self: *Runtime) RuntimeError!void {
-    try self.check_permissions();
-    const result = self.spawn_process() orelse return error.ResourceExhausted;
-}
-```
+### 系统编程
+- Unix 环境高级编程
+- POSIX 线程编程
+- 网络编程实战
 
 ---
 
-## 📊 进度追踪
+## 🔐 安全考虑
 
-### Week 1 检查点
+### 沙盒隔离
+- 文件系统访问限制
+- 网络访问限制
+- 系统调用限制
 
-- [ ] Runtime trait 定义完成
-- [ ] NativeRuntime 实现完成
-- [ ] 单元测试通过
-- [ ] 文档草稿完成
+### 权限控制
+- 工具执行权限
+- 资源访问权限
+- 用户身份验证
 
-### Week 2 检查点
-
-- [ ] Observability trait 定义完成
-- [ ] LogObserver 实现完成
-- [ ] PrometheusObserver 实现完成
-- [ ] 集成测试通过
-
-### Week 4 检查点
-
-- [ ] Cron 增强完成
-- [ ] Tunnel 系统完成
-- [ ] E2E 测试通过
-- [ ] 文档更新完成
+### 数据保护
+- API 密钥加密存储
+- 敏感数据脱敏
+- 通信加密
 
 ---
 
-## 🏁 最终目标
+## 📊 成功指标
 
-### 版本 1.2 发布标准
+### 功能完整性
+- ✅ 实现 Phase 1 所有 P0 任务
+- ✅ 实现 Phase 2 所有 P1 任务
+- ✅ 实现 50% Phase 3 P2 任务
 
-**功能完整度**:
-- ✅ 15 个新增模块全部实现
-- ✅ 所有 P0/P1 任务完成
-- ✅ 文档覆盖率 100%
+### 性能指标
+- 内存占用 <10MB
+- 启动时间 <100ms
+- 工具调用延迟 <50ms
 
-**质量标准**:
-- ✅ 测试覆盖率 >80%
-- ✅ 零编译警告
-- ✅ 零内存泄漏
-- ✅ 启动时间 <10ms
-- ✅ 内存占用 <1MB
-
-**文档标准**:
-- ✅ 40+ 文档文件
-- ✅ 多语言支持（中英文）
-- ✅ API 参考完整
-- ✅ 示例代码丰富
-
-**兼容性**:
-- ✅ Linux (x86_64/ARM)
-- ✅ macOS (x86_64/ARM)
-- ✅ Windows (x86_64)
-- ✅ FreeBSD
-- ✅ 嵌入式设备 (Raspberry Pi/MaixCAM)
+### 质量指标
+- 单元测试覆盖率 >80%
+- 零内存泄漏
+- 零已知安全漏洞
 
 ---
 
-## 📝 总结
+## 🔄 迭代计划
 
-NullClaw 当前已经具备了优秀的基础架构和丰富的功能模块（23 Channels, 45 Tools），在代码规模上与 ZeroClaw 持平（87K vs 88K 行）。但要在架构完整性、企业级功能和生态成熟度上达到顶级水平，需要重点补强以下 15 个核心模块：
+### 每周迭代
+- 周一: 规划任务
+- 周二-周四: 开发
+- 周五: 测试 + 代码审查
 
-**P0 核心基础设施（4-6 周）**:
-1. Runtime 抽象层 ⭐⭐⭐⭐⭐
-2. Observability 可观测性 ⭐⭐⭐⭐⭐
-3. Cron 调度增强 ⭐⭐⭐⭐
+### 每月发布
+- 每月最后一个周五发布新版本
+- 版本号: v1.3.0, v1.4.0, ...
 
-**P1 企业级功能（3-4 周）**:
-4. Tunnel 隧道系统 ⭐⭐⭐⭐
-5. Approval 审批流 ⭐⭐⭐⭐
-6. Cost 成本追踪 ⭐⭐⭐
-7. RAG 检索增强 ⭐⭐⭐⭐
-8. Service 服务管理 ⭐⭐⭐
-9. Doctor 诊断工具 ⭐⭐⭐
-10. Heartbeat 心跳监控 ⭐⭐⭐
-11. Migration 迁移工具 ⭐⭐
+### 里程碑
+- M1: Phase 1 完成 (6 周)
+- M2: Phase 2 完成 (12 周)
+- M3: Phase 3 完成 (16 周)
 
-**P2/P3 扩展能力（3-4 周）**:
-12. Hardware 硬件抽象 ⭐⭐⭐
-13. Skills 技能系统 ⭐⭐⭐
-14. SkillForge 技能锻造 ⭐⭐
-15. Peripherals 外设管理 ⭐⭐
+---
 
-**总工期**: 10-14 周（2.5-3.5 个月）
+## 📝 总结 (v1.3 更新)
 
-**成功后效果**:
-- 架构完整度：6 模块 → 20+ 模块
-- 功能对齐：与 ZeroClaw 100% 对齐
-- 生产就绪：企业级监控、安全、运维能力
-- 生态开放：插件化、可扩展、社区友好
-- 性能优势：保持 Zig 的极致性能（<1MB 内存，<10ms 启动）
+### 核心优势 (保持)
+1. ✅ **极致性能**: Zig 原生,~1MB 内存, ~678KB 二进制
+2. ✅ **零依赖**: 自包含二进制
+3. ✅ **类型安全**: 编译时检查 + VTable 模式
+4. ✅ **跨平台**: Linux/macOS/Windows
+5. ✅ **丰富渠道**: 22 内置渠道 (领先 OpenClaw)
+6. ✅ **丰富工具**: 45 内置工具
+7. ✅ **向量内存**: SQLite FTS5 + 向量搜索
+8. ✅ **安全沙盒**: 5 种沙盒后端
 
-NullClaw 将成为 **最轻量、最快、最完整** 的 OpenClaw 实现！🚀
+### 关键差距 (改进优先级排序)
+
+#### 🔴 Critical (P0) - 对齐 Claude Agent SDK
+1. **MCP 集成**: 实现 Model Context Protocol 客户端
+2. **Agent Skills**: 技能框架和动态提示注入
+3. **代码执行**: 代码生成工具调用模式
+
+#### 🟡 High (P1) - 对齐 OpenClaw
+4. **Agent 编排**: 多 Agent 注册表和路由
+5. **插件系统**: 动态加载和发现机制
+6. **钩子系统**: 生命周期事件框架
+7. **网关架构**: Zap + Tokamak 高性能网关
+
+#### 🟢 Medium (P2) - 生态完善
+8. **Web UI**: 控制界面和配置管理
+9. **健康监控**: 系统健康检查和诊断
+
+### 技术选型决策
+
+| 组件 | 选择 | 理由 |
+|------|------|------|
+| **HTTP/WebSocket** | Zap + Tokamak | 高性能异步 |
+| **JSON 解析** | zimdjson | GB/s 级性能 |
+| **数据库** | zig-sqlite | 已验证稳定 |
+| **Redis** | zig-okredis | 零分配 |
+| **MCP** | 自研 | 无现成库 |
+| **Skills** | 自研 | 无现成库 |
+
+### 发展方向
+1. **MCP 优先**: 对接 Claude 生态, 扩展工具能力
+2. **Skills 框架**: 模块化可复用工作流
+3. **性能保持**: 始终维持 <1MB 内存优势
+4. **渐进增强**: 保持 Zig 优势, 参考 OpenClaw/Claude SDK
+5. **生态开放**: 开源协作, 社区驱动
+
+### 关键成功指标
+- MCP 服务器兼容 100%
+- Agent Skills 加载 <100ms
+- 内存占用保持 <10MB
+- 启动时间 <100ms
+- 单元测试覆盖率 >80%
+
+---
+
+**文档版本**: v1.3
+**最后更新**: 2026-02-26
+**更新内容**: 新增 Claude Agent SDK 分析、MCP 集成计划、Zig 生态 2025 更新
+**下次审查**: 每周迭代会议
