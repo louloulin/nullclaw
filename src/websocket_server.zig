@@ -175,6 +175,9 @@ pub fn acceptConnection(
     if (req_len == 0) return error.ConnectionClosed;
     const req = read_buf[0..req_len];
 
+    // Debug: log the request
+    log.info("Received {} bytes: {s}", .{ req_len, req[0..@min(req_len, 200)] });
+
     // Check if this is a WebSocket upgrade request
     if (isWebSocketUpgrade(req)) {
         // Parse the upgrade request
@@ -551,18 +554,19 @@ pub const WsServer = struct {
 
     /// Accept one connection (WebSocket or HTTP). Returns null if server is stopping.
     pub fn acceptAny(self: *WsServer) !?AcceptedConn {
-        const listener = self.listener orelse return error.NotRunning;
+        if (self.listener) |*listener| {
+            const conn = listener.accept() catch |err| {
+                if (!self.running.load(.seq_cst)) return null;
+                return err;
+            };
 
-        const conn = listener.accept() catch |err| {
-            if (!self.running.load(.seq_cst)) return null;
-            return err;
-        };
-
-        return acceptConnection(self.allocator, conn.stream, conn.address, self.allowed_origins) catch |err| {
-            conn.stream.close();
-            log.warn("Connection accept failed from {any}: {any}", .{ conn.address, err });
-            return err;
-        };
+            return acceptConnection(self.allocator, conn.stream, conn.address, self.allowed_origins) catch |err| {
+                conn.stream.close();
+                log.warn("Connection accept failed from {any}: {any}", .{ conn.address, err });
+                return err;
+            };
+        }
+        return error.NotRunning;
     }
 
     /// Stop the server.

@@ -963,6 +963,33 @@ pub fn parseJson(self: *Config, content: []const u8) !void {
                 }
             }
 
+            // WebChat (simple config, no accounts wrapper)
+            if (ch.object.get("webchat")) |wc| {
+                if (wc == .object) {
+                    self.channels.webchat = .{};
+                    if (self.channels.webchat) |*wcc| {
+                        if (wc.object.get("host")) |v| {
+                            if (v == .string) wcc.host = try self.allocator.dupe(u8, v.string);
+                        }
+                        if (wc.object.get("port")) |v| {
+                            if (v == .integer) wcc.port = @intCast(v.integer);
+                        }
+                        if (wc.object.get("static_dir")) |v| {
+                            if (v == .string) wcc.static_dir = try self.allocator.dupe(u8, v.string);
+                        }
+                        if (wc.object.get("enabled")) |v| {
+                            if (v == .bool) wcc.enabled = v.bool;
+                        }
+                        if (wc.object.get("debug")) |v| {
+                            if (v == .bool) wcc.debug = v.bool;
+                        }
+                        if (wc.object.get("allowed_origins")) |v| {
+                            if (v == .array) wcc.allowed_origins = try parseStringArray(self.allocator, v.array);
+                        }
+                    }
+                }
+            }
+
             // IRC
             if (ch.object.get("irc")) |irc| {
                 if (irc == .object) {

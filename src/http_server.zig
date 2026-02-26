@@ -358,7 +358,7 @@ pub const HttpServer = struct {
     }
 
     /// Send an error response.
-    fn sendError(self: *HttpServer, status: Status, message: []const u8) []u8 {
+    pub fn sendError(self: *HttpServer, status: Status, message: []const u8) []u8 {
         var resp = HttpResponse.init(self.allocator);
         defer resp.deinit();
         resp.setStatus(status);

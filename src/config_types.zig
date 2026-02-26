@@ -240,6 +240,8 @@ pub const WebChatChannelConfig = struct {
     static_dir: ?[]const u8 = null,
     /// Enable the channel.
     enabled: bool = true,
+    /// Enable verbose logging.
+    debug: bool = false,
 };
 
 pub const SignalConfig = struct {

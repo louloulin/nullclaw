@@ -17,6 +17,7 @@ const channel_loop = @import("channel_loop.zig");
 const telegram = @import("channels/telegram.zig");
 const signal = @import("channels/signal.zig");
 const gmail = @import("channels/gmail.zig");
+const webchat = @import("channels/webchat.zig");
 
 const log = std.log.scoped(.daemon);
 
@@ -127,7 +128,8 @@ pub fn hasSupervisedChannels(config: *const Config) bool {
         config.channels.matrix != null or
         config.channels.whatsapp != null or
         config.channels.signal != null or
-        config.channels.gmail != null;
+        config.channels.gmail != null or
+        config.channels.webchat != null;
 }
 
 /// Shutdown signal — set to true to stop the daemon.
@@ -308,6 +310,55 @@ fn channelSupervisorThread(
         if (sc.healthCheck()) {
             log.info("Signal channel started for {s}", .{sig_config.phone_number});
             health.markComponentOk("signal");
+        }
+    }
+
+    // ── WebChat supervision ──
+    var webchat_channel: ?*webchat.WebChatChannel = null;
+    var webchat_supervised: ?dispatch.SupervisedChannel = null;
+
+    if (config.channels.webchat) |wc_config| {
+        const channel_config = webchat.WebChatConfig{
+            .port = wc_config.port,
+            .host = wc_config.host,
+            .allowed_origins = wc_config.allowed_origins,
+            .static_dir = wc_config.static_dir,
+            .debug = wc_config.debug,
+        };
+
+        const server_version = "0.1.0"; // TODO: get from config or build info
+
+        const wc = allocator.create(webchat.WebChatChannel) catch {
+            state.markError("channels", "failed to alloc webchat channel");
+            health.markComponentError("channels", "alloc failed");
+            return;
+        };
+        wc.* = webchat.WebChatChannel.init(allocator, channel_config, server_version);
+        webchat_channel = wc;
+
+        // Register in channel registry for outbound dispatch
+        channel_registry.register(wc.channel()) catch |err| {
+            log.warn("Failed to register webchat in channel registry: {}", .{err});
+        };
+
+        // SupervisedChannel wrapper
+        webchat_supervised = dispatch.spawnSupervisedChannel(wc.channel(), 5);
+
+        // Start the WebChat server (listens for incoming WebSocket connections)
+        wc.channel().start() catch |err| {
+            log.err("Failed to start WebChat channel: {}", .{err});
+            state.markError("channels", "webchat start failed");
+            health.markComponentError("webchat", @errorName(err));
+        };
+
+        if (wc.healthCheck()) {
+            log.info("WebChat channel started on {s}:{}", .{ wc_config.host, wc_config.port });
+            health.markComponentOk("webchat");
+
+            // Spawn thread to accept and handle WebSocket connections
+            _ = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, runWebchatLoop, .{ wc }) catch |err| {
+                log.err("Failed to spawn WebChat thread: {}", .{err});
+            };
         }
     }
 
@@ -524,6 +575,19 @@ fn channelSupervisorThread(
             health.markComponentOk("gmail");
         }
     }
+}
+
+/// WebChat accept loop - runs in separate thread to accept and handle connections.
+fn runWebchatLoop(webchat_ch: *webchat.WebChatChannel) void {
+    log.info("WebChat accept loop starting", .{});
+    while (webchat_ch.running) {
+        webchat_ch.acceptAndHandle() catch |err| {
+            if (webchat_ch.running) {
+                log.warn("WebChat accept error: {}", .{err});
+            }
+        };
+    }
+    log.info("WebChat accept loop exiting", .{});
 }
 
 /// Spawn a Telegram polling thread.

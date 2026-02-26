@@ -1,0 +1,27 @@
+# NullClaw Configuration
+
+[provider]
+default = "anthropic"
+
+[provider.anthropic]
+api_key_env = "ANTHROPIC_API_KEY"
+model = "claude-sonnet-4-5-20250929"
+
+[gateway]
+host = "127.0.0.1"
+port = 8080
+
+[browser]
+enabled = true
+
+[channels.webchat]
+enabled = true
+host = "127.0.0.1"
+port = 8081
+static_dir = "./webchat/dist"
+
+[channels.cli]
+enabled = true
+
+[memory]
+type = "jsonl"
