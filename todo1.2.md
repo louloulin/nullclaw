@@ -1,7 +1,7 @@
-# NullClaw vs OpenClaw/Claude Agent SDK 差距分析与改进计划 v1.3
+# NullClaw vs OpenClaw/Claude Agent SDK 差距分析与改进计划 v1.4
 
 **日期**: 2026-02-26
-**版本**: v1.3 (完整版，含 Claude Agent SDK 对比)
+**版本**: v1.4 (2026 最新更新，含 Agentic Loops 编排)
 **状态**: 已更新
 
 ---
@@ -440,23 +440,44 @@ export type ProviderPlugin = {
 
 ---
 
-## 🤖 Claude Agent SDK 深度分析
+## 🤖 Claude Agent SDK 深度分析 (2026 更新)
 
 ### 1. 核心架构
 
-Claude Agent SDK (2025) 是 Anthropic 推出的生产级 Agent 开发框架，采用 **事件驱动架构** 和 **Agentic Loop** 设计模式。
+Claude Agent SDK (2026) 是 Anthropic 推出的生产级 Agent 开发框架，采用 **事件驱动架构** 和 **Agentic Loop** 设计模式。
 
 #### Agentic Loop ( Gather → Act → Verify )
 
+**2026 最新特性**: 完整的 Agentic Loop 实现
+
 ```
 ┌─────────────────────────────────────────────────────────┐
-│              Claude Agent SDK Core Loop                 │
+│              Claude Agent SDK Core Loop (2026)          │
 ├─────────────────────────────────────────────────────────┤
 │  1. Gather Context → Agentic Search + Memory Folders    │
-│  2. Take Action    → Tools + Sub-agents + MCP           │
+│  2. Take Action    → Tools + Sub-agents + MCP + Code    │
 │  3. Verify & Update→ Structured Notes + Compaction      │
 └─────────────────────────────────────────────────────────┘
 ```
+
+**三大核心阶段**:
+
+1. **Collect Context (收集上下文)**
+   - Agentic Search: 智能搜索策略
+   - Semantic Search: 语义检索
+   - Sub-agents: 并行子 Agent 搜索
+   - Context Compaction: 上下文压缩
+
+2. **Execute Operations (执行操作)**
+   - Tools: 18+ 内置工具
+   - Bash Commands: Shell 命令执行
+   - Code Generation: 代码生成模式
+   - MCP: Model Context Protocol 集成
+
+3. **Verify Results (验证结果)**
+   - Rules Definition: 规则定义
+   - Visual Feedback: 视觉反馈
+   - LLM as Judge: LLM 评判
 
 #### 核心组件
 
@@ -563,7 +584,7 @@ analyze_repository()
 | WebSearch | 网络搜索 | ✅ | `web_search` |
 | MCP | 外部工具集成 | 可变 | ❌ 无 |
 
-#### 2025 新特性时间线
+#### 2025-2026 新特性时间线
 
 | 日期 | 特性 | 描述 |
 |------|------|------|
@@ -573,6 +594,33 @@ analyze_repository()
 | 2025-11-04 | MCP Code Execution | 代码生成工具调用 |
 | 2025-Q4 | Memory Tool (Beta) | 文件化持久上下文 |
 | 2025-Q4 | Context Editing | 自动工具调用清理 |
+| **2026-01** | **Agentic Loops 完整实现** | **完整的三阶段循环系统** |
+| **2026-01** | **多 Agent 并行编排** | **Explore/Plan/General Agent** |
+| **2026-02** | **Microsoft Agent Framework 集成** | **统一多提供商抽象** |
+
+### 1.5 多 Agent 编排 (2026 新增)
+
+#### Claude Code 的三大子 Agent
+
+**Explore Agent** (运行在 Haiku)
+- **用途**: 快速代码库搜索和只读分析
+- **触发**: 需要搜索代码、理解架构时
+- **特点**: 快速、轻量、只读
+
+**Plan Agent** (运行在 Sonnet)
+- **用途**: 计划阶段的上下文收集
+- **触发**: 需要制定实现计划时
+- **特点**: 深度分析、规划能力
+
+**General Agent** (运行在 Sonnet)
+- **用途**: 处理复杂的多步骤任务
+- **触发**: 需要探索和修改代码
+- **特点**: 全功能、可执行任何操作
+
+#### 子 Agent 约束
+- **禁止递归生成**: 子 Agent 不能生成更多子 Agent
+- **原因**: 防止无限嵌套、Token 成本爆炸、错误累积
+- **架构原则**: 三层架构，最多三级深度
 
 ### 5. 与 NullClaw 的关键差距
 
@@ -2626,9 +2674,39 @@ pub const SkillManager = struct {
 
 ---
 
-## 🛠️ Zig 生态调研 (2025 更新)
+## 🛠️ Zig 生态调研 (2026 更新)
 
-### Zig 包管理 (2025)
+### Zig 版本与标准库 (2026 最新)
+
+**当前版本**:
+- **稳定版**: Zig 0.14.1 (2025 年 12 月发布)
+- **开发版**: Zig 0.15.0-dev (开发中)
+
+**Zig 0.14.0+ 标准库增强**:
+- ✅ **std.http.Client**: 内置 HTTP 客户端
+- ✅ **std.http.Server**: 内置 HTTP 服务器
+- ✅ **HTTP/1.1**: 完整协议支持
+- ✅ **TLS**: 通过系统 SSL 库支持
+- ✅ **WebSocket**: RFC 6455 支持
+- ✅ **JSON**: std.json2 (更快)
+
+**标准库 HTTP 示例**:
+```zig
+const std = @import("std");
+
+// HTTP 客户端
+var client = std.http.Client{ .allocator = allocator };
+defer client.deinit();
+
+var req = try client.open(.GET, url, .{ "accept" = "application/json" });
+defer req.deinit();
+try req.send();
+try req.wait();
+
+// HTTP 服务器
+var server = std.http.Server.init(allocator, .{ .port = 8080 });
+try server.listen();
+```
 
 Zig 0.11+ 使用 **`zig fetch`** 和 **`build.zig.zon`** 作为官方包管理系统:
 
