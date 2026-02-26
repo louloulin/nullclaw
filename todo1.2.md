@@ -7,6 +7,338 @@
 
 ---
 
+## 🔍 ZeroClaw 深度分析
+
+### ZeroClaw 项目结构 (27 个核心模块)
+
+```
+zeroclaw/src/
+├── agent/              # Agent 核心引擎 (6 个文件)
+│   ├── agent.rs       # Agent 结构体与生命周期管理
+│   ├── dispatcher.rs  # Tool 调度器 (XML/JSON 格式)
+│   ├── loop_.rs       # 主循环 (compaction, streaming, approval)
+│   ├── classifier.rs  # 意图分类器
+│   ├── memory_loader.rs # 记忆加载器
+│   └── prompt.rs      # Prompt 模板系统
+├── runtime/            # Runtime 抽象层 (跨平台适配)
+│   └── traits.rs      # RuntimeAdapter trait
+├── tools/              # 工具系统 (30+ 工具, ~14K 行)
+│   ├── traits.rs      # Tool trait 定义
+│   ├── browser.rs     # 浏览器自动化 (2401 行, fantoccini)
+│   ├── composio.rs    # Composio 集成 (1110 行)
+│   ├── schema.rs      # 工具 Schema (838 行)
+│   ├── http_request.rs # HTTP 客户端 (882 行)
+│   ├── git_operations.rs # Git 操作 (813 行)
+│   ├── delegate.rs    # 子代理委托 (577 行)
+│   └── ...
+├── memory/             # 记忆系统 (11 个后端)
+│   ├── traits.rs      # Memory trait
+│   ├── sqlite.rs      # SQLite 持久化
+│   ├── postgres.rs    # PostgreSQL 后端
+│   ├── lucid.rs       # Lucid (cloud)
+│   ├── vector.rs      # 向量检索
+│   ├── chunker.rs     # 文本分块
+│   ├── embeddings.rs  # 向量嵌入
+│   └── response_cache.rs # 响应缓存
+├── channels/           # 通道系统 (16 个通道)
+├── providers/          # LLM Provider 抽象
+├── observability/      # 可观测性系统 (6 个后端)
+│   ├── traits.rs      # Observer trait
+│   ├── prometheus.rs  # Prometheus 指标导出
+│   ├── otel.rs        # OpenTelemetry 集成
+│   └── log.rs         # 日志观察者
+├── tunnel/             # 隧道系统 (4 个实现)
+├── approval/           # 审批流系统
+├── cost/               # 成本追踪
+├── rag/                # RAG 检索增强
+├── hardware/           # 硬件抽象层
+├── peripherals/        # 外设管理
+├── skills/             # 技能系统
+├── skillforge/         # 技能锻造 (AI 辅助开发)
+├── cron/               # Cron 调度 (增强版)
+├── service/            # 系统服务管理
+├── doctor/             # 诊断工具
+├── heartbeat/          # 心跳监控
+├── gateway/            # HTTP Gateway (Axum)
+├── daemon/             # 守护进程
+├── security/           # 安全策略
+└── config/             # 配置管理
+```
+
+### ZeroClaw 核心架构特性
+
+#### 1. Agent 循环引擎 (loop_.rs, ~1000+ 行)
+
+**关键特性**:
+- **Auto-compaction**: 自动对话历史压缩 (保留最近 20 条消息)
+- **Streaming**: 流式输出 (最小 80 字符块)
+- **Credential Scrubbing**: 自动脱敏敏感信息
+- **Approval Integration**: 内嵌审批流
+- **Tool Loop Limit**: 默认最多 10 次工具调用迭代
+
+```rust
+// 核心常量
+const DEFAULT_MAX_TOOL_ITERATIONS: usize = 10;
+const COMPACTION_KEEP_RECENT_MESSAGES: usize = 20;
+const COMPACTION_MAX_SOURCE_CHARS: usize = 12_000;
+const STREAM_CHUNK_MIN_CHARS: usize = 80;
+```
+
+**对比 NullClaw**:
+- ✅ NullClaw 已有基础 agent loop
+- ❌ 缺少 auto-compaction
+- ❌ 缺少 credential scrubbing
+- ❌ 缺少 tool iteration limit
+
+#### 2. Tool Dispatcher (dispatcher.rs, ~400+ 行)
+
+**两种模式**:
+- **XmlToolDispatcher**: XML 格式工具调用 (`<tool>...</tool>`)
+- **OpenAIToolDispatcher**: OpenAI function calling 格式
+
+**核心能力**:
+- 解析 LLM 响应中的工具调用
+- 格式化工具执行结果
+- 生成工具使用说明
+- 管理工具调用 ID
+
+**对比 NullClaw**:
+- ✅ NullClaw 已有基础 dispatcher
+- ❌ 只支持 XML 格式
+- ❌ 缺少 OpenAI function calling 支持
+
+#### 3. Memory 系统 (traits.rs, 11 个后端)
+
+**Memory Trait**:
+```rust
+pub trait Memory: Send + Sync {
+    async fn store(&self, key: &str, content: &str,
+                   category: MemoryCategory, session_id: Option<&str>) -> Result<()>;
+    async fn recall(&self, query: &str, limit: usize,
+                    session_id: Option<&str>) -> Result<Vec<MemoryEntry>>;
+    async fn get(&self, key: &str) -> Result<Option<MemoryEntry>>;
+    async fn list(&self, category: Option<&MemoryCategory>,
+                  session_id: Option<&str>) -> Result<Vec<MemoryEntry>>;
+    async fn forget(&self, key: &str) -> Result<bool>;
+    async fn count(&self) -> Result<usize>;
+    async fn health_check(&self) -> bool;
+}
+```
+
+**支持的后端**:
+- **SQLite**: 本地持久化
+- **PostgreSQL**: 生产级分布式存储
+- **Lucid**: 云端记忆服务
+- **Vector**: 向量检索 (HNSW 索引)
+- **ResponseCache**: LLM 响应缓存
+- **None**: 空实现 (测试用)
+
+**对比 NullClaw**:
+- ✅ 已有 SQLite + Vector
+- ❌ 缺少 PostgreSQL 支持
+- ❌ 缺少 Response Cache
+- ❌ 缺少 Lucid cloud backend
+
+#### 4. Observability 系统 (6 个观察者)
+
+**Observer Trait**:
+```rust
+pub trait Observer: Send + Sync {
+    fn name(&self) -> &str;
+    fn record_event(&self, event: ObserverEvent);
+    fn flush(&self) -> Result<()>;
+}
+```
+
+**实现的观察者**:
+- **LogObserver**: 结构化日志
+- **PrometheusObserver**: Prometheus 指标导出 (13KB)
+- **OTelObserver**: OpenTelemetry OTLP 导出 (19KB)
+- **MultiObserver**: 组合多个观察者
+- **VerboseObserver**: 详细调试模式
+
+**核心指标**:
+- `agent_messages_total`: 消息总数
+- `agent_tool_calls_total`: 工具调用总数
+- `agent_errors_total`: 错误总数
+- `agent_latency_seconds`: 延迟直方图
+- `agent_active_sessions`: 活跃会话
+- `agent_memory_usage_bytes`: 内存使用
+
+**对比 NullClaw**:
+- ❌ 完全缺失 (P0 优先级)
+
+#### 5. Tunnel 系统 (4 个实现)
+
+**Tunnel Trait**:
+```rust
+pub trait Tunnel: Send + Sync {
+    fn name(&self) -> &str;
+    async fn start(&self, local_host: &str, local_port: u16) -> Result<String>;
+    async fn stop(&self) -> Result<()>;
+    async fn health_check(&self) -> bool;
+    fn public_url(&self) -> Option<String>;
+}
+```
+
+**支持的隧道**:
+- **CloudflareTunnel**: `cloudflared`
+- **TailscaleTunnel**: `tailscale funnel`
+- **NgrokTunnel**: `ngrok`
+- **CustomTunnel**: 自定义命令
+
+**对比 NullClaw**:
+- ❌ 完全缺失 (P1 优先级)
+
+#### 6. Approval 审批流系统
+
+**ApprovalRequest**:
+```rust
+pub struct ApprovalRequest {
+    pub id: String,
+    pub tool_name: String,
+    pub params: Value,
+    pub risk_score: f64,  // 0.0-1.0
+    pub requested_at: DateTime<Utc>,
+}
+```
+
+**Approver 实现**:
+- **CliApprover**: 终端交互式审批
+- **ChannelApprover**: 通道审批 (Telegram 按钮, Slack)
+- **AutoApprover**: 基于规则的自动审批
+
+**配置示例**:
+```toml
+[approval]
+mode = "interactive"  # interactive/auto/deny
+
+[approval.rules]
+allow_tools = ["memory_store", "schedule"]
+deny_tools = ["shell", "file_write"]
+risk_threshold = 0.7
+```
+
+**对比 NullClaw**:
+- ❌ 完全缺失 (P1 优先级)
+
+---
+
+### Zig 生态库调研与映射
+
+针对 ZeroClaw 的 Rust 依赖，分析 Zig 生态替代方案：
+
+| Rust Crate | Zig 替代 | 成熟度 | 推荐度 |
+|------------|----------|--------|--------|
+| **tokio** (async runtime) | ziglang/std (async) | ⭐⭐⭐⭐⭐ | ✅ 原生支持 |
+| **reqwest** (HTTP) | zig/http, fetch.zig | ⭐⭐⭐⭐ | ✅ 已有实现 |
+| **serde** (JSON) | zig/std/json | ⭐⭐⭐⭐⭐ | ✅ 标准库 |
+| **rusqlite** | sqlite.zig (zkg) | ⭐⭐⭐⭐ | ✅ 已使用 |
+| **postgres** | postgres.zig (zkg) | ⭐⭐⭐ | 🔶 需验证 |
+| **prometheus** | 自定义 exporter | ⭐⭐⭐⭐ | ✅ 简单协议 |
+| **opentelemetry** | otel.zig (需开发) | ⭐⭐ | 🔶 需实现 |
+| **fantoccini** (browser) | puppeteer.zig (需开发) | ⭐⭐ | 🔶 可用子进程 |
+| **axum** (HTTP server) | zig/http (已实现) | ⭐⭐⭐⭐ | ✅ 已有 gateway |
+| **cron** | cron.zig (已有) | ⭐⭐⭐⭐ | ✅ 已使用 |
+| **regex** | zig/std/regex | ⭐⭐⭐⭐ | ✅ 标准库 |
+
+#### 重点推荐库 (zkg)
+
+**1. HTTP 客户端增强**
+```zig
+// fetch.zig - 现代化 HTTP 客户端
+// https://github.com/truemedian/fetch.zig
+// 特性: HTTP/1.1, HTTP/2, 连接池, 流式请求
+```
+
+**2. Prometheus 集成**
+```zig
+// 自身实现 Prometheus HTTP exporter
+// 协议简单: HTTP /metrics 端点返回文本格式
+// 参考: https://prometheus.io/docs/instrumenting/exposition_formats/
+```
+
+**3. OpenTelemetry OTLP**
+```zig
+// 需开发 OTLP gRPC/HTTP 客户端
+// 协议文档: https://opentelemetry.io/docs/reference/specification/protocol/otlp/
+// 可用: protobuf-zig (zkg) 处理 protobuf 编码
+```
+
+**4. PostgreSQL 驱动**
+```zig
+// postgres.zig - zkg 包
+// 特性: 连接池, prepared statements, 流式查询
+```
+
+**5. 向量数据库**
+```zig
+// 当前已用 SQLite + FTS5
+// 可选: hnsw.zig (HNSW 索引) 或远程 Qdrant HTTP API
+```
+
+---
+
+### Claude Agent SDK 对比分析
+
+**ZeroClaw vs Claude Agent SDK**:
+
+| 特性 | ZeroClaw | Claude Agent SDK | 差距分析 |
+|------|----------|------------------|----------|
+| **语言** | Rust | TypeScript (Node.js) | 不同生态 |
+| **工具调用** | XML/JSON 两种格式 | 原生 MCP (Model Context Protocol) | ✅ ZeroClaw 更灵活 |
+| **流式输出** | ✅ 手动分块 | ✅ SSE 流式 | 持平 |
+| **工具验证** | Schema JSON | Zod runtime validation | ✅ SDK 更严格 |
+| **子代理委托** | ✅ Delegate Tool | ✅ Sub-agent routing | 持平 |
+| **对话历史压缩** | ✅ Auto-compaction | ❌ 无 | ✅ ZeroClaw 优势 |
+| **成本追踪** | ✅ 内置 | ❌ 无 | ✅ ZeroClaw 优势 |
+| **审批流** | ✅ 多模式 | ❌ 无 | ✅ ZeroClaw 优势 |
+| **可观测性** | ✅ Prometheus + OTel | ❌ 基础日志 | ✅ ZeroClaw 优势 |
+| **记忆系统** | ✅ 11 个后端 | ❌ 简单数组 | ✅ ZeroClaw 优势 |
+| **多 Provider** | ✅ 10+ LLM | ✅ Anthropic only | ✅ ZeroClaw 开放 |
+| **运行时抽象** | ✅ Native/Docker/WASM | ❌ Node.js only | ✅ ZeroClaw 跨平台 |
+| **启动时间** | <10ms | ~500ms (Node.js) | ✅ ZeroClaw 极快 |
+| **内存占用** | <5MB | >100MB | ✅ ZeroClaw 极轻 |
+
+**结论**: ZeroClaw 在企业级能力、跨平台部署、性能优化方面 **显著优于** Claude Agent SDK。
+
+---
+
+### NullClaw 需填补的关键差距
+
+基于以上分析，NullClaw 需要重点实现：
+
+#### **P0 - 基础设施 (4-6 周)**
+1. ✅ **Runtime 抽象层** - 参考 `zeroclaw/src/runtime/traits.rs`
+2. ✅ **Observability 系统** - Prometheus + OTLP
+3. ✅ **Agent Loop 增强** - Auto-compaction + Credential scrubbing
+
+#### **P1 - 企业级 (3-4 周)**
+4. ✅ **Tunnel 系统** - 4 个隧道实现
+5. ✅ **Approval 审批流** - CLI + Channel + Auto
+6. ✅ **Cost 追踪** - 内置成本估算
+7. ✅ **Tool Dispatcher 增强** - OpenAI function calling
+
+#### **P2 - 高级功能 (3-4 周)**
+8. ✅ **RAG 系统** - Chunker + Embeddings + Retriever
+9. ✅ **Memory 后端扩展** - PostgreSQL + ResponseCache
+10. ✅ **Service 管理** - Systemd/Launchd
+
+#### **Zig 依赖安装**
+```bash
+# PostgreSQL 驱动
+zig fetch --save=postgres https://github.com/kubkon/postgres-zig
+
+# Prometheus (无需外部库, 自实现)
+# OpenTelemetry (需实现 OTLP 客户端)
+
+# 硬件抽象
+# Linux GPIO (rppal 等价: 需寻找或实现)
+# USB 设备: nusb (Rust) → 需找 Zig 等价或 C 绑定
+```
+
+---
+
 ## 📊 核心对比分析
 
 ### 1. 架构对比
