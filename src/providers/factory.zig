@@ -1,6 +1,7 @@
 const std = @import("std");
 const root = @import("root.zig");
 const Provider = root.Provider;
+const platform = @import("../platform.zig");
 const anthropic = @import("anthropic.zig");
 const openai = @import("openai.zig");
 const ollama = @import("ollama.zig");
@@ -268,16 +269,28 @@ pub const ProviderHolder = union(enum) {
             .gemini_provider => .{ .gemini = gemini.GeminiProvider.init(allocator, api_key) },
             .ollama_provider => .{ .ollama = ollama.OllamaProvider.init(allocator, null) },
             .openrouter_provider => .{ .openrouter = openrouter.OpenRouterProvider.init(allocator, api_key) },
-            .compatible_provider => .{ .compatible = compatible.OpenAiCompatibleProvider.init(
-                allocator,
-                provider_name,
-                if (std.mem.startsWith(u8, provider_name, "custom:"))
+            .compatible_provider => {
+                var base_url: []const u8 = if (std.mem.startsWith(u8, provider_name, "custom:"))
                     provider_name["custom:".len..]
                 else
-                    compatibleProviderUrl(provider_name) orelse "https://openrouter.ai/api/v1",
-                api_key,
-                .bearer,
-            ) },
+                    compatibleProviderUrl(provider_name) orelse "https://openrouter.ai/api/v1";
+
+                // Check for provider-specific base URL environment variable
+                // ZHIPU_BASE_URL for zhipu/glm providers
+                if (std.mem.eql(u8, provider_name, "zhipu") or std.mem.eql(u8, provider_name, "glm")) {
+                    if (platform.getEnvOrNull(allocator, "ZHIPU_BASE_URL")) |env_url| {
+                        base_url = env_url;
+                    }
+                }
+
+                return .{ .compatible = compatible.OpenAiCompatibleProvider.init(
+                    allocator,
+                    provider_name,
+                    base_url,
+                    api_key,
+                    .bearer,
+                ) };
+            },
             .claude_cli_provider => if (claude_cli.ClaudeCliProvider.init(allocator, null)) |p|
                 .{ .claude_cli = p }
             else |_|
@@ -445,4 +458,51 @@ test "ProviderHolder.fromConfig routes to correct variant" {
     var h9 = ProviderHolder.fromConfig(alloc, "anthropic-custom:https://my-api.example.com", "sk-test");
     defer h9.deinit();
     try std.testing.expect(h9 == .anthropic);
+}
+
+test "ZHIPU_BASE_URL environment variable overrides default" {
+    const alloc = std.testing.allocator;
+
+    // Set the environment variable
+    try std.process.setEnvVar(alloc, "ZHIPU_BASE_URL", "https://custom.zhipu.api.com/v4");
+    defer std.process.deleteEnvVar("ZHIPU_BASE_URL") catch {};
+
+    // Create provider with zhipu - should use env var URL
+    var holder = ProviderHolder.fromConfig(alloc, "zhipu", "test-api-key");
+    defer holder.deinit();
+
+    try std.testing.expect(holder == .compatible);
+    const provider = holder.compatible;
+    try std.testing.expectEqualStrings("https://custom.zhipu.api.com/v4", provider.base_url);
+}
+
+test "glm provider also uses ZHIPU_BASE_URL environment variable" {
+    const alloc = std.testing.allocator;
+
+    // Set the environment variable
+    try std.process.setEnvVar(alloc, "ZHIPU_BASE_URL", "https://custom.glm.api.com/v4");
+    defer std.process.deleteEnvVar("ZHIPU_BASE_URL") catch {};
+
+    // Create provider with glm - should use env var URL
+    var holder = ProviderHolder.fromConfig(alloc, "glm", "test-api-key");
+    defer holder.deinit();
+
+    try std.testing.expect(holder == .compatible);
+    const provider = holder.compatible;
+    try std.testing.expectEqualStrings("https://custom.glm.api.com/v4", provider.base_url);
+}
+
+test "zhipu defaults to compatibleProviderUrl when ZHIPU_BASE_URL not set" {
+    const alloc = std.testing.allocator;
+
+    // Make sure ZHIPU_BASE_URL is not set
+    std.process.deleteEnvVar("ZHIPU_BASE_URL") catch {};
+
+    // Create provider with zhipu - should use default URL
+    var holder = ProviderHolder.fromConfig(alloc, "zhipu", "test-api-key");
+    defer holder.deinit();
+
+    try std.testing.expect(holder == .compatible);
+    const provider = holder.compatible;
+    try std.testing.expectEqualStrings("https://open.bigmodel.cn/api/coding/paas/v4", provider.base_url);
 }
