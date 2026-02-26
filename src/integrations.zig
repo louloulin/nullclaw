@@ -149,6 +149,7 @@ const all_integrations_list = [_]IntegrationEntry{
     .{ .name = "Weather", .description = "Forecasts & conditions", .category = .tools_automation, .status = .coming_soon },
     .{ .name = "Canvas", .description = "Visual workspace + A2UI", .category = .tools_automation, .status = .available },
     .{ .name = "Tailscale", .description = "Serve/funnel tunnels", .category = .tools_automation, .status = .available },
+    .{ .name = "Multi-Agent Routing", .description = "Channel-based agent routing", .category = .tools_automation, .status = .available },
     // Media & Creative
     .{ .name = "Image Gen", .description = "AI image generation", .category = .media_creative, .status = .coming_soon },
     .{ .name = "GIF Search", .description = "Find the perfect GIF", .category = .media_creative, .status = .coming_soon },
@@ -164,6 +165,7 @@ const all_integrations_list = [_]IntegrationEntry{
     .{ .name = "Windows", .description = "WSL2 recommended", .category = .platform, .status = .available },
     .{ .name = "iOS", .description = "Chat via Telegram/Discord", .category = .platform, .status = .available },
     .{ .name = "Android", .description = "Chat via Telegram/Discord", .category = .platform, .status = .available },
+    .{ .name = "Redis", .description = "Distributed memory backend", .category = .platform, .status = .available },
 };
 
 /// Look up an integration by name (case-insensitive).
