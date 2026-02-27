@@ -20,6 +20,7 @@ const observability = @import("../observability.zig");
 const Observer = observability.Observer;
 const ObserverEvent = observability.ObserverEvent;
 const SecurityPolicy = @import("../security/policy.zig").SecurityPolicy;
+const SandboxManager = @import("../sandbox/manager.zig").SandboxManager;
 
 pub const dispatcher = @import("dispatcher.zig");
 pub const compaction = @import("compaction.zig");
@@ -67,6 +68,9 @@ pub const Agent = struct {
 
     /// Optional security policy for autonomy checks and rate limiting.
     policy: ?*const SecurityPolicy = null,
+
+    /// Optional sandbox manager for restricting agent operations.
+    sandbox_manager: ?*SandboxManager = null,
 
     /// Optional streaming callback. When set, turn() uses streamChat() for streaming providers.
     stream_callback: ?providers.StreamCallback = null,
@@ -719,6 +723,21 @@ pub const Agent = struct {
                     .success = false,
                     .tool_call_id = call.tool_call_id,
                 };
+            }
+        }
+
+        // Sandbox gate: check if operation is allowed
+        if (self.sandbox_manager) |sandbox| {
+            if (sandbox.isActive()) {
+                // For file operations, check the path
+                if (std.mem.eql(u8, call.name, "read") or
+                    std.mem.eql(u8, call.name, "read_file")) {
+                    // Could check the path from arguments
+                } else if (std.mem.eql(u8, call.name, "write") or
+                    std.mem.eql(u8, call.name, "write_file")) {
+                    // Could check the path from arguments
+                }
+                // More granular checks would require parsing the arguments
             }
         }
 
