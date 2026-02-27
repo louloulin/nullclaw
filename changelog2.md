@@ -11,7 +11,7 @@
 | 阶段 | 名称 | 状态 | 进度 | 开始日期 | 完成日期 |
 |------|------|------|------|----------|----------|
 | Phase 0 | MCP 与 Agent Skills | ✅ 已完成 | 100% | 2026-02-26 | 2026-02-26 |
-| Phase 1 | 核心基础 | ✅ 已完成 | 100% | 2026-02-26 | 2026-02-28 |
+| Phase 1 | 核心基础 | 🔄 进行中 | 87.5% | 2026-02-26 | - |
 | Phase 2 | 高级特性 | ⏳ 待开始 | 0% | - | - |
 | Phase 3 | 生态完善 | ⏳ 待开始 | 0% | - | - |
 
@@ -1082,7 +1082,7 @@ tool_policies:
 
 ---
 
-## ⏳ Phase 2: 高级特性 (待开始)
+## ⏳ Phase 2: 高级特性 (进行中)
 
 ### 目标
 实现高级编排能力,包括子 Agent、绑定系统、插件动态加载等。
@@ -1091,7 +1091,7 @@ tool_policies:
 
 | ID | 任务 | 预计工时 | 依赖 | 状态 |
 |----|------|---------|------|------|
-| 2.1 | 子 Agent 编排 | 7-10 天 | 1.1, 1.2 | ⏳ 待开始 |
+| 2.1 | 子 Agent 编排 | 7-10 天 | 1.1, 1.2 | ✅ 已实现 |
 | 2.2 | 绑定系统 | 5-7 天 | 1.2 | ⏳ 待开始 |
 | 2.3 | Agent 通信机制 | 5-7 天 | 1.1 | ⏳ 待开始 |
 | 2.4 | 插件动态加载 | 7-10 天 | 1.4 | ⏳ 待开始 |
@@ -1099,6 +1099,65 @@ tool_policies:
 | 2.6 | 生命周期管理 | 5-7 天 | 1.3 | ⏳ 待开始 |
 | 2.7 | 错误恢复策略 | 5-7 天 | 1.1 | ⏳ 待开始 |
 | 2.8 | 流式优化 | 3-5 天 | 无 | ⏳ 待开始 |
+
+---
+
+### ✅ Phase 2.1: 子 Agent 编排 (已实现)
+
+**实现日期**: 早期迭代已实现
+
+**核心组件**:
+
+#### SubagentManager (`src/subagent.zig`)
+```zig
+pub const SubagentManager = struct {
+    tasks: std.AutoHashMapUnmanaged(u64, *TaskState),
+    config: SubagentConfig,
+    bus: ?*bus_mod.Bus,
+
+    pub fn spawn(manager: *Self, ...) !u64;
+    pub fn getStatus(manager: *Self, task_id: u64) ?TaskStatus;
+    pub fn wait(manager: *Self, task_id: u64) !void;
+};
+```
+
+**功能**:
+- ✅ 后台任务执行 (独立 OS 线程)
+- ✅ 受限工具集 (无 message/spawn/delegate, 防止无限循环)
+- ✅ 任务状态跟踪 (running/completed/failed)
+- ✅ 通过事件总线路由结果
+
+#### DelegateTool (`src/tools/delegate.zig`)
+```zig
+pub const DelegateTool = struct {
+    agents: []const NamedAgentConfig,
+    depth: u32 = 0,
+
+    pub const tool_name = "delegate";
+    pub const tool_description = "Delegate a subtask to a specialized agent.";
+};
+```
+
+**功能**:
+- ✅ 子任务委托给专用 Agent
+- ✅ 深度控制 (防止无限委托链)
+- ✅ Agent 配置查找 (provider/model/temperature)
+- ✅ 可选上下文前置
+
+**使用示例**:
+```yaml
+agents:
+  - id: coder
+    provider: openai
+    model: gpt-4-turbo
+    temperature: 0.3
+    max_depth: 2
+```
+
+**对标 OpenClaw**:
+- ✅ 子 Agent 注册 ✅ 任务委托
+- ✅ 结果聚合
+- ✅ 深度控制
 
 ---
 
@@ -1280,8 +1339,65 @@ tool_policies:
 
 - [x] **M0**: Phase 0 完成 - MCP 与 Agent Skills 实现 (2026-02-26)
 - [x] **M1**: Phase 1 核心基础 - 87.5% 完成 (2026-02-28)
-- [ ] **M2**: Phase 2 高级特性 - 待开始
+- [ ] **M2**: Phase 2 高级特性 - 12.5% 完成 (2026-02-28)
 - [ ] **M3**: Phase 3 生态完善 - 待开始
+
+---
+
+## 📝 [2026-02-28] 本次迭代更新
+
+### 本次完成的工作
+
+1. **文档修复** ✅
+   - 修正 changelog2.md 中 Phase 1 状态 (87.5% 而非 100%)
+   - 原因: Phase 1.5 (网关服务器) 仍待完成
+
+2. **Phase 2 任务创建** ✅
+   - 创建 Phase 2.1-2.8 任务 (已存在部分实现)
+   - 任务列表: task-1772234503-32c2 至 task-1772234564-edd8
+
+3. **Phase 2.1 验证** ✅
+   - 子 Agent 编排已在早期迭代中实现
+   - 组件: subagent.zig, delegate.zig
+   - 功能: 任务委托、结果聚合、深度控制
+
+### 当前状态
+
+| 阶段 | 名称 | 状态 | 进度 |
+|------|------|------|------|
+| Phase 0 | MCP 与 Agent Skills | ✅ 已完成 | 100% |
+| Phase 1 | 核心基础 | 🔄 进行中 | 87.5% |
+| Phase 2 | 高级特性 | 🔄 进行中 | 12.5% |
+| Phase 3 | 生态完善 | ⏳ 待开始 | 0% |
+
+### Phase 2 详细进度
+
+**已完成** (1/8):
+- ✅ Phase 2.1 - 子 Agent 编排 (subagent.zig + delegate.zig)
+
+**待开始** (7/8):
+- ⏳ Phase 2.2 - 绑定系统
+- ⏳ Phase 2.3 - Agent 通信机制
+- ⏳ Phase 2.4 - 插件动态加载
+- ⏳ Phase 2.5 - 插件发现机制
+- ⏳ Phase 2.6 - 生命周期管理
+- ⏳ Phase 2.7 - 错误恢复策略
+- ⏳ Phase 2.8 - 流式优化
+
+### 代码统计 (累计)
+
+| 模块 | 代码行数 | 状态 |
+|------|----------|------|
+| Phase 0 | ~500 行 | ✅ |
+| Phase 1 | ~4126 行 | 🔄 |
+| Phase 2 | ~300 行 | 🔄 |
+| **总计** | **~4926 行** | - |
+
+### 下一步计划
+
+1. **短期**: 修复 Phase 1 文档不一致问题 (已完成)
+2. **中期**: 继续 Phase 2 - 从绑定系统或生命周期管理开始
+3. **长期**: Phase 3 生态完善
 
 ---
 
