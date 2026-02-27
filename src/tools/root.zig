@@ -102,6 +102,9 @@ pub const canvas = @import("canvas.zig");
 pub const tailscale = @import("tailscale.zig");
 pub const location = @import("location.zig");
 
+// Tool policy system
+pub const policy = @import("policy.zig");
+
 // ── Core types ──────────────────────────────────────────────────────
 
 /// Result of a tool execution.
@@ -528,6 +531,32 @@ pub fn subagentTools(
     }
 
     return list.toOwnedSlice(allocator);
+}
+
+/// Filter tools based on a policy pipeline.
+///
+/// Returns a list of tools that pass policy checks (not hidden/denied).
+/// The caller is responsible for freeing the returned slice and its tool names.
+pub fn filterToolsByPolicy(
+    allocator: std.mem.Allocator,
+    tools: []const Tool,
+    policy_pipeline: *policy.ToolPolicyPipeline,
+    ctx: *policy.Context,
+) ![]Tool {
+    var filtered: std.ArrayList(Tool) = .{};
+
+    for (tools) |tool| {
+        const decision = try policy_pipeline.check(tool.name(), ctx);
+
+        // Skip hidden or denied tools
+        if (decision == .hide or decision == .deny) {
+            continue;
+        }
+
+        try filtered.append(allocator, tool);
+    }
+
+    return filtered.toOwnedSlice(allocator);
 }
 
 // ── Tests ───────────────────────────────────────────────────────────
