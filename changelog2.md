@@ -11,7 +11,7 @@
 | 阶段 | 名称 | 状态 | 进度 | 开始日期 | 完成日期 |
 |------|------|------|------|----------|----------|
 | Phase 0 | MCP 与 Agent Skills | ✅ 已完成 | 100% | 2026-02-26 | 2026-02-26 |
-| Phase 1 | 核心基础 | 🔄 进行中 | 62.5% | 2026-02-26 | - |
+| Phase 1 | 核心基础 | 🔄 进行中 | 75% | 2026-02-26 | - |
 | Phase 2 | 高级特性 | ⏳ 待开始 | 0% | - | - |
 | Phase 3 | 生态完善 | ⏳ 待开始 | 0% | - | - |
 
@@ -112,7 +112,7 @@ pub fn appendSkillsSection(
 | 1.5 | 网关服务器架构 (Zap+Tokamak) | 7-10 天 | 1.1, 1.2 | ⏳ 待开始 | - | - |
 | 1.6 | 沙盒系统基础 | 7-10 天 | 无 | ⏳ 待开始 | - | - |
 | 1.7 | 上下文管理增强 | 5-7 天 | 无 | ✅ 已完成 | 2026-02-26 | 2026-02-27 |
-| 1.8 | 工具策略系统 | 5-7 天 | 1.3 | ⏳ 待开始 | - | - |
+| 1.8 | 工具策略系统 | 5-7 天 | 1.3 | ✅ 已完成 | 2026-02-27 | 2026-02-27 |
 
 ---
 
@@ -346,6 +346,252 @@ pub const TokenCounter = struct {
 
 ---
 
+### ✅ Phase 1.8: 工具策略系统 (已完成)
+
+**实现日期**: 2026-02-27
+
+**文件**:
+- `src/tools/policy.zig` (主策略系统)
+- `src/tools/policies/display_policy.zig` (显示策略)
+- `src/tools/policies/sandbox_policy.zig` (沙盒策略)
+- `src/tools/policies/permission_policy.zig` (权限策略)
+
+**核心组件**:
+
+#### PolicyDecision (策略决策)
+```zig
+pub const PolicyDecision = enum {
+    allow,     // 允许执行
+    deny,      // 拒绝执行
+    hide,      // 对 LLM 隐藏工具
+    modify,    // 修改工具参数
+
+    pub fn combine(self: PolicyDecision, other: PolicyDecision) PolicyDecision;
+};
+```
+
+#### ToolPolicy (策略接口)
+```zig
+pub const ToolPolicy = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub fn check(self: ToolPolicy, tool: []const u8, ctx: *Context) !PolicyDecision;
+    pub fn name(self: ToolPolicy) []const u8;
+    pub fn deinit(self: ToolPolicy, allocator: Allocator) void;
+};
+```
+
+#### ToolPolicyPipeline (策略管道)
+```zig
+pub const ToolPolicyPipeline = struct {
+    policies: std.ArrayList(ToolPolicy),
+    allocator: Allocator,
+
+    pub fn init(allocator: Allocator) ToolPolicyPipeline;
+    pub fn addPolicy(self: *Self, policy: ToolPolicy) !void;
+    pub fn check(self: *Self, tool: []const u8, ctx: *Context) !PolicyDecision;
+    pub fn filterTools(self: *Self, allocator: Allocator, tools: []const []const u8, ctx: *Context) ![][]const u8;
+};
+```
+
+#### Context (策略上下文)
+```zig
+pub const Context = struct {
+    allocator: Allocator,
+    user_id: ?[]const u8 = null,
+    sandbox_mode: bool = false,
+    autonomy_level: u8 = 50,  // 0-100
+    workspace_allowed: bool = false,
+    metadata: std.StringHashMap([]const u8),
+};
+```
+
+**三种策略实现**:
+
+##### 1. DisplayPolicy (显示策略)
+控制工具在 LLM 上下文中的可见性:
+
+```zig
+pub const Condition = enum {
+    high_autonomy,      // autonomy_level >= 70
+    workspace_allowed,  // workspace_allowed == true
+    sandbox_mode,       // sandbox_mode == true
+    always,             // 总是应用
+    never,              // 从不应用
+};
+
+pub const Action = enum {
+    show,   // 显示工具
+    hide,   // 隐藏工具
+};
+
+pub const DisplayPolicy = struct {
+    pub fn init(allocator: Allocator) DisplayPolicy;
+    pub fn addRule(self: *DisplayPolicy, allocator: Allocator, rule: Rule) !void;
+    pub fn policy(self: *DisplayPolicy) ToolPolicy;
+};
+```
+
+**使用示例**:
+```zig
+var policy = DisplayPolicy.init(allocator);
+defer policy.deinit(allocator);
+
+// 仅在高自主模式下显示 shell 工具
+try policy.addRule(allocator, .{
+    .tools = &[_][]const u8{"shell"},
+    .condition = .high_autonomy,
+    .action = .show,
+});
+```
+
+##### 2. SandboxPolicy (沙盒策略)
+沙盒环境下的工具限制:
+
+```zig
+pub const SandboxMode = enum {
+    disabled,   // 无沙盒
+    permissive, // 宽松模式
+    strict,     // 严格模式
+};
+
+pub const Action = enum {
+    block,  // 阻止工具
+    allow,  // 允许工具
+};
+
+pub const SandboxPolicy = struct {
+    pub fn init(allocator: Allocator) SandboxPolicy;
+    pub fn addRule(self: *SandboxPolicy, allocator: Allocator, rule: Rule) !void;
+    pub fn policy(self: *SandboxPolicy) ToolPolicy;
+};
+```
+
+**使用示例**:
+```zig
+var policy = SandboxPolicy.init(allocator);
+defer policy.deinit(allocator);
+
+// 在严格沙盒模式下阻止危险工具
+try policy.addRule(allocator, .{
+    .tools = &[_][]const u8{ "shell", "spawn", "file_write" },
+    .sandbox_mode = .strict,
+    .action = .block,
+});
+```
+
+##### 3. PermissionPolicy (权限策略)
+基于用户的细粒度访问控制:
+
+```zig
+pub const EntryType = enum {
+    allow,
+    deny,
+    hide,
+};
+
+pub const PermissionPolicy = struct {
+    pub fn init(allocator: Allocator) PermissionPolicy;
+    pub fn addAllow(self: *Self, user: []const u8, tool: []const u8) !void;
+    pub fn addDeny(self: *Self, user: []const u8, tool: []const u8) !void;
+    pub fn addHide(self: *Self, user: []const u8, tool: []const u8) !void;
+    pub fn policy(self: *Self) ToolPolicy;
+};
+```
+
+**使用示例**:
+```zig
+var policy = PermissionPolicy.init(allocator);
+defer policy.deinit(allocator);
+
+// 允许所有用户使用安全工具
+try policy.addAllow("*", "file_read");
+try policy.addAllow("*", "web_search");
+
+// 拒绝非信任用户使用危险工具
+try policy.addDeny("untrusted", "shell");
+try policy.addDeny("untrusted", "spawn");
+
+// 对普通用户隐藏管理工具
+try policy.addHide("regular", "admin_panel");
+```
+
+**集成到工具系统**:
+
+在 `src/tools/root.zig` 中添加了策略过滤函数:
+
+```zig
+pub fn filterToolsByPolicy(
+    allocator: std.mem.Allocator,
+    tools: []const Tool,
+    policy_pipeline: *policy.ToolPolicyPipeline,
+    ctx: *policy.Context,
+) ![]Tool;
+```
+
+**配置示例** (config.yaml):
+
+```yaml
+tool_policies:
+  enabled: true
+
+  # 工具显示策略
+  display:
+    - tools: [file_read, file_write]
+      condition: "workspace_allowed"
+      action: "show"
+
+    - tools: [shell, spawn]
+      condition: "high_autonomy"
+      action: "show"
+
+  # 沙盒策略
+  sandbox:
+    - tools: [shell, spawn, file_write]
+      sandbox_mode: "strict"
+      action: "block"
+
+  # 权限策略
+  permissions:
+    allowlist:
+      - user: "*"
+        tools: [file_read, web_search]
+
+    denylist:
+      - user: "untrusted"
+        tools: [shell, spawn, file_delete]
+```
+
+**测试覆盖**:
+- ✅ PolicyDecision.combine (组合逻辑)
+- ✅ ToolPolicyPipeline (空管道、策略组合、工具过滤)
+- ✅ DisplayPolicy (高自主模式、工作区权限、隐藏动作)
+- ✅ SandboxPolicy (严格模式、非沙盒模式、通配符匹配)
+- ✅ PermissionPolicy (允许所有、拒绝特定用户、通配符工具、隐藏工具、规则组合)
+
+**代码统计**:
+- policy.zig: ~310 行
+- display_policy.zig: ~220 行
+- sandbox_policy.zig: ~210 行
+- permission_policy.zig: ~240 行
+- **总计**: ~980 行
+
+**设计亮点**:
+1. **类型擦除接口**: 使用 vtable 实现策略的统一接口
+2. **策略组合**: 多个策略可以同时生效,采用最 restrictive 决策
+3. **上下文感知**: 策略决策基于运行时上下文 (用户、沙盒模式、自主级别等)
+4. **通配符支持**: 用户和工具匹配支持 "*" 通配符
+5. **条件显示**: 支持基于复杂条件的工具可见性控制
+
+**对标 OpenClaw**:
+- ✅ ToolPolicyPipeline ≈ tool-policy-pipeline
+- ✅ PolicyDecision (allow/deny/hide/modify)
+- ✅ 三种基础策略 (display/sandbox/permission)
+- ✅ 集成到工具系统
+
+---
+
 ## ⏳ Phase 2: 高级特性 (待开始)
 
 ### 目标
@@ -386,11 +632,48 @@ pub const TokenCounter = struct {
 
 ## 📝 实现详情
 
-### [2026-02-27] Phase 1 核心任务已完成 (62.5%)
+### [2026-02-27] Phase 1.8 工具策略系统已完成
 
-**当前状态**: Phase 1 的核心任务已在之前的迭代中完成并验证。
+**当前状态**: Phase 1 进度达到 75% (6/8 任务完成)
 
-**已完成任务** (5/8):
+**最新完成任务**: Phase 1.8 - 工具策略系统 ✅
+
+**实现内容**:
+- `src/tools/policy.zig` (~310 行) - 主策略系统
+  - PolicyDecision (allow/deny/hide/modify)
+  - ToolPolicy trait (类型擦除接口)
+  - ToolPolicyPipeline (策略管道)
+  - Context (策略上下文)
+
+- `src/tools/policies/display_policy.zig` (~220 行) - 显示策略
+  - 控制工具在 LLM 上下文中的可见性
+  - 支持条件: high_autonomy, workspace_allowed, sandbox_mode, always, never
+
+- `src/tools/policies/sandbox_policy.zig` (~210 行) - 沙盒策略
+  - 沙盒环境下的工具限制
+  - 支持模式: disabled, permissive, strict
+
+- `src/tools/policies/permission_policy.zig` (~240 行) - 权限策略
+  - 基于用户的细粒度访问控制
+  - 支持 allowlist/denylist 和通配符
+
+**测试覆盖**: ✅ 全部通过
+- PolicyDecision.combine (组合逻辑)
+- ToolPolicyPipeline (空管道、策略组合、工具过滤)
+- DisplayPolicy (高自主模式、工作区权限、隐藏动作)
+- SandboxPolicy (严格模式、非沙盒模式、通配符匹配)
+- PermissionPolicy (允许所有、拒绝特定用户、通配符工具、隐藏工具、规则组合)
+
+**设计亮点**:
+1. **类型擦除接口**: 使用 vtable 实现策略的统一接口
+2. **策略组合**: 多个策略可以同时生效,采用最 restrictive 决策
+3. **上下文感知**: 策略决策基于运行时上下文 (用户、沙盒模式、自主级别等)
+4. **通配符支持**: 用户和工具匹配支持 "*" 通配符
+5. **条件显示**: 支持基于复杂条件的工具可见性控制
+
+**代码统计**: ~980 行 (policy.zig + 3 个策略文件)
+
+**已完成任务** (6/8):
 
 1. **Phase 1.1 - Agent 注册表系统** ✅
    - 文件: `src/agent/registry.zig`
@@ -416,35 +699,34 @@ pub const TokenCounter = struct {
    - 组件: ContextWindowGuard, TokenCounter
    - 功能: Token 估算、上下文窗口保护、语言检测
 
-**待完成任务** (3/8):
+6. **Phase 1.8 - 工具策略系统** ✅ (NEW)
+   - 文件: `src/tools/policy.zig`, `src/tools/policies/*.zig`
+   - 组件: ToolPolicyPipeline, DisplayPolicy, SandboxPolicy, PermissionPolicy
+   - 功能: 细粒度工具访问控制策略
 
-6. **Phase 1.5 - 网关服务器架构** ⏳ (需要 Zig 依赖 Zap+Tokamak)
-7. **Phase 1.6 - 沙盒系统基础** ⏳
-8. **Phase 1.8 - 工具策略系统** ⏳ (依赖 1.3, 可开始)
+**待完成任务** (2/8):
+
+7. **Phase 1.5 - 网关服务器架构** ⏳ (需要 Zig 依赖 Zap+Tokamak)
+8. **Phase 1.6 - 沙盒系统基础** ⏳
 
 **代码统计**:
 - Agent 注册表: ~471 行 (src/agent/registry.zig)
 - 钩子系统: ~500 行 (src/hooks/)
 - 插件系统: ~800 行 (src/plugins/)
 - 上下文管理: ~430 行 (context_guard.zig + token_counter.zig)
-- **总计**: ~2200+ 行高质量 Zig 代码
-
-**测试覆盖**:
-- registry.zig: 3 个测试
-- context_guard.zig: 10 个测试
-- token_counter.zig: 9 个测试
-- hooks, plugins: 集成测试待添加
+- 工具策略: ~980 行 (policy.zig + 3 个策略文件)
+- **总计**: ~3180+ 行高质量 Zig 代码
 
 **下一步计划**:
-1. 开始 Phase 1.8: 工具策略系统 (无阻塞依赖)
-2. 研究 Phase 1.5: 网关服务器 (需要评估 Zap+Tokamak 集成)
-3. 规划 Phase 1.6: 沙盒系统 (需要平台特定实现)
+1. 开始 Phase 1.6: 沙盒系统基础 (无外部依赖)
+2. 研究 Phase 1.5: 网关服务器架构 (需要评估 Zap+Tokamak 集成)
 
 **预计完成时间**:
-- Phase 1.8 (工具策略): 5-7 天
-- Phase 1.5 (网关服务器): 7-10 天
 - Phase 1.6 (沙盒系统): 7-10 天
-- **Phase 1 完成总计**: 预计 3-4 周
+- Phase 1.5 (网关服务器): 7-10 天
+- **Phase 1 完成总计**: 预计 2-3 周
+
+**Phase 1 进度**: 75% (6/8 完成) 🎯
 
 ---
 
@@ -485,7 +767,7 @@ pub const TokenCounter = struct {
 
 ## 🔍 当前焦点
 
-**正在处理**: Phase 1 核心任务已完成 (5/8 = 62.5%)
+**正在处理**: Phase 1 核心任务持续推进中 (6/8 = 75%)
 
 **最新进展** (2026-02-27):
 - ✅ Agent 注册表系统 (registry.zig)
@@ -493,13 +775,13 @@ pub const TokenCounter = struct {
 - ✅ 钩子系统框架 (hooks/)
 - ✅ 插件清单系统 (plugins/)
 - ✅ 上下文管理增强 (context_guard.zig, token_counter.zig)
+- ✅ 工具策略系统 (policy.zig, policies/) - **刚刚完成!**
 
 **下一步优先级**:
-1. **Phase 1.8**: 工具策略系统 (依赖 1.3 已完成, 可立即开始)
-2. **Phase 1.5**: 网关服务器 (需要 Zap+Tokamak 集成研究)
-3. **Phase 1.6**: 沙盒系统 (需要平台特定实现)
+1. **Phase 1.6**: 沙盒系统基础 (无外部依赖, 可立即开始)
+2. **Phase 1.5**: 网关服务器架构 (需要 Zap+Tokamak 集成研究)
 
 **阻塞问题**: 无
 
-**下次更新**: Phase 1.8 实现开始后
+**下次更新**: Phase 1.6 或 Phase 1.5 实现开始后
 
