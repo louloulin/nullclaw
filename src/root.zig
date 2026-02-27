@@ -52,6 +52,7 @@ pub const oauth_manager = @import("oauth_manager.zig");
 // Phase 4b: MCP (Model Context Protocol)
 pub const mcp = @import("mcp.zig");
 pub const subagent = @import("subagent.zig");
+pub const hooks = @import("hooks/root.zig");
 
 // Phase 4c: Auth
 pub const auth = @import("auth.zig");

@@ -18,6 +18,7 @@ const telegram = @import("channels/telegram.zig");
 const signal = @import("channels/signal.zig");
 const gmail = @import("channels/gmail.zig");
 const webchat = @import("channels/webchat.zig");
+const hooks = @import("hooks/root.zig");
 
 const log = std.log.scoped(.daemon);
 
@@ -615,6 +616,21 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     health.markComponentOk("daemon");
     shutdown_requested.store(false, .release);
 
+    // Initialize hook system
+    var hook_registry = hooks.HookRegistry.init(allocator);
+    defer hook_registry.deinit();
+    var hook_executor = hooks.HookExecutor.init(allocator, &hook_registry);
+
+    // Fire gateway:start hook
+    var hook_ctx = hooks.Context.init(allocator);
+    defer hook_ctx.deinit();
+    var event_obj = std.json.ObjectMap.init(allocator);
+    try event_obj.put("host", std.json.Value{ .string = host });
+    try event_obj.put("port", std.json.Value{ .integer = @as(i64, port) });
+    try hook_ctx.setEventData(std.json.Value{ .object = event_obj });
+    try hook_ctx.setMeta("daemon_version", "1.0.0");
+    hook_executor.execute(.gateway_start, &hook_ctx);
+
     var state = DaemonState{
         .started = true,
         .gateway_host = host,
@@ -734,6 +750,15 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     }
 
     try stdout.print("\nShutting down...\n", .{});
+
+    // Fire gateway:stop hook
+    var stop_ctx = hooks.Context.init(allocator);
+    defer stop_ctx.deinit();
+    var stop_obj = std.json.ObjectMap.init(allocator);
+    try stop_obj.put("host", std.json.Value{ .string = host });
+    try stop_obj.put("port", std.json.Value{ .integer = @as(i64, port) });
+    try stop_ctx.setEventData(std.json.Value{ .object = stop_obj });
+    hook_executor.execute(.gateway_stop, &stop_ctx);
 
     // Close bus to signal dispatcher to exit
     event_bus.close();
