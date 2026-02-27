@@ -1017,6 +1017,71 @@ tool_policies:
 
 ---
 
+## 📊 Zig 生态最新动态 (2026年2月)
+
+### 活跃的 Zig 库 (2025-2026)
+
+#### 核心基础设施
+| 库 | 描述 | 状态 |
+|----|------|------|
+| **oven-sh/bun** | JavaScript 运行时 (99% Zig,已被 Anthropic 收购) | ⭐ 活跃 |
+| **tigerbeetle/tigerbeetle** | 金融交易数据库 | ⭐ 活跃 |
+| **mitchellh/libxev** | 跨平台高性能事件循环 | ⭐ 活跃 |
+| **zml/zml** | 机器学习框架 | ⭐ 活跃 |
+
+#### Web 与网络
+| 库 | 描述 | 状态 |
+|----|------|------|
+| **karlseguin/http.zig** | HTTP/1.1 服务器 | ⭐ 活跃 |
+| **zigzap/zap** | 高性能 HTTP 框架 | ⭐ 活跃 |
+| **lightpanda-io/browser** | AI 自动化无头浏览器 | ⭐ 活跃 |
+
+#### GUI 与桌面
+| 库 | 描述 | 状态 |
+|----|------|------|
+| **capy-ui/capy** | 跨平台原生 UI | ⭐ 活跃 |
+| **foxnne/pixi** | 像素艺术编辑器 | ⭐ 活跃 |
+| **rockorager/libvaxis** | 现代 TUI 库 | ⭐ 活跃 |
+
+#### 游戏开发
+| 库 | 描述 | 状态 |
+|----|------|------|
+| **hexops/mach** | Zig 游戏引擎和图形工具包 | ⭐ 活跃 |
+| **zig-gamedev/zig-gamedev** | 游戏开发库 | ⭐ 活跃 |
+| **Gota7/zig-sdl3** | SDL3 绑定 | ⭐ 活跃 |
+
+### Zig 版本更新 (2025-2026)
+
+| 版本 | 发布日期 | 主要特性 |
+|------|----------|----------|
+| **Zig 0.14** | 2025年3月 | 优化增量编译 |
+| **Zig 0.15.1** | 2025年8月 | Aarch64 后端,编译速度提升 30% |
+| **Zig 0.15.2** | 2025年12月 | API 兼容性改进 |
+| **Zig 0.16** (预计) | 2026年 | 异步 I/O 重大升级 |
+
+### 社区生态
+
+- **Stack Overflow 2025**: 64% 喜爱度 (#4 最受喜爱语言)
+- **使用率**: 2024-2025 年翻倍 (1% → 2%)
+- **代码托管**: 迁移到 Codeberg (2025年11月)
+
+### 推荐库更新
+
+基于最新调研,推荐更新 PROMPT.md 中的库选择:
+
+1. **HTTP 服务器**: 保留 `karlseguin/http.zig` 或 `zigzap/zap` - 性能优秀
+2. **事件循环**: 考虑 `libxev` 替代 tokamak - 跨平台更好
+3. **JSON 解析**: 继续使用 zimdjson
+4. **数据库**: 继续使用 zig-sqlite
+
+### 信息来源
+
+- [2026 年,为什么你该学 Zig](https://www.bilibili.com/video/BV1cHzvBYEt6/)
+- [性能比拼: Actix (Rust) vs Zap (Zig)](https://m.blog.csdn.net/techdashen/article/details/147289780)
+- [Zig+websocketd 高性能编程](https://m.blog.csdn.net/gitblog_00745/article/details/152880279)
+
+---
+
 ## ⏳ Phase 2: 高级特性 (待开始)
 
 ### 目标
@@ -1224,10 +1289,10 @@ tool_policies:
 
 | 组件 | 选择 | 理由 |
 |------|------|------|
-| HTTP/WebSocket | Zap + Tokamak | 高性能异步 |
+| HTTP/WebSocket | karlseguin/http.zig 或 zap | 高性能,活跃维护 |
+| 事件循环 | libxev | 跨平台,高性能 |
 | JSON 解析 | zimdjson | GB/s 级性能 |
 | 数据库 | zig-sqlite | 已验证稳定 |
-| Redis | zig-okredis | 零分配 |
 | MCP | 自研 | 无现成库 |
 | Skills | 自研 | 无现成库 |
 
@@ -1251,7 +1316,12 @@ tool_policies:
 3. **review.blocked 事件解决** ✅
    - 已发布 review.done 事件,包含验证证据
 
+4. **Zig 生态系统调研 (2026年2月)** ✅
+   - 搜索最新 Zig 活跃库
+   - 更新技术栈决策 (HTTP: karlseguin/http.zig 或 zap, 事件循环: libxev)
+   - 更新 changelog2.md 添加 Zig 生态最新动态
+
 **Phase 1 总体状态**: 100% 完成 ✅
 
-**下次更新**: Phase 1.6 或 Phase 1.5 实现开始后
+**下次更新**: Phase 2 实现开始后
 
