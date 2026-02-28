@@ -101,10 +101,19 @@ pub const Agent = struct {
     /// Whether context was force-compacted due to exhaustion during the current turn.
     context_was_compacted: bool = false,
 
+    /// Unique session identifier for session tree tracking.
+    session_id: ?[]const u8 = null,
+
+    /// Parent session ID for branching (when forked from another session).
+    parent_session_id: ?[]const u8 = null,
+
     /// An owned copy of a ChatMessage, where content is heap-allocated.
     pub const OwnedMessage = struct {
         role: providers.Role,
         content: []const u8,
+
+        /// Optional parent session ID for session tree tracking.
+        parent_session_id: ?[]const u8 = null,
 
         pub fn deinit(self: *const OwnedMessage, allocator: std.mem.Allocator) void {
             allocator.free(self.content);
@@ -179,6 +188,135 @@ pub const Agent = struct {
         }
         self.history.deinit(self.allocator);
         self.allocator.free(self.tool_specs);
+        // Free session IDs if owned
+        if (self.session_id) |sid| self.allocator.free(sid);
+        if (self.parent_session_id) |psid| self.allocator.free(psid);
+    }
+
+    /// Generate a unique session ID using timestamp + random hex.
+    fn generateSessionId(allocator: std.mem.Allocator) ![]const u8 {
+        const timestamp = @as(u64, @intCast(std.time.timestamp()));
+        var random_part: [8]u8 = undefined;
+        std.crypto.random.bytes(&random_part);
+
+        // Format: timestamp_hex.random_hex (e.g., 679f8a3b.1a2b3c4d5e6f7a8b9)
+        const hex_chars = "0123456789abcdef";
+        var buf: [26]u8 = undefined; // 10 + 1 + 8 + 1 (timestamp + . + random + null)
+
+        // Convert timestamp to hex (10 hex chars for 64-bit timestamp)
+        buf[0] = hex_chars[(timestamp >> 36) & 0xf];
+        buf[1] = hex_chars[(timestamp >> 32) & 0xf];
+        buf[2] = hex_chars[(timestamp >> 28) & 0xf];
+        buf[3] = hex_chars[(timestamp >> 24) & 0xf];
+        buf[4] = hex_chars[(timestamp >> 20) & 0xf];
+        buf[5] = hex_chars[(timestamp >> 16) & 0xf];
+        buf[6] = hex_chars[(timestamp >> 12) & 0xf];
+        buf[7] = hex_chars[(timestamp >> 8) & 0xf];
+        buf[8] = hex_chars[(timestamp >> 4) & 0xf];
+        buf[9] = hex_chars[timestamp & 0xf];
+        buf[10] = '.';
+        // Convert random bytes to hex (8 chars)
+        for (0..8) |i| {
+            buf[11 + i * 2] = hex_chars[random_part[i] >> 4];
+            buf[12 + i * 2] = hex_chars[random_part[i] & 0x0f];
+        }
+
+        return allocator.dupe(u8, &buf);
+    }
+
+    /// Fork the current agent to create a new branch with its own session.
+    /// The new agent inherits the current history but has a new session_id.
+    pub fn fork(self: *Agent) !*Agent {
+        // Generate new session ID for the fork
+        const new_session_id = try generateSessionId(self.allocator);
+
+        // Create the forked agent by copying current state
+        var forked = try self.allocator.create(Agent);
+        forked.* = .{
+            .allocator = self.allocator,
+            .provider = self.provider,
+            .tools = self.tools,
+            .tool_specs = self.tool_specs,
+            .mem = self.mem,
+            .observer = self.observer,
+            .model_name = self.model_name,
+            .model_name_owned = false,
+            .temperature = self.temperature,
+            .workspace_dir = self.workspace_dir,
+            .max_tool_iterations = self.max_tool_iterations,
+            .max_history_messages = self.max_history_messages,
+            .auto_save = self.auto_save,
+            .token_limit = self.token_limit,
+            .max_tokens = self.max_tokens,
+            .reasoning_effort = self.reasoning_effort,
+            .message_timeout_secs = self.message_timeout_secs,
+            .compaction_keep_recent = self.compaction_keep_recent,
+            .compaction_max_summary_chars = self.compaction_max_summary_chars,
+            .compaction_max_source_chars = self.compaction_max_source_chars,
+            .policy = self.policy,
+            .sandbox_manager = self.sandbox_manager,
+            .stream_callback = self.stream_callback,
+            .stream_ctx = self.stream_ctx,
+            .error_recovery = if (self.error_recovery) |er|
+                error_recovery.ErrorRecovery.init(self.allocator, er.config)
+            else
+                null,
+            .history = .empty,
+            .total_tokens = self.total_tokens,
+            .has_system_prompt = self.has_system_prompt,
+            .last_turn_compacted = self.last_turn_compacted,
+            .context_was_compacted = self.context_was_compacted,
+            .session_id = new_session_id,
+            .parent_session_id = if (self.session_id) |sid|
+                try self.allocator.dupe(u8, sid)
+            else
+                null,
+        };
+
+        // Copy history from parent to forked agent
+        // Mark messages with parent_session_id
+        for (self.history.items) |msg| {
+            const content_copy = try self.allocator.dupe(u8, msg.content);
+            const parent_sid = if (self.session_id) |sid|
+                try self.allocator.dupe(u8, sid)
+            else
+                null;
+            try forked.history.append(self.allocator, .{
+                .role = msg.role,
+                .content = content_copy,
+                .parent_session_id = parent_sid,
+            });
+        }
+
+        return forked;
+    }
+
+    /// Initialize session ID if not already set.
+    pub fn ensureSessionId(self: *Agent) !void {
+        if (self.session_id == null) {
+            self.session_id = try generateSessionId(self.allocator);
+        }
+    }
+
+    /// Get session info for display (session_id and parent_session_id).
+    pub fn getSessionInfo(self: *const Agent) struct { session_id: ?[]const u8, parent_session_id: ?[]const u8 } {
+        return .{
+            .session_id = self.session_id,
+            .parent_session_id = self.parent_session_id,
+        };
+    }
+
+    /// Format session tree as a string for display.
+    pub fn formatSessionTree(self: *const Agent, allocator: std.mem.Allocator) ![]const u8 {
+        if (self.session_id) |sid| {
+            if (self.parent_session_id) |psid| {
+                return std.fmt.allocPrint(allocator, "Session Tree:\n├── Current: {s}\n└── Parent: {s}\n", .{ sid, psid });
+            } else {
+                return std.fmt.allocPrint(allocator, "Session Tree:\n├── Current: {s}\n└── (root session)\n", .{sid});
+            }
+        } else {
+            return allocator.dupe(u8, "No active session\n");
+        }
     }
 
     /// Get error recovery config with sensible defaults

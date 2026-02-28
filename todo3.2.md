@@ -204,19 +204,26 @@ interface AgentTool<TParameters> extends Tool<TParameters> {
 **文件**:
 - `src/agent/prompt.zig`
 
-### 4.2 Phase 3.2: 会话树结构
+### 4.2 Phase 3.2: 会话树结构 ✅
 
 **目标**: 添加父子会话关系
 
 **任务**:
-- [ ] 3.2.1: 添加parent_session_id到OwnedMessage
-- [ ] 3.2.2: 在Agent中实现会话分支
-- [ ] 3.2.3: 添加/fork斜杠命令
-- [ ] 3.2.4: 添加/tree命令查看会话树
+- [x] 3.2.1: 添加parent_session_id到OwnedMessage
+- [x] 3.2.2: 在Agent中实现会话分支
+- [x] 3.2.3: 添加/fork斜杠命令
+- [x] 3.2.4: 添加/tree命令查看会话树
 
 **文件**:
 - `src/agent/root.zig`
 - `src/agent/cli.zig`
+
+**实现状态**: 已完成 (2026-02-28)
+- OwnedMessage新增parent_session_id字段
+- Agent新增session_id和parent_session_id字段
+- 实现fork()方法创建会话分支
+- /fork命令: 创建新分支并切换
+- /tree命令: 显示会话树结构
 
 ### 4.3 Phase 3.3: 最小规划模式
 

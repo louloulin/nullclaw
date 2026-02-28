@@ -214,6 +214,17 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     agent.policy = &policy;
     defer agent.deinit();
 
+    // Ensure session ID is initialized
+    agent.ensureSessionId() catch {
+        log.warn("Failed to initialize session ID", .{});
+    };
+
+    // Show session info
+    const init_session_info = agent.getSessionInfo();
+    if (init_session_info.session_id) |sid| {
+        try w.print("[Session: {s}]\n", .{sid});
+    }
+
     // Enable streaming if provider supports it
     var stream_ctx: u8 = 0;
     if (supports_streaming) {
@@ -240,6 +251,68 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 
         if (line.len == 0) continue;
         if (cli_mod.CliChannel.isQuitCommand(line)) return;
+
+        // Handle /tree command - display session tree
+        if (std.mem.startsWith(u8, line, "/tree")) {
+            // Ensure session ID is initialized
+            agent.ensureSessionId() catch {
+                try w.print("Error: Failed to initialize session\n", .{});
+                try w.flush();
+                continue;
+            };
+
+            const tree_str = agent.formatSessionTree(allocator) catch {
+                try w.print("Error: Failed to format session tree\n", .{});
+                try w.flush();
+                continue;
+            };
+            defer allocator.free(tree_str);
+            try w.print("\n{s}\n\n", .{tree_str});
+            try w.flush();
+            continue;
+        }
+
+        // Handle /fork command - create a new branch
+        if (std.mem.startsWith(u8, line, "/fork")) {
+            // Ensure session ID is initialized before forking
+            agent.ensureSessionId() catch {
+                try w.print("Error: Failed to initialize session\n", .{});
+                try w.flush();
+                continue;
+            };
+
+            try w.print("\nForking session...\n", .{});
+            try w.flush();
+
+            // Fork the agent - this creates a new agent with inherited history
+            const forked_agent = agent.fork() catch |err| {
+                try w.print("Error: Failed to fork session: {}\n", .{err});
+                try w.flush();
+                continue;
+            };
+
+            // Display the fork info before switching
+            const forked_info = forked_agent.getSessionInfo();
+            if (forked_info.session_id) |sid| {
+                try w.print("Created new branch: {s}\n", .{sid});
+            }
+            if (forked_info.parent_session_id) |psid| {
+                try w.print("Parent session: {s}\n", .{psid});
+            }
+            try w.print("\n", .{});
+            try w.flush();
+
+            // Deallocate the old agent's heap-allocated resources
+            agent.deinit();
+
+            // Replace the agent with the forked one
+            agent = forked_agent.*;
+
+            // Free the forked agent's heap allocation (we moved ownership)
+            allocator.destroy(forked_agent);
+
+            continue;
+        }
 
         // Append to history
         repl_history.append(allocator, allocator.dupe(u8, line) catch continue) catch {};
