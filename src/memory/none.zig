@@ -48,7 +48,10 @@ pub const NoneMemory = struct {
         return true;
     }
 
-    fn implDeinit(_: *anyopaque) void {}
+    fn implDeinit(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+        _ = ptr;
+        _ = allocator;
+    }
 
     const vtable = Memory.VTable{
         .name = &implName,

@@ -105,6 +105,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         cfg.default_provider,
         cfg.providers,
     ) catch null;
+    defer if (resolved_api_key) |k| allocator.free(k);
 
     // Create tools (with agents config for delegate depth enforcement)
     const tools = try tools_mod.allTools(allocator, cfg.workspace_dir, .{
@@ -119,10 +120,11 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .allowed_paths = cfg.autonomy.allowed_paths,
         .policy = &policy,
     });
-    defer allocator.free(tools);
+    defer tools_mod.freeTools(allocator, tools);
 
     // Create memory (optional — don't fail if it can't init)
     var mem_opt: ?Memory = null;
+    defer if (mem_opt) |*m| m.destroy(allocator);
     const db_path = try std.fs.path.joinZ(allocator, &.{ cfg.workspace_dir, "memory.db" });
     defer allocator.free(db_path);
     if (memory_mod.createMemory(allocator, cfg.memory.backend, db_path)) |mem| {
@@ -499,12 +501,12 @@ pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void 
         .allowed_paths = cfg.autonomy.allowed_paths,
         .policy = &policy,
     });
-    defer allocator.free(tools);
+    defer tools_mod.freeTools(allocator, tools);
 
     // Initialize memory (optional)
     const memory_path: ?[]const u8 = null;
     var mem_opt: ?Memory = null;
-    defer if (mem_opt) |*m| m.deinit();
+    defer if (mem_opt) |*m| m.destroy(allocator);
 
     if (memory_path) |mp| {
         mem_opt = Memory.init(allocator, mp, null) catch |err| {

@@ -84,7 +84,7 @@ pub fn migrateOpenclaw(
     var mem = memory_root.createMemory(allocator, config.memory_backend, db_path) catch {
         return error.TargetMemoryOpenFailed;
     };
-    defer mem.deinit();
+    defer mem.deinit(allocator);
 
     // Import each entry into target memory, renaming conflicts
     for (entries.items) |entry| {

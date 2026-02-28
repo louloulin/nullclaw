@@ -437,9 +437,10 @@ pub const LucidMemory = struct {
         return self.localMemory().healthCheck();
     }
 
-    fn implDeinit(ptr: *anyopaque) void {
+    fn implDeinit(ptr: *anyopaque, allocator_: std.mem.Allocator) void {
         const self = castSelf(ptr);
         self.deinit();
+        allocator_.destroy(self);
     }
 
     fn castSelf(ptr: *anyopaque) *Self {

@@ -634,9 +634,10 @@ pub const RedisMemory = struct {
         return std.mem.eql(u8, trimmed, "PONG") or std.mem.eql(u8, trimmed, "NOAUTH");
     }
 
-    fn implDeinit(ptr: *anyopaque) void {
+    fn implDeinit(ptr: *anyopaque, allocator: std.mem.Allocator) void {
         const self_: *Self = @ptrCast(@alignCast(ptr));
         self_.deinit();
+        allocator.destroy(self_);
     }
 
     pub const vtable = Memory.VTable{

@@ -655,6 +655,7 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16) !void {
             cfg.default_provider,
             cfg.providers,
         ) catch null;
+        defer if (resolved_api_key) |k| allocator.free(k);
 
         // Build provider holder from configured provider name.
         holder_opt = providers.ProviderHolder.fromConfig(allocator, cfg.default_provider, resolved_api_key);
@@ -701,6 +702,7 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16) !void {
     }
     defer if (session_mgr_opt) |*sm| sm.deinit();
     defer if (tools_slice.len > 0) allocator.free(tools_slice);
+    defer if (mem_opt) |*m| m.destroy(allocator);
 
     // Resolve the listen address
     const addr = try std.net.Address.resolveIp(host, port);

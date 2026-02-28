@@ -350,9 +350,10 @@ pub const SqliteMemory = struct {
         return rc == c.SQLITE_OK;
     }
 
-    fn implDeinit(ptr: *anyopaque) void {
+    fn implDeinit(ptr: *anyopaque, allocator: std.mem.Allocator) void {
         const self_: *Self = @ptrCast(@alignCast(ptr));
         self_.deinit();
+        allocator.destroy(self_);
     }
 
     pub const vtable = Memory.VTable{

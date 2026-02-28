@@ -56,6 +56,7 @@ pub const ChannelRuntime = struct {
     tools: []const tools_mod.Tool,
     mem: ?memory_mod.Memory,
     noop_obs: *observability.NoopObserver,
+    resolved_api_key: ?[]const u8, // Track API key for cleanup
 
     /// Initialize the runtime from config — mirrors main.zig:702-786 setup.
     pub fn init(allocator: std.mem.Allocator, config: *const Config) !*ChannelRuntime {
@@ -107,7 +108,7 @@ pub const ChannelRuntime = struct {
             .fallback_api_key = resolved_key,
             .tools_config = config.tools,
         }) catch &.{};
-        errdefer if (tools.len > 0) allocator.free(tools);
+        errdefer if (tools.len > 0) tools_mod.freeTools(allocator, tools);
 
         // Optional memory backend
         var mem_opt: ?memory_mod.Memory = null;
@@ -138,6 +139,7 @@ pub const ChannelRuntime = struct {
             .tools = tools,
             .mem = mem_opt,
             .noop_obs = noop_obs,
+            .resolved_api_key = resolved_key, // Store for cleanup
         };
         return self;
     }
@@ -146,10 +148,12 @@ pub const ChannelRuntime = struct {
         const alloc = self.allocator;
         self.session_mgr.deinit();
         if (self.tools.len > 0) alloc.free(self.tools);
+        if (self.mem) |*m| m.destroy(alloc);
         alloc.destroy(self.noop_obs);
         self.agent_registry.deinit();
         alloc.destroy(self.agent_registry);
         alloc.destroy(self.provider_holder);
+        if (self.resolved_api_key) |k| alloc.free(k);
         alloc.destroy(self);
     }
 };

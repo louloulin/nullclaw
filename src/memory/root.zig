@@ -123,7 +123,7 @@ pub const Memory = struct {
         forget: *const fn (ptr: *anyopaque, key: []const u8) anyerror!bool,
         count: *const fn (ptr: *anyopaque) anyerror!usize,
         healthCheck: *const fn (ptr: *anyopaque) bool,
-        deinit: *const fn (ptr: *anyopaque) void,
+        deinit: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator) void,
     };
 
     pub fn name(self: Memory) []const u8 {
@@ -158,8 +158,17 @@ pub const Memory = struct {
         return self.vtable.healthCheck(self.ptr);
     }
 
-    pub fn deinit(self: Memory) void {
-        self.vtable.deinit(self.ptr);
+    pub fn deinit(self: Memory, allocator: std.mem.Allocator) void {
+        self.vtable.deinit(self.ptr, allocator);
+    }
+
+    /// Destroy the Memory object and free its memory.
+    /// This should be called when the Memory is no longer needed.
+    /// NOTE: For type safety, each backend provides its own destroy function.
+    pub fn destroy(self: Memory, allocator: std.mem.Allocator) void {
+        self.vtable.deinit(self.ptr, allocator);
+        // We can't call allocator.destroy on *anyopaque
+        // The vtable's deinit function handles destroying the object
     }
 
     /// Try to get the underlying SqliteMemory (for session persistence).

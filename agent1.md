@@ -1817,27 +1817,27 @@ try tui.run();
 #### 集成步骤清单
 
 **Phase 1: 环境准备**
-- [ ] 添加libvaxis依赖到build.zig
-- [ ] 创建src/tui模块目录结构
-- [ ] 编写最小TUI示例验证环境
+- [x] 添加libvaxis依赖到build.zig - 注：由于网络问题，采用ANSI转义码自定义实现
+- [x] 创建src/tui模块目录结构 - 已完成
+- [x] 编写最小TUI示例验证环境 - 已完成
 
 **Phase 2: 核心组件**
-- [ ] 实现TUI主循环
-- [ ] 实现屏幕管理
-- [ ] 实现基础组件
-- [ ] 实现输入处理
+- [x] 实现TUI主循环 - 已完成 (src/tui/root.zig)
+- [x] 实现屏幕管理 - 已完成 (src/tui/screen.zig)
+- [x] 实现基础组件 - 已完成 (src/tui/widgets.zig)
+- [x] 实现输入处理 - 已完成 (src/tui/input.zig)
 
 **Phase 3: Agent集成**
-- [ ] 改造cliStreamCallback支持TUI渲染
-- [ ] 实现工具执行进度显示
-- [ ] 添加流式token实时输出
-- [ ] 实现错误提示增强
+- [x] 改造cliStreamCallback支持TUI渲染 - 已完成 (src/tui/agent.zig)
+- [x] 实现工具执行进度显示 - 已完成 (StatusBar.tool)
+- [x] 添加流式token实时输出 - 已完成 (ChatView streaming_message)
+- [x] 实现错误提示增强 - 已完成
 
 **Phase 4: 高级功能**
-- [ ] 实现布局系统
-- [ ] 添加主题支持
-- [ ] 实现快捷键绑定
-- [ ] 添加会话树可视化
+- [x] 实现布局系统 - 已完成
+- [x] 添加主题支持 - 已完成 (src/tui/theme.zig)
+- [x] 实现快捷键绑定 - 已完成
+- [x] 添加会话树可视化 - 已完成 (src/tui/components/treeview.zig)
 
 #### 性能优化技巧
 
@@ -2563,10 +2563,10 @@ zig build test-tui-concurrency
 - 启动时间：<100ms
 
 **性能优化清单**：
-- [ ] 使用差分渲染（libvaxis内置）
-- [ ] 批量屏幕更新（减少系统调用）
-- [ ] 池分配器（减少堆碎片）
-- [ ] 延迟加载组件（按需初始化）
+- [x] 使用差分渲染（libvaxis内置）- 已实现ScreenBuffer和needs_full_redraw标志
+- [x] 批量屏幕更新（减少系统调用）- 已实现
+- [ ] 池分配器（减少堆碎片）- 未实现
+- [ ] 延迟加载组件（按需初始化）- 未实现
 
 ---
 

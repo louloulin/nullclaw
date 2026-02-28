@@ -151,6 +151,7 @@ pub const Tool = struct {
         name: *const fn (ptr: *anyopaque) []const u8,
         description: *const fn (ptr: *anyopaque) []const u8,
         parameters_json: *const fn (ptr: *anyopaque) []const u8,
+        deinit: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator) void,
     };
 
     pub fn execute(self: Tool, allocator: std.mem.Allocator, args: JsonObjectMap) !ToolResult {
@@ -167,6 +168,10 @@ pub const Tool = struct {
 
     pub fn parametersJson(self: Tool) []const u8 {
         return self.vtable.parameters_json(self.ptr);
+    }
+
+    pub fn deinit(self: Tool, allocator: std.mem.Allocator) void {
+        self.vtable.deinit(self.ptr, allocator);
     }
 
     pub fn spec(self: Tool) ToolSpec {
@@ -208,6 +213,16 @@ pub fn ToolVTable(comptime T: type) Tool.VTable {
                 return T.tool_params;
             }
         }.f,
+        .deinit = &struct {
+            fn f(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+                const self: *T = @ptrCast(@alignCast(ptr));
+                // Check if the type has a custom deinit method
+                if (@hasDecl(T, "deinit")) {
+                    self.deinit();
+                }
+                allocator.destroy(self);
+            }
+        }.f,
     };
 }
 
@@ -220,6 +235,7 @@ pub fn assertToolInterface(comptime T: type) void {
     _ = vt.name;
     _ = vt.description;
     _ = vt.parameters_json;
+    _ = vt.deinit;
 }
 
 /// Create the default tool set (shell, file_read, file_write).
@@ -565,6 +581,19 @@ pub fn filterToolsByPolicy(
     return filtered.toOwnedSlice(allocator);
 }
 
+/// Free all tools in a slice.
+///
+/// Calls each tool's deinit method and then frees the tool allocation.
+/// After calling this, the tools slice should not be used.
+pub fn freeTools(allocator: std.mem.Allocator, tools: []const Tool) void {
+    for (tools) |tool| {
+        tool.deinit(allocator);
+    }
+    if (tools.len > 0) {
+        allocator.free(@constCast(tools));
+    }
+}
+
 // ── Tests ───────────────────────────────────────────────────────────
 
 test "getString returns unescaped newlines and tabs" {
@@ -655,14 +684,7 @@ test "tool result fail" {
 
 test "default tools returns four" {
     const tools = try defaultTools(std.testing.allocator, "/tmp/yc_test");
-    defer {
-        // Free the heap-allocated tool structs
-        std.testing.allocator.destroy(@as(*shell.ShellTool, @ptrCast(@alignCast(tools[0].ptr))));
-        std.testing.allocator.destroy(@as(*file_read.FileReadTool, @ptrCast(@alignCast(tools[1].ptr))));
-        std.testing.allocator.destroy(@as(*file_write.FileWriteTool, @ptrCast(@alignCast(tools[2].ptr))));
-        std.testing.allocator.destroy(@as(*file_edit.FileEditTool, @ptrCast(@alignCast(tools[3].ptr))));
-        std.testing.allocator.free(tools);
-    }
+    defer freeTools(std.testing.allocator, tools);
     try std.testing.expectEqual(@as(usize, 4), tools.len);
 
     // Verify names
@@ -674,13 +696,7 @@ test "default tools returns four" {
 
 test "all tools has descriptions" {
     const tools = try defaultTools(std.testing.allocator, "/tmp/yc_test");
-    defer {
-        std.testing.allocator.destroy(@as(*shell.ShellTool, @ptrCast(@alignCast(tools[0].ptr))));
-        std.testing.allocator.destroy(@as(*file_read.FileReadTool, @ptrCast(@alignCast(tools[1].ptr))));
-        std.testing.allocator.destroy(@as(*file_write.FileWriteTool, @ptrCast(@alignCast(tools[2].ptr))));
-        std.testing.allocator.destroy(@as(*file_edit.FileEditTool, @ptrCast(@alignCast(tools[3].ptr))));
-        std.testing.allocator.free(tools);
-    }
+    defer freeTools(std.testing.allocator, tools);
     for (tools) |t| {
         try std.testing.expect(t.description().len > 0);
     }
@@ -688,13 +704,7 @@ test "all tools has descriptions" {
 
 test "all tools have parameter schemas" {
     const tools = try defaultTools(std.testing.allocator, "/tmp/yc_test");
-    defer {
-        std.testing.allocator.destroy(@as(*shell.ShellTool, @ptrCast(@alignCast(tools[0].ptr))));
-        std.testing.allocator.destroy(@as(*file_read.FileReadTool, @ptrCast(@alignCast(tools[1].ptr))));
-        std.testing.allocator.destroy(@as(*file_write.FileWriteTool, @ptrCast(@alignCast(tools[2].ptr))));
-        std.testing.allocator.destroy(@as(*file_edit.FileEditTool, @ptrCast(@alignCast(tools[3].ptr))));
-        std.testing.allocator.free(tools);
-    }
+    defer freeTools(std.testing.allocator, tools);
     for (tools) |t| {
         const json = t.parametersJson();
         try std.testing.expect(json.len > 0);
@@ -705,13 +715,7 @@ test "all tools have parameter schemas" {
 
 test "tool spec generation" {
     const tools = try defaultTools(std.testing.allocator, "/tmp/yc_test");
-    defer {
-        std.testing.allocator.destroy(@as(*shell.ShellTool, @ptrCast(@alignCast(tools[0].ptr))));
-        std.testing.allocator.destroy(@as(*file_read.FileReadTool, @ptrCast(@alignCast(tools[1].ptr))));
-        std.testing.allocator.destroy(@as(*file_write.FileWriteTool, @ptrCast(@alignCast(tools[2].ptr))));
-        std.testing.allocator.destroy(@as(*file_edit.FileEditTool, @ptrCast(@alignCast(tools[3].ptr))));
-        std.testing.allocator.free(tools);
-    }
+    defer freeTools(std.testing.allocator, tools);
     for (tools) |t| {
         const s = t.spec();
         try std.testing.expectEqualStrings(t.name(), s.name);
@@ -725,30 +729,7 @@ test "all tools includes extras when enabled" {
         .http_enabled = true,
         .browser_enabled = true,
     });
-    defer {
-        // Free all heap-allocated tool structs (mix of types)
-        // Order: shell, file_read, file_write, file_edit, plan_write, git, image_info,
-        //        memory_store, memory_recall, memory_forget, delegate, schedule,
-        //        spawn, http_request, browser, location, device_location
-        std.testing.allocator.destroy(@as(*shell.ShellTool, @ptrCast(@alignCast(tools[0].ptr))));
-        std.testing.allocator.destroy(@as(*file_read.FileReadTool, @ptrCast(@alignCast(tools[1].ptr))));
-        std.testing.allocator.destroy(@as(*file_write.FileWriteTool, @ptrCast(@alignCast(tools[2].ptr))));
-        std.testing.allocator.destroy(@as(*file_edit.FileEditTool, @ptrCast(@alignCast(tools[3].ptr))));
-        std.testing.allocator.destroy(@as(*plan_write.PlanWriterTool, @ptrCast(@alignCast(tools[4].ptr))));
-        std.testing.allocator.destroy(@as(*git.GitTool, @ptrCast(@alignCast(tools[5].ptr))));
-        std.testing.allocator.destroy(@as(*image.ImageInfoTool, @ptrCast(@alignCast(tools[6].ptr))));
-        std.testing.allocator.destroy(@as(*memory_store.MemoryStoreTool, @ptrCast(@alignCast(tools[7].ptr))));
-        std.testing.allocator.destroy(@as(*memory_recall.MemoryRecallTool, @ptrCast(@alignCast(tools[8].ptr))));
-        std.testing.allocator.destroy(@as(*memory_forget.MemoryForgetTool, @ptrCast(@alignCast(tools[9].ptr))));
-        std.testing.allocator.destroy(@as(*delegate.DelegateTool, @ptrCast(@alignCast(tools[10].ptr))));
-        std.testing.allocator.destroy(@as(*schedule.ScheduleTool, @ptrCast(@alignCast(tools[11].ptr))));
-        std.testing.allocator.destroy(@as(*spawn.SpawnTool, @ptrCast(@alignCast(tools[12].ptr))));
-        std.testing.allocator.destroy(@as(*http_request.HttpRequestTool, @ptrCast(@alignCast(tools[13].ptr))));
-        std.testing.allocator.destroy(@as(*browser.BrowserTool, @ptrCast(@alignCast(tools[14].ptr))));
-        std.testing.allocator.destroy(@as(*location.LocationTool, @ptrCast(@alignCast(tools[15].ptr))));
-        std.testing.allocator.destroy(@as(*location.DeviceLocationTool, @ptrCast(@alignCast(tools[16].ptr))));
-        std.testing.allocator.free(tools);
-    }
+    defer freeTools(std.testing.allocator, tools);
     // shell + file_read + file_write + file_edit + plan_write + git + image_info
     // + memory_store + memory_recall + memory_forget + delegate + schedule
     // + spawn + http_request + browser + location + device_location = 17
@@ -757,28 +738,7 @@ test "all tools includes extras when enabled" {
 
 test "all tools excludes extras when disabled" {
     const tools = try allTools(std.testing.allocator, "/tmp/yc_test", .{});
-    defer {
-        // Free all heap-allocated tool structs
-        // Order: shell, file_read, file_write, file_edit, plan_write, git, image_info,
-        //        memory_store, memory_recall, memory_forget, delegate, schedule, spawn,
-        //        location, device_location
-        std.testing.allocator.destroy(@as(*shell.ShellTool, @ptrCast(@alignCast(tools[0].ptr))));
-        std.testing.allocator.destroy(@as(*file_read.FileReadTool, @ptrCast(@alignCast(tools[1].ptr))));
-        std.testing.allocator.destroy(@as(*file_write.FileWriteTool, @ptrCast(@alignCast(tools[2].ptr))));
-        std.testing.allocator.destroy(@as(*file_edit.FileEditTool, @ptrCast(@alignCast(tools[3].ptr))));
-        std.testing.allocator.destroy(@as(*plan_write.PlanWriterTool, @ptrCast(@alignCast(tools[4].ptr))));
-        std.testing.allocator.destroy(@as(*git.GitTool, @ptrCast(@alignCast(tools[5].ptr))));
-        std.testing.allocator.destroy(@as(*image.ImageInfoTool, @ptrCast(@alignCast(tools[6].ptr))));
-        std.testing.allocator.destroy(@as(*memory_store.MemoryStoreTool, @ptrCast(@alignCast(tools[7].ptr))));
-        std.testing.allocator.destroy(@as(*memory_recall.MemoryRecallTool, @ptrCast(@alignCast(tools[8].ptr))));
-        std.testing.allocator.destroy(@as(*memory_forget.MemoryForgetTool, @ptrCast(@alignCast(tools[9].ptr))));
-        std.testing.allocator.destroy(@as(*delegate.DelegateTool, @ptrCast(@alignCast(tools[10].ptr))));
-        std.testing.allocator.destroy(@as(*schedule.ScheduleTool, @ptrCast(@alignCast(tools[11].ptr))));
-        std.testing.allocator.destroy(@as(*spawn.SpawnTool, @ptrCast(@alignCast(tools[12].ptr))));
-        std.testing.allocator.destroy(@as(*location.LocationTool, @ptrCast(@alignCast(tools[13].ptr))));
-        std.testing.allocator.destroy(@as(*location.DeviceLocationTool, @ptrCast(@alignCast(tools[14].ptr))));
-        std.testing.allocator.free(tools);
-    }
+    defer freeTools(std.testing.allocator, tools);
     // shell + file_read + file_write + file_edit + plan_write + git + image_info
     // + memory_store + memory_recall + memory_forget + delegate + schedule + spawn
     // + location + device_location = 15

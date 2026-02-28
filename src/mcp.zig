@@ -300,6 +300,7 @@ pub const McpToolWrapper = struct {
         .name = &nameImpl,
         .description = &descImpl,
         .parameters_json = &paramsImpl,
+        .deinit = &deinitImpl,
     };
 
     pub fn tool(self: *McpToolWrapper) tools_mod.Tool {
@@ -334,6 +335,12 @@ pub const McpToolWrapper = struct {
     fn paramsImpl(ptr: *anyopaque) []const u8 {
         const self: *McpToolWrapper = @ptrCast(@alignCast(ptr));
         return self.params_json;
+    }
+
+    fn deinitImpl(ptr: *anyopaque, allocator: Allocator) void {
+        _ = ptr;
+        _ = allocator;
+        // McpToolWrapper doesn't own its data, so no cleanup needed
     }
 };
 

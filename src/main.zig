@@ -717,6 +717,7 @@ fn runChannelStart(allocator: std.mem.Allocator, args: []const []const u8) !void
         config.default_provider,
         config.providers,
     ) catch null;
+    defer if (resolved_api_key) |k| allocator.free(k);
 
     // OAuth providers (openai-codex) don't need an API key
     const provider_kind = yc.providers.classifyProvider(config.default_provider);
@@ -807,7 +808,7 @@ fn runChannelStart(allocator: std.mem.Allocator, args: []const []const u8) !void
         .allowed_paths = config.autonomy.allowed_paths,
         .policy = &sec_policy,
     }) catch &.{};
-    defer if (tools.len > 0) allocator.free(tools);
+    defer if (tools.len > 0) yc.tools.freeTools(allocator, tools);
 
     if (mcp_tools) |mt| {
         std.debug.print("  MCP tools: {d}\n", .{mt.len});

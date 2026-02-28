@@ -18,7 +18,7 @@ pub const EmbeddingProvider = struct {
         name: *const fn (ptr: *anyopaque) []const u8,
         dimensions: *const fn (ptr: *anyopaque) u32,
         embed: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8) anyerror![]f32,
-        deinit: *const fn (ptr: *anyopaque) void,
+        deinit: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator) void,
     };
 
     pub fn getName(self: EmbeddingProvider) []const u8 {
@@ -34,8 +34,8 @@ pub const EmbeddingProvider = struct {
         return self.vtable.embed(self.ptr, allocator, text);
     }
 
-    pub fn deinit(self: EmbeddingProvider) void {
-        self.vtable.deinit(self.ptr);
+    pub fn deinit(self: EmbeddingProvider, allocator: std.mem.Allocator) void {
+        self.vtable.deinit(self.ptr, allocator);
     }
 };
 
@@ -60,7 +60,7 @@ pub const NoopEmbedding = struct {
         return allocator.alloc(f32, 0);
     }
 
-    fn implDeinit(ptr: *anyopaque) void {
+    fn implDeinit(ptr: *anyopaque, _: std.mem.Allocator) void {
         const self_: *Self = @ptrCast(@alignCast(ptr));
         if (self_.allocator) |alloc| {
             alloc.destroy(self_);
@@ -212,9 +212,10 @@ pub const OpenAiEmbedding = struct {
         return parseEmbeddingResponse(allocator, resp_body);
     }
 
-    fn implDeinit(ptr: *anyopaque) void {
+    fn implDeinit(ptr: *anyopaque, allocator_: std.mem.Allocator) void {
         const self_: *Self = @ptrCast(@alignCast(ptr));
         self_.deinitSelf();
+        allocator_.destroy(self_);
     }
 
     const vtable = EmbeddingProvider.VTable{
@@ -514,7 +515,7 @@ test "OpenAiEmbedding init and deinit" {
     const p = impl_.provider();
     try std.testing.expectEqualStrings("openai", p.getName());
     try std.testing.expectEqual(@as(u32, 1536), p.getDimensions());
-    p.deinit();
+    p.deinit(std.testing.allocator);
 }
 
 test "OpenAiEmbedding embeddingsUrl standard" {
@@ -573,7 +574,7 @@ test "createEmbeddingProvider noop is heap allocated and deinit frees memory" {
     defer std.testing.allocator.free(vec);
     try std.testing.expectEqual(@as(usize, 0), vec.len);
     // deinit must free the heap allocation without crashing (verified by allocator leak check).
-    p.deinit();
+    p.deinit(std.testing.allocator);
 }
 
 test "createEmbeddingProvider openai is heap allocated and deinit frees memory" {
@@ -581,7 +582,7 @@ test "createEmbeddingProvider openai is heap allocated and deinit frees memory" 
     try std.testing.expectEqualStrings("openai", p.getName());
     try std.testing.expectEqual(@as(u32, 1536), p.getDimensions());
     // deinit must free all allocations without crashing.
-    p.deinit();
+    p.deinit(std.testing.allocator);
 }
 
 // ── Embedding cache tests ─────────────────────────────────────────
