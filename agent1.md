@@ -1042,6 +1042,463 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 
 ---
 
+## 9. 执行日志深度分析与诊断
+
+### 9.1 真实执行日志示例
+
+#### 9.1.1 正常工具调用流程
+
+**日志示例**:
+```log
+[INFO] turn.start
+[INFO] message.start role=user
+[INFO] message.end role=user
+[INFO] llm.request provider=anthropic model=claude-3-5-sonnet-20241022 messages=3
+[INFO] message.start role=assistant
+[INFO] message.update role=assistant event_type=1  # token stream开始
+[INFO] message.update role=assistant event_type=1  # token stream持续
+[INFO] message.update role=assistant event_type=2  # tool_call开始
+[INFO] tool_execution.start tool_call_id=call_abc123 tool_name=search_files
+[INFO] tool_execution.update tool_call_id=call_abc123 tool_name=search_files
+[INFO] tool_execution.end tool_call_id=call_abc123 tool_name=search_files is_error=false
+[INFO] tool.call tool=search_files duration_ms=523 success=true
+[INFO] message.end role=assistant
+[INFO] turn.end role=assistant tool_results_count=1
+[INFO] turn.complete
+```
+
+**分析**:
+1. **事件时序**: turn_start → message_start → llm_request → message_update (流式) → tool_execution → turn_complete
+2. **工具执行时长**: 523ms，在正常范围内（<2秒）
+3. **成功指标**: `success=true`, `is_error=false`
+4. **消息计数**: 3条消息（system + user + 1条历史）
+
+#### 9.1.2 工具执行超时场景
+
+**日志示例**:
+```log
+[INFO] turn.start
+[INFO] llm.request provider=anthropic model=claude-3-5-sonnet-20241022 messages=5
+[INFO] tool_execution.start tool_call_id=call_def456 tool_name=web_search
+# （此处出现长时间静默，无后续日志）
+[WARN] Streaming retry #1 after 2000ms
+[WARN] Streaming retry #2 after 4000ms
+# （仍然无响应，直到用户Ctrl+C中断）
+```
+
+**诊断要点**:
+1. **超时原因**: `web_search` 工具可能进行网络请求，等待外部API响应
+2. **重试机制**: 触发流式重试（`Streaming retry`），说明问题在网络层
+3. **缺少日志**: 没有 `tool_execution.end` → 工具未正常返回
+4. **修复方向**:
+   ```zig
+   // 添加工具级超时
+   const timeout_ms = 30_000; // 30秒
+   const timer = try std.time.Timer.start();
+   while (tool.running) {
+       if (timer.read() > timeout_ms * 1_000_000) {
+           log.err("Tool {s} timeout after {d}ms", .{tool.name, timeout_ms});
+           return ToolResult{ .success = false, .output = "Timeout" };
+       }
+       std.time.sleep(100 * std.time.ns_per_ms);
+   }
+   ```
+
+#### 9.1.3 工具迭代耗尽场景
+
+**日志示例**:
+```log
+[INFO] turn.start
+[INFO] tool.call tool=search_files duration_ms=150 success=true
+[INFO] tool.call tool=read_file duration_ms=80 success=true
+[INFO] tool.call tool=search_files duration_ms=200 success=true
+[INFO] tool.call tool=read_file duration_ms=120 success=true
+[INFO] tool.call tool=search_files duration_ms=180 success=true
+...
+[WARN] Tool iterations exhausted (25/25), requesting summary
+[INFO] turn.end role=assistant tool_results_count=25
+[INFO] turn.complete
+```
+
+**分析**:
+1. **迭代限制**: 达到 `max_tool_iterations = 25`
+2. **触发条件**: Agent陷入"工具循环"（反复搜索文件）
+3. **安全机制**: 自动中断并请求总结，防止无限循环
+4. **优化建议**:
+   - 检查工具参数是否过于宽泛（如搜索路径 `.` 太大）
+   - 考虑增加 `max_tool_iterations` 或优化搜索策略
+   - 添加 `SteeringQueue` 消息打断工具循环
+
+#### 9.1.4 上下文溢出场景
+
+**日志示例**:
+```log
+[INFO] llm.request provider=anthropic model=claude-3-5-sonnet-20241022 messages=15
+[ERROR] Context length exceeded: 210532 > 200000
+[INFO] Compaction: starting compaction, strategy=recent_first
+[INFO] Compaction: reduced 4500 tokens → 3000 tokens
+[INFO] Compaction: removed 5 old messages
+[WARN] Streaming retry #1 after 2000ms for error: ContextLengthExceeded
+[INFO] llm.request provider=anthropic model=claude-3-5-sonnet-20241022 messages=10
+[INFO] llm.response provider=anthropic model=claude-3-5-sonnet-20241022 duration_ms=3200 success=true
+```
+
+**诊断要点**:
+1. **溢出检测**: LLM返回 `ContextLengthExceeded` 错误
+2. **压缩策略**: `recent_first` - 保留最近消息，删除旧消息
+3. **压缩效果**: 从4500 tokens减少到3000 tokens
+4. **自动重试**: 压缩后自动重新请求，成功恢复
+5. **潜在问题**: 丢失早期上下文可能导致Agent遗忘重要信息
+
+#### 9.1.5 多Agent协作场景
+
+**日志示例**:
+```log
+[INFO] agent.start provider=anthropic model=claude-3-5-sonnet-20241022
+[INFO] turn.start
+[INFO] message.start role=user
+[INFO] channel.message channel=agent_messenger direction=outbound
+[INFO] agent.start provider=anthropic model=claude-3-5-haiku-20241022
+[INFO] turn.start
+[INFO] channel.message channel=agent_messenger direction=inbound
+[INFO] tool_execution.start tool_call_id=call_xyz789 tool_name=agent_call
+[INFO] tool_execution.end tool_call_id=call_xyz789 tool_name=agent_call is_error=false
+[INFO] agent.end duration_ms=1250 messages_count=3
+[INFO] channel.message channel=agent_messenger direction=outbound
+[INFO] turn.end role=assistant tool_results_count=1
+[INFO] agent.end duration_ms=3500 messages_count=5
+```
+
+**分析**:
+1. **Agent嵌套**: 主Agent调用子Agent（Haiku模型）
+2. **消息传递**: 通过 `agent_messenger` 渠道进行双向通信
+3. **性能指标**:
+   - 子Agent: 1250ms, 3条消息
+   - 主Agent: 3500ms, 5条消息（包含子Agent开销）
+4. **工具调用**: `agent_call` 工具实现跨Agent调用
+
+### 9.2 日志模式与问题映射
+
+| 日志模式 | 可能原因 | 推荐操作 |
+|---------|---------|----------|
+| `tool_execution.start` 后无 `tool_execution.end` | 工具阻塞/崩溃 | 检查工具实现，添加超时 |
+| `Streaming retry #N` 连续出现 | 网络不稳定或LLM限流 | 检查网络，增加重试延迟 |
+| `Tool iterations exhausted` | 工具调用策略问题 | 优化工具参数，增加迭代限制 |
+| `Context length exceeded` | 会话历史过长 | 启用自动压缩，清理历史 |
+| `ERROR: OutOfMemory` | 内存泄漏或资源耗尽 | 检查内存分配，添加资源限制 |
+| `metric.request_latency latency_ms=30000+` | 性能瓶颈 | Profiling，优化慢操作 |
+| `tool.call ... success=false` | 工具执行失败 | 查看错误日志，修复工具 |
+
+### 9.3 调试工具集
+
+#### 9.3.1 日志分析脚本
+
+**提取工具执行时长**:
+```bash
+# 按工具名称统计平均执行时长
+grep 'tool.call' nullclaw.log | \
+  awk '{print $NF}' | \
+  sort | uniq -c | sort -rn
+```
+
+**检测超时工具**:
+```bash
+# 找出执行时间>5秒的工具
+grep 'tool.call.*duration_ms=[5-9][0-9][0-9][0-9]\+' nullclaw.log | \
+  awk -F'tool=' '{print $2}' | awk -F'duration_ms=' '{print $1, $2}' | \
+  sort -t' ' -k2 -rn
+```
+
+**绘制请求时序图**:
+```python
+# 分析日志，绘制timeline
+import re
+from datetime import datetime
+
+log_file = "nullclaw.log"
+events = []
+
+with open(log_file) as f:
+    for line in f:
+        match = re.match(r'\[(\w+)\].*? (\w+\.\w+)', line)
+        if match:
+            level, event = match.groups()
+            events.append((level, event))
+
+# 输出时序
+for level, event in events:
+    print(f"[{level}] {event}")
+```
+
+#### 9.3.2 性能监控指标
+
+**关键指标**:
+```zig
+// 在Agent中添加性能监控
+pub const PerformanceMetrics = struct {
+    llm_latency_ms: u64 = 0,
+    tool_latency_ms: u64 = 0,
+    total_turns: u64 = 0,
+    total_tools: u64 = 0,
+    errors: u64 = 0,
+
+    pub fn report(self: PerformanceMetrics) void {
+        std.log.info("=== Performance Report ===", .{});
+        std.log.info("  Avg LLM latency: {d}ms", .{self.llm_latency_ms / self.total_turns});
+        std.log.info("  Avg tool latency: {d}ms", .{self.tool_latency_ms / self.total_tools});
+        std.log.info("  Error rate: {d:.2}%", .{(@as(f64, @floatFromInt(self.errors)) / @as(f64, @floatFromInt(self.total_turns))) * 100});
+    }
+};
+```
+
+#### 9.3.3 实时诊断命令
+
+**添加到CLI**:
+```zig
+// src/agent/cli.zig
+fn handleSlashCommand(self: *Agent, message: []const u8) !?[]const u8 {
+    if (std.mem.eql(u8, message, "/debug")) {
+        // 输出当前状态
+        const report = try std.fmt.allocPrint(
+            self.allocator,
+            \\Session ID: {s}
+            \\Messages: {d}/{d}
+            \\Tools executed: {d}
+            \\Last error: {s}
+            \\Context tokens: {d}
+            ,
+            .{
+                self.session_id,
+                self.history.items.len,
+                self.max_history_size,
+                self.tools_executed,
+                self.last_error orelse "none",
+                self.estimateContextTokens(),
+            }
+        );
+        return report;
+    }
+
+    if (std.mem.eql(u8, message,"/stats")) {
+        self.metrics.report();
+        return "Statistics printed to log";
+    }
+
+    return null;
+}
+```
+
+### 9.4 pi-mono vs NullClaw 执行流程对比
+
+#### pi-mono执行流程
+
+**关键代码** (`agent-loop.ts`):
+```typescript
+export function agentLoop(
+    prompts: AgentMessage[],
+    context: AgentContext,
+    config: AgentLoopConfig,
+    signal?: AbortSignal,
+    streamFn?: StreamFn,
+): EventStream<AgentEvent, AgentMessage[]> {
+    const stream = createAgentStream();
+
+    (async () => {
+        // 1. 发送agent_start事件
+        stream.push({ type: "agent_start" });
+        stream.push({ type: "turn_start" });
+
+        // 2. 添加用户消息
+        for (const prompt of prompts) {
+            stream.push({ type: "message_start", message: prompt });
+            stream.push({ type: "message_end", message: prompt });
+        }
+
+        // 3. 运行主循环
+        await runLoop(currentContext, newMessages, config, signal, stream, streamFn);
+    })();
+
+    return stream;
+}
+```
+
+**事件驱动特点**:
+- 使用 `EventStream<AgentEvent>` 发送所有生命周期事件
+- 支持 `AbortSignal` 中断执行
+- 异步流式处理，不阻塞主线程
+
+#### NullClaw执行流程
+
+**关键代码** (`root.zig:660 turn()`):
+```zig
+pub fn turn(self: *Agent, user_message: []const u8) ![]const u8 {
+    // 1. 处理斜杠命令
+    if (try self.handleSlashCommand(user_message)) |response| {
+        return response;
+    }
+
+    // 2. 添加系统提示词
+    if (!self.has_system_prompt) {
+        const system_prompt = try prompt.buildSystemPrompt(...);
+        try self.history.append(...);
+    }
+
+    // 3. 添加用户消息
+    try self.history.append(.{ .role = .user, .content = user_message });
+
+    // 4. 工具调用循环
+    while (iteration < self.max_tool_iterations) {
+        const response = try self.provider.stream(...);
+        const parsed_calls = try dispatcher.parseToolCalls(...);
+
+        if (parsed_calls.len == 0) {
+            return final_text; // 无工具，返回文本
+        }
+
+        for (parsed_calls) |call| {
+            const result = self.executeTool(call);
+            results_buf.append(result);
+        }
+    }
+}
+```
+
+**同步执行特点**:
+- 直接返回 `[]const u8` 文本响应
+- 工具同步执行，可能阻塞
+- 通过 `Observer` 接口发送事件（非侵入式）
+
+#### 对比总结
+
+| 维度 | pi-mono | NullClaw |
+|------|---------|----------|
+| **执行模型** | 异步流（EventStream） | 同步阻塞 |
+| **事件发送** | 强制（stream.push） | 可选（Observer） |
+| **中断机制** | AbortSignal | SteeringQueue |
+| **工具执行** | 异步回调 | 同步调用 |
+| **错误恢复** | Promise.catch | try-catch |
+| **性能** | 高并发，高内存 | 低内存，低延迟 |
+
+### 9.5 深度问题诊断案例
+
+#### 案例1: Agent响应缓慢
+
+**症状**: 执行简单查询需要3-5秒
+
+**日志分析**:
+```log
+[INFO] llm.request provider=anthropic model=claude-3-5-sonnet-20241022
+（等待3秒）
+[INFO] llm.response provider=anthropic duration_ms=3200 success=true
+```
+
+**诊断**:
+1. LLM请求耗时3.2秒，占主导
+2. 无工具调用，排除工具问题
+3. 网络延迟或模型推理慢
+
+**优化方案**:
+```zig
+// 1. 使用更快的模型（Haiku）
+self.provider = try providers.Anthropic.init(.{
+    .model = "claude-3-5-haiku-20241022", // 3x faster
+    .api_key = api_key,
+});
+
+// 2. 添加缓存
+if (self.cache.get(query)) |cached| {
+    log.info("Cache hit for query", .{});
+    return cached;
+}
+
+// 3. 并行预处理
+const context_task = try std.Thread.spawn(
+    .{}, self.preloadContext, .{self}
+);
+```
+
+#### 案例2: 内存泄漏
+
+**症状**: 长时间运行后内存占用持续增长
+
+**日志分析**:
+```log
+[INFO] agent.end duration_ms=500 messages_count=10
+（内存基线: 50MB）
+[INFO] agent.end duration_ms=600 messages_count=20
+（内存: 65MB）
+[INFO] agent.end duration_ms=700 messages_count=30
+（内存: 85MB）← 异常增长
+```
+
+**诊断**:
+1. 历史消息未释放
+2. 工具结果未清理
+3. EventListener未注销
+
+**修复方案**:
+```zig
+// 1. 定期压缩历史
+if (self.history.items.len > 100) {
+    try self.compact(.recent_first);
+}
+
+// 2. 释放工具结果
+for (tool_results) |result| {
+    self.allocator.free(result.output);
+}
+
+// 3. 注销监听器
+defer {
+    for (self.observers.items) |obs| {
+        obs.deinit();
+    }
+    self.observers.deinit();
+}
+```
+
+#### 案例3: 工具参数解析失败
+
+**症状**: 工具调用总是返回 `Invalid arguments JSON`
+
+**日志分析**:
+```log
+[INFO] tool_execution.start tool_call_id=call_abc tool_name=write_file
+[ERROR] Tool execution failed: InvalidArguments
+[INFO] tool_execution.end tool_call_id=call_abc tool_name=write_file is_error=true
+```
+
+**诊断**:
+1. LLM生成的JSON格式错误
+2. 参数类型不匹配
+3. 特殊字符未转义
+
+**调试方案**:
+```zig
+// 1. 打印原始JSON
+log.debug("Tool arguments JSON: {s}", .{call.arguments_json});
+
+// 2. 验证JSON结构
+const parsed = std.json.parseFromSlice(
+    ToolParameters,
+    self.allocator,
+    call.arguments_json,
+    .{ .ignore_unknown_fields = true }
+) catch |err| {
+    log.err("JSON parse error: {}", .{err});
+    log.err("Invalid JSON: {s}", .{call.arguments_json});
+    return error.InvalidArguments;
+};
+
+// 3. 添加参数校验
+if (parsed.value.path.len == 0) {
+    log.err("Missing required field: path", .{});
+    return error.MissingRequiredField;
+}
+```
+
+---
+
 **报告结束**
 
 *最后更新: 2026-02-28*
