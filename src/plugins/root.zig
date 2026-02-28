@@ -33,6 +33,7 @@ const std = @import("std");
 pub const manifest = @import("manifest.zig");
 pub const loader = @import("loader.zig");
 pub const registry = @import("registry.zig");
+pub const dynamic_loader = @import("dynamic_loader.zig");
 
 // Re-export main types from manifest
 pub const PluginManifest = manifest.PluginManifest;
@@ -52,6 +53,16 @@ pub const RegistryStats = registry.RegistryStats;
 pub const ToolFactory = registry.ToolFactory;
 pub const ChannelFactory = registry.ChannelFactory;
 pub const ProviderFactory = registry.ProviderFactory;
+
+// Re-export main types from dynamic_loader
+pub const LoadState = dynamic_loader.LoadState;
+pub const LifecycleEvent = dynamic_loader.LifecycleEvent;
+pub const EventContext = dynamic_loader.EventContext;
+pub const LifecycleCallback = dynamic_loader.LifecycleCallback;
+pub const DependencyInfo = dynamic_loader.DependencyInfo;
+pub const DynamicPlugin = dynamic_loader.DynamicPlugin;
+pub const DynamicPluginLoader = dynamic_loader.DynamicPluginLoader;
+pub const LoaderStats = dynamic_loader.LoaderStats;
 
 /// Plugin system configuration
 pub const PluginConfig = struct {
