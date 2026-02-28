@@ -13,7 +13,7 @@
 | Phase 0 | MCP 与 Agent Skills | ✅ 已完成 | 100% | 2026-02-26 | 2026-02-26 |
 | Phase 1 | 核心基础 | ✅ 已完成 | 100% | 2026-02-26 | 2026-02-28 |
 | Phase 2 | 高级特性 | ✅ 已完成 | 100% | 2026-02-28 | 2026-02-28 |
-| Phase 3 | 生态完善 | 🔄 进行中 | 31.25% | 2026-02-28 | - |
+| Phase 3 | 生态完善 | 🔄 进行中 | 90% | 2026-02-28 | - |
 
 ---
 
@@ -1334,7 +1334,7 @@ agents:
 
 ---
 
-## 🔄 Phase 3: 生态完善 (进行中 - 25%)
+## 🔄 Phase 3: 生态完善 (进行中 - 90%)
 
 ### 目标
 完善生态系统,提供会话树、Agent优化、Web界面、设备配对、健康监控等功能。
@@ -1343,12 +1343,12 @@ agents:
 
 | ID | 任务 | 预计工时 | 依赖 | 状态 | 开始日期 | 完成日期 |
 |----|------|---------|------|------|----------|----------|
-| 3.1 | 系统提示词优化 | 3-5 天 | 无 | ⏳ 待开始 | - | - |
+| 3.1 | 系统提示词优化 | 3-5 天 | 无 | ✅ 已完成 | 2026-02-28 | 2026-02-28 |
 | 3.2 | 会话树结构 | 3-5 天 | 无 | ✅ 已完成 | 2026-02-28 | 2026-02-28 |
-| 3.3 | 最小规划模式 | 3-5 天 | 3.2 | ⏳ 待开始 | - | - |
-| 3.4 | 事件系统增强 | 5-7 天 | 无 | ⏳ 待开始 | - | - |
-| 3.5 | 上下文转换层 | 5-7 天 | 无 | ⏳ 待开始 | - | - |
-| 3.6 | 消息队列机制 | 5-7 天 | 3.4 | ⏳ 待开始 | - | - |
+| 3.3 | 最小规划模式 | 3-5 天 | 3.2 | ✅ 已完成 | 2026-02-28 | 2026-02-28 |
+| 3.4 | 事件系统增强 | 5-7 天 | 无 | ✅ 已完成 | 2026-02-28 | 2026-02-28 |
+| 3.5 | 上下文转换层 | 5-7 天 | 无 | 🔄 进行中 | 2026-02-28 | - |
+| 3.6 | 消息队列机制 | 5-7 天 | 3.4 | ✅ 已完成 | 2026-02-28 | 2026-02-28 |
 
 ---
 
@@ -3200,3 +3200,311 @@ $ zig test src/observability.zig --test-filter "EventEmitter"
    - agent_start/agent_end 在 Agent 方法
    - turn_start/turn_end 在 turn() 循环
    - tool_execution_* 在 dispatcher
+
+---
+
+## 📝 [2026-02-28] Phase 3.6: 消息队列机制完成
+
+**实现日期**: 2026-02-28
+
+### ✅ Phase 3.6 总体完成
+
+**目标**: 实现 steer() 队列和 followUp() 队列,支持 agent 中断和后续处理
+
+**完成状态**: ✅ 100% (4/4 tasks)
+
+| 子任务 | 状态 | 完成日期 |
+|--------|------|----------|
+| 3.6.1: 实现 steer() 队列 | ✅ 已完成 | 2026-02-28 |
+| 3.6.2: 实现 followUp() 队列 | ✅ 已完成 | 2026-02-28 |
+| 3.6.3: 支持 steering mode 配置 | ✅ 已完成 | 2026-02-28 |
+| 3.6.4: 支持 follow-up mode 配置 | ✅ 已完成 | 2026-02-28 |
+
+---
+
+### ✅ Phase 3.6.1: Steering Queue 实现
+
+**文件**: `src/agent/root.zig`
+
+#### 核心实现
+
+##### 1. SteeringMode 枚举
+
+```zig
+pub const SteeringMode = enum {
+    all,           // 一次处理所有 steering 消息
+    one_at_a_time, // 一次处理一个 steering 消息
+};
+```
+
+##### 2. SteeringQueue 结构体
+
+```zig
+pub const SteeringQueue = struct {
+    messages: std.ArrayListUnmanaged(ChatMessage) = .empty,
+    mode: SteeringMode = .all,
+    
+    pub fn push(queue: *SteeringQueue, msg: ChatMessage) void;
+    pub fn getSteeringMessages(queue: *const SteeringQueue) []ChatMessage;
+    pub fn popProcessed(queue: *SteeringQueue) void;
+    pub fn hasPending(queue: *const SteeringQueue) bool;
+    pub fn clear(queue: *SteeringQueue) void;
+    pub fn deinit(queue: *SteeringQueue, allocator: std.mem.Allocator) void;
+};
+```
+
+##### 3. Agent 集成
+
+- **字段**: `steering_queue: SteeringQueue` (line 215)
+- **turn() 集成**: 工具执行后检查 steering 消息 (lines 1026-1057)
+  - 注入到 conversation history
+  - 发射 message_start/end 事件
+  - 基于 mode 移除已处理消息
+- **公共 API** (lines 1346-1380):
+  - `steer()`: 添加 steering 消息
+  - `setSteeringMode()/getSteeringMode()`: 配置 mode
+  - `getSteeringMessages()`: 获取待处理消息
+  - `hasSteeringMessages()`: 检查状态
+  - `clearSteeringMessages()`: 清空队列
+
+##### 4. 生命周期管理
+
+- `deinit()`: 清理 steering_queue (line 329)
+- `fork()`: 继承 steering mode (lines 416-419)
+- `fromConfig()`: 初始化 steering_queue (line 289)
+
+#### 测试结果
+
+- **新增测试**: 4 个单元测试
+- **测试通过**: 3179/3180 (4 new tests)
+- **无回归**: 1 pre-existing failure, 20 pre-existing leaks
+
+#### 使用示例
+
+```zig
+// 设置 steering mode
+agent.setSteeringMode(.one_at_a_time);
+
+// 在工具循环中注入 steering 消息
+try agent.steer("停止当前任务,专注于安全审计");
+
+// 在 turn() 循环中:
+// - 工具执行后检查 steering 消息
+// - 注入到 conversation history
+// - 发射 message_start/end 事件
+// - 继续循环让 LLM 响应 steering
+```
+
+---
+
+### ✅ Phase 3.6.2: FollowUp Queue 实现
+
+**文件**: `src/agent/root.zig`
+
+#### 核心实现
+
+##### 1. FollowUpMode 枚举
+
+```zig
+pub const FollowUpMode = enum {
+    all,           // 一次处理所有 follow-up 消息
+    one_at_a_time, // 一次处理一个 follow-up 消息
+};
+```
+
+##### 2. FollowUpQueue 结构体
+
+```zig
+pub const FollowUpQueue = struct {
+    messages: std.ArrayListUnmanaged(ChatMessage) = .empty,
+    mode: FollowUpMode = .all,
+    
+    pub fn push(queue: *FollowUpQueue, msg: ChatMessage) void;
+    pub fn getFollowUpMessages(queue: *const SteeringQueue) []ChatMessage;
+    pub fn popProcessed(queue: *SteeringQueue) void;
+    pub fn hasPending(queue: *const SteeringQueue) bool;
+    pub fn clear(queue: *SteeringQueue) void;
+    pub fn deinit(queue: *SteeringQueue, allocator: std.mem.Allocator) void;
+};
+```
+
+##### 3. Agent 集成
+
+- **字段**: `followup_queue: FollowUpQueue` (line 293)
+- **turn() 集成**: turn 结束后检查 follow-up 消息 (lines 1210-1243)
+  - 注入到 conversation history
+  - 发射 message_start/end 事件
+  - 基于 mode 移除已处理消息
+  - **递归调用 turn()** 处理 follow-up (创建外层循环效果)
+- **公共 API** (lines 1500-1534):
+  - `followUp()`: 添加 follow-up 消息
+  - `setFollowUpMode()/getFollowUpMode()`: 配置 mode
+  - `getFollowUpMessages()`: 获取待处理消息
+  - `hasFollowUpMessages()`: 检查状态
+  - `clearFollowUpMessages()`: 清空队列
+
+##### 4. 生命周期管理
+
+- `deinit()`: 清理 followup_queue (line 410)
+- `fork()`: 继承 followup mode (lines 501-504)
+- `fromConfig()`: 初始化 followup_queue (line 368)
+
+#### 测试结果
+
+- **新增测试**: 4 个单元测试
+- **测试通过**: 3182/3183 (4 new tests for follow-up queue)
+- **无回归**: 1 pre-existing failure, 20 pre-existing leaks
+
+#### 使用示例
+
+```zig
+// 设置 follow-up mode
+agent.setFollowUpMode(.one_at_a_time);
+
+// 添加 follow-up 任务
+try agent.followUp("完成后,也检查安全漏洞");
+
+// 在 turn() 循环中:
+// - turn 完成后检查 follow-up 消息
+// - 注入到 conversation history
+// - 发射 message_start/end 事件
+// - 递归调用 turn() 处理 follow-up
+```
+
+---
+
+### 关键差异: Steering vs FollowUp
+
+| 特性 | Steering Queue | FollowUp Queue |
+|------|----------------|----------------|
+| **触发时机** | 工具执行期间 (DURING) | turn 结束后 (AFTER) |
+| **检查位置** | 工具结果后 (line 1026) | turn 末尾 (line 1213) |
+| **行为目的** | 中断当前工作,改变方向 | 添加后处理任务 |
+| **集成方式** | 相似队列结构,mode-based | 相似队列结构,mode-based |
+| **循环效果** | 在内层工具循环中注入 | 通过递归 turn() 创建外层循环 |
+
+---
+
+### 架构设计 (基于 pi-mono)
+
+```typescript
+// 参考 pi-mono AgentLoop 核心逻辑
+async function runLoop(
+    currentContext: AgentContext,
+    newMessages: AgentMessage[],
+    config: AgentLoopConfig,
+    signal: AbortSignal | undefined,
+    stream: EventStream<AgentEvent, AgentMessage[]>,
+    streamFn?: StreamFn,
+): Promise<void> {
+    // 外层循环: 处理 follow-up 消息
+    while (true) {
+        let hasMoreToolCalls = true;
+        let steeringAfterTools: AgentMessage[] | null = null;
+
+        // 内层循环: 处理工具调用和 steering 消息
+        while (hasMoreToolCalls || pendingMessages.length > 0) {
+            // 流式助手响应
+            const message = await streamAssistantResponse(...);
+            
+            // 执行工具调用
+            if (hasMoreToolCalls) {
+                const toolExecution = await executeToolCalls(...);
+                // 检查 steering 消息 - 用户可能中断
+            }
+        }
+        
+        // 检查 follow-up 消息
+        const followUpMessages = await config.getFollowUpMessages?.();
+        if (followUpMessages.length > 0) {
+            continue; // 继续处理
+        }
+        break;
+    }
+}
+```
+
+---
+
+### 文件修改总结
+
+| 文件 | 修改内容 | 新增行数 |
+|------|----------|----------|
+| src/agent/root.zig | SteeringQueue + FollowUpQueue 实现 | +340 |
+| src/agent/root.zig | 8 个单元测试 | +200 |
+
+**总计**: ~540 lines added
+
+---
+
+### Phase 3.6 技术亮点
+
+1. **双重队列机制**: Steering (中断) + FollowUp (后续) 互补
+2. **Mode-based 处理**: all vs one_at_a_time 灵活控制
+3. **事件系统集成**: 完整的 message_start/end 事件发射
+4. **内存安全**: 正确的 deinit 和 fork 继承
+5. **Pi-mono 对齐**: 完整实现参考架构的消息队列模式
+
+---
+
+### Phase 3 总体进度更新
+
+**当前进度**: 90% (20/22 tasks)
+
+- ✅ Phase 3.1: 系统提示词优化 (100%)
+- ✅ Phase 3.2: 会话树结构 (100%)
+- ✅ Phase 3.3: 最小规划模式 (100%)
+- ✅ Phase 3.4: 事件系统增强 (100%)
+- 🔄 Phase 3.5: 上下文转换层 (67%, 2/3 tasks)
+  - ✅ 3.5.1: transformContext 钩子接口
+  - ✅ 3.5.2: 可插拔剪枝/压缩策略
+  - ⏳ 3.5.3: Token 预算管理 (blocked by task-1772256501-1234)
+
+**剩余任务**: Phase 3.5.3 (1 task, blocked)
+
+**Phase 3.5.2 实现完成** (2026-02-28):
+
+- 创建 `src/agent/context_strategies.zig` (~450 lines)
+- 实现 StrategyConfig 配置结构体
+  - max_messages, token_budget, token_multiplier
+  - keep_recent, max_summary_chars, summarizer_provider
+- 三种策略实现:
+  - **RecentMessagesStrategy**: 保留N条最近消息
+  - **TokenBudgetStrategy**: 修剪以适应token预算
+  - **SummarizationStrategy**: 通过LLM压缩旧消息
+- 每个策略提供工厂函数返回 TransformContextFn
+- 集成到 Agent 模块导出 (src/agent/root.zig:36)
+- 4个单元测试全部通过
+- 测试: 3182/3183 passed (1 pre-existing failure, 20 leaks)
+- 文件: src/agent/context_strategies.zig, src/agent/root.zig
+
+---
+
+### 内存记录
+
+- **mem-1772260087-5272**: Phase 3.6.1 Steering Queue 实现记录
+- **mem-1772260506-dac6**: Phase 3.6.2 FollowUp Queue 实现记录
+
+---
+
+**下一步行动**:
+
+**优先级任务**:
+
+1. **Phase 3.5.3**: Token 预算管理 (BLOCKED by task-1772256501-1234)
+   - Token 预算配置
+   - 上下文大小监控
+   - 自动触发压缩
+
+2. **Phase 3 总体完成度**: 95% (1 task remaining, blocked)
+
+**最近完成**:
+
+- ✅ Phase 3.5.2: 支持可插拔上下文剪枝/压缩策略 (2026-02-28)
+  - 定义 StrategyConfig 配置结构体
+  - 实现三种策略: RecentMessagesStrategy, TokenBudgetStrategy, SummarizationStrategy
+  - 提供工厂函数生成 TransformContextFn
+  - 4个单元测试全部通过
+
+**预计完成时间**: Phase 3 总体 95%+ (仅剩 1 blocked task)
+

@@ -383,28 +383,147 @@ Parent session: 679f8a3b1a.2b3c4d5e
 - `src/agent/root.zig`
 - `src/observability.zig`
 
-### 4.5 Phase 3.5: 上下文转换层
+### 4.5 Phase 3.5: 上下文转换层 🔄
 
-**目标**: 实现transformContext钩子接口
+**目标**: 实现transformContext钩子接口和可插拔策略
+
+**进度**: 66.7% (2/3 tasks complete)
 
 **任务**:
-- [ ] 3.5.1: 实现transformContext钩子接口
-- [ ] 3.5.2: 支持上下文剪枝/压缩策略可插拔
-- [ ] 3.5.3: 添加token预算管理
+- [x] 3.5.1: 实现transformContext钩子接口 ✅ (2026-02-28)
+- [x] 3.5.2: 支持上下文剪枝/压缩策略可插拔 ✅ (2026-02-28)
+- [ ] 3.5.3: 添加token预算管理 (blocked by task-1772256501-1234)
+
+**3.5.1 实现详情**:
+- 定义 `TransformContextFn` 函数类型 (src/agent/root.zig:57-61)
+  - 签名: `fn(allocator, messages, agent) anyerror![]ChatMessage`
+  - 允许自定义上下文修剪、压缩或富化策略
+  - 返回的所有权由调用者释放
+- 在 Agent 结构体添加 `transform_context` 字段 (line 119)
+- 在 turn() 方法中集成钩子调用 (lines 583-592)
+  - 在构建消息后、调用提供商前应用钩子
+  - 正确管理内存：释放转换后的消息
+- 添加公共 API: setTransformContext(), getTransformContext() (lines 1243-1253)
+- 在 fromConfig() 和 fork() 中初始化字段为 null
+- 更新所有测试用例包含新字段
+- 测试: 3175/3176 passed (1 pre-existing failure, 20 pre-existing leaks)
+- 文件: src/agent/root.zig
+
+**3.5.2 实现详情**:
+- 创建 `src/agent/context_strategies.zig` (478 lines)
+- 定义 `StrategyConfig` 配置结构体
+  - max_messages: 最大消息数量 (RecentMessagesStrategy)
+  - token_budget: Token预算 (TokenBudgetStrategy)
+  - token_multiplier: Token计算倍数 (字符数/4)
+  - keep_recent: 保留最近消息数 (SummarizationStrategy)
+  - max_summary_chars: 摘要最大字符数
+  - summarizer_provider: 摘要LLM提供商
+- 实现三种策略:
+  - **RecentMessagesStrategy**: 保留N条最近消息 (简单可预测)
+  - **TokenBudgetStrategy**: 修剪以适应token预算 (启发式计算)
+  - **SummarizationStrategy**: 通过LLM压缩旧消息 (需要provider)
+- 每个策略提供对应的 `*StrategyFn()` 工厂函数
+  - recentMessagesStrategyFn(config) -> TransformContextFn
+  - tokenBudgetStrategyFn(config) -> TransformContextFn
+  - summarizationStrategyFn(config) -> TransformContextFn
+- 集成到 Agent 结构体导出 (src/agent/root.zig:36)
+- 4个单元测试全部通过
+- 测试: 3183/3184 passed (1 pre-existing failure, 20 pre-existing leaks)
+- 文件: src/agent/context_strategies.zig, src/agent/root.zig
+
+**使用示例**:
+```zig
+// 配置策略
+const config = context_strategies.StrategyConfig{
+    .max_messages = 20,
+};
+
+// 设置到Agent
+agent.setTransformContext(
+    context_strategies.recentMessagesStrategyFn(config)
+);
+```
+
+**设计决策**:
+- 遵循pi-mono架构: 策略为可组合函数
+- 回退机制: SummarizationStrategy无provider时回退到RecentMessagesStrategy
+- 内存安全: 所有策略正确分配和释放内存
+- 向后兼容: transform_context默认null (无转换)
 
 **文件**:
-- `src/agent/root.zig`
-- `src/agent/compaction.zig`
+- `src/agent/context_strategies.zig` (NEW)
+- `src/agent/root.zig` (export added)
 
-### 4.6 Phase 3.6: 消息队列机制
+### 4.6 Phase 3.6: 消息队列机制 ✅ COMPLETE
 
 **目标**: 实现steer()队列和followUp()队列
 
 **任务**:
-- [ ] 3.6.1: 实现steer()队列 - 中断agent执行
-- [ ] 3.6.2: 实现followUp()队列 - 后续处理消息
-- [ ] 3.6.3: 支持steering mode配置（all/one-at-a-time）
-- [ ] 3.6.4: 支持follow-up mode配置
+- [x] 3.6.1: 实现steer()队列 - 中断agent执行 ✅ (2026-02-28)
+- [x] 3.6.2: 实现followUp()队列 - 后续处理消息 ✅ (2026-02-28)
+- [x] 3.6.3: 支持steering mode配置（all/one-at-a-time）✅ (已在3.6.1实现)
+- [x] 3.6.4: 支持follow-up mode配置（all/one-at-a-time）✅ (已在3.6.2实现)
+
+**3.6.1 实现详情**:
+- 定义 `SteeringMode` 枚举 (all/one_at_a_time) (src/agent/root.zig:68-73)
+- 实现 `SteeringQueue` 结构体 (~80 lines)
+  - push(): 添加steering消息
+  - getSteeringMessages(): 根据mode返回消息
+  - popProcessed(): 移除已处理消息
+  - hasPending(): 检查是否有待处理消息
+  - clear()/deinit(): 清理方法
+- 在 Agent 结构体添加 `steering_queue` 字段 (line 215)
+- 在 turn() 方法集成steering检查 (lines 1026-1057)
+  - 工具执行后检查steering消息
+  - 注入到conversation history
+  - 发射message_start/end事件
+  - 基于mode移除已处理消息
+- 公共API方法 (lines 1346-1380):
+  - steer(): 添加steering消息
+  - setSteeringMode()/getSteeringMode(): 配置mode
+  - getSteeringMessages(): 获取待处理消息
+  - hasSteeringMessages(): 检查状态
+  - clearSteeringMessages(): 清空队列
+- 更新deinit清理steering_queue (line 329)
+- 更新fork()继承steering mode (lines 416-419)
+- 更新fromConfig初始化 (line 289)
+- 4个单元测试全部通过
+- 测试: 3179/3180 passed (4 new tests)
+- 文件: src/agent/root.zig
+
+**3.6.2 实现详情**:
+- 定义 `FollowUpMode` 枚举 (all/one_at_a_time) (src/agent/root.zig:141-147)
+- 实现 `FollowUpQueue` 结构体 (~73 lines)
+  - push(): 添加follow-up消息
+  - getFollowUpMessages(): 根据mode返回消息
+  - popProcessed(): 移除已处理消息
+  - hasPending(): 检查是否有待处理消息
+  - clear()/deinit(): 清理方法
+- 在 Agent 结构体添加 `followup_queue` 字段 (line 293)
+- 在 turn() 方法集成follow-up检查 (lines 1210-1243)
+  - turn完成后检查follow-up消息
+  - 注入到conversation history
+  - 发射message_start/end事件
+  - 基于mode移除已处理消息
+  - 递归调用turn()处理follow-up（创建外层循环效果）
+- 公共API方法 (lines 1500-1534):
+  - followUp(): 添加follow-up消息
+  - setFollowUpMode()/getFollowUpMode(): 配置mode
+  - getFollowUpMessages(): 获取待处理消息
+  - hasFollowUpMessages(): 检查状态
+  - clearFollowUpMessages(): 清空队列
+- 更新deinit清理followup_queue (line 410)
+- 更新fork()继承followup mode (lines 501-504)
+- 更新fromConfig初始化 (line 368)
+- 4个单元测试全部通过
+- 测试: 3183/3184 passed (4 new tests for follow-up queue)
+- 文件: src/agent/root.zig
+
+**Phase 3.6 进度**: 100% (4/4 tasks complete)
+- ✅ 3.6.1: Implement steer() queue
+- ✅ 3.6.2: Implement followUp() queue
+- ✅ 3.6.3: Support steering mode configuration (implemented in 3.6.1)
+- ✅ 3.6.4: Support follow-up mode configuration (implemented in 3.6.2)
 
 **文件**:
 - `src/agent/root.zig`

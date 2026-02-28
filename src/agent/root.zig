@@ -33,6 +33,7 @@ pub const messaging = @import("messaging.zig");
 pub const lifecycle = @import("lifecycle.zig");
 pub const state_machine = @import("state_machine.zig");
 pub const error_recovery = @import("error_recovery.zig");
+pub const context_strategies = @import("context_strategies.zig");
 const ParsedToolCall = dispatcher.ParsedToolCall;
 const ToolExecutionResult = dispatcher.ToolExecutionResult;
 
@@ -45,6 +46,172 @@ const DEFAULT_MAX_TOOL_ITERATIONS: u32 = 25;
 
 /// Maximum non-system messages before trimming.
 const DEFAULT_MAX_HISTORY: u32 = 50;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Context Transformation Hook (Phase 3.5)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Function signature for transforming context messages before LLM calls.
+/// Enables custom context pruning, compression, or enrichment strategies.
+/// The callback receives a slice of messages and returns an owned slice
+/// that will be freed by the caller using the provided allocator.
+pub const TransformContextFn = *const fn (
+    allocator: std.mem.Allocator,
+    messages: []const ChatMessage,
+    agent: *const Agent,
+) anyerror![]ChatMessage;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Message Queue Mechanism (Phase 3.6)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Steering mode: how to process multiple steering messages.
+pub const SteeringMode = enum {
+    /// Process all steering messages at once (default).
+    all,
+    /// Process one steering message per iteration.
+    one_at_a_time,
+};
+
+/// Queue for steering messages that interrupt agent execution during tool loops.
+/// Allows users to inject messages that redirect or halt agent behavior.
+/// Based on pi-mono's steering mechanism.
+pub const SteeringQueue = struct {
+    messages: std.ArrayListUnmanaged(ChatMessage) = .empty,
+    mode: SteeringMode = .all,
+
+    /// Push a steering message onto the queue.
+    pub fn push(queue: *SteeringQueue, allocator: std.mem.Allocator, msg: ChatMessage) !void {
+        try queue.messages.append(allocator, .{
+            .role = msg.role,
+            .content = try allocator.dupe(u8, msg.content),
+        });
+    }
+
+    /// Get steering messages based on current mode.
+    /// Returns a slice of messages to process (caller does NOT own the memory).
+    pub fn getSteeringMessages(queue: *const SteeringQueue) []ChatMessage {
+        return switch (queue.mode) {
+            .all => queue.messages.items,
+            .one_at_a_time => if (queue.messages.items.len > 0)
+                queue.messages.items[0..1]
+            else
+                &.{},
+        };
+    }
+
+    /// Remove processed steering messages based on current mode.
+    pub fn popProcessed(queue: *SteeringQueue, allocator: std.mem.Allocator) void {
+        switch (queue.mode) {
+            .all => {
+                // Free and clear all messages
+                for (queue.messages.items) |*msg| {
+                    allocator.free(msg.content);
+                }
+                queue.messages.clearAndFree(allocator);
+            },
+            .one_at_a_time => {
+                // Free and remove only the first message
+                if (queue.messages.items.len > 0) {
+                    allocator.free(queue.messages.items[0].content);
+                    _ = queue.messages.orderedRemove(0);
+                }
+            },
+        }
+    }
+
+    /// Check if there are any steering messages pending.
+    pub fn hasPending(self: *const SteeringQueue) bool {
+        return self.messages.items.len > 0;
+    }
+
+    /// Clear all steering messages.
+    pub fn clear(queue: *SteeringQueue, allocator: std.mem.Allocator) void {
+        for (queue.messages.items) |*msg| {
+            allocator.free(msg.content);
+        }
+        queue.messages.clearAndFree(allocator);
+    }
+
+    /// Cleanup - free all messages.
+    pub fn deinit(queue: *SteeringQueue, allocator: std.mem.Allocator) void {
+        queue.clear(allocator);
+    }
+};
+
+/// Follow-up mode: how to process multiple follow-up messages.
+pub const FollowUpMode = enum {
+    /// Process all follow-up messages at once (default).
+    all,
+    /// Process one follow-up message per iteration.
+    one_at_a_time,
+};
+
+/// Queue for follow-up messages that trigger post-processing after turn completion.
+/// Allows users to add tasks that should be processed after the agent finishes its current work.
+/// Based on pi-mono's follow-up mechanism.
+pub const FollowUpQueue = struct {
+    messages: std.ArrayListUnmanaged(ChatMessage) = .empty,
+    mode: FollowUpMode = .all,
+
+    /// Push a follow-up message onto the queue.
+    pub fn push(queue: *FollowUpQueue, allocator: std.mem.Allocator, msg: ChatMessage) !void {
+        try queue.messages.append(allocator, .{
+            .role = msg.role,
+            .content = try allocator.dupe(u8, msg.content),
+        });
+    }
+
+    /// Get follow-up messages based on current mode.
+    /// Returns a slice of messages to process (caller does NOT own the memory).
+    pub fn getFollowUpMessages(queue: *const FollowUpQueue) []ChatMessage {
+        return switch (queue.mode) {
+            .all => queue.messages.items,
+            .one_at_a_time => if (queue.messages.items.len > 0)
+                queue.messages.items[0..1]
+            else
+                &.{},
+        };
+    }
+
+    /// Remove processed follow-up messages based on current mode.
+    pub fn popProcessed(queue: *FollowUpQueue, allocator: std.mem.Allocator) void {
+        switch (queue.mode) {
+            .all => {
+                // Free and clear all messages
+                for (queue.messages.items) |*msg| {
+                    allocator.free(msg.content);
+                }
+                queue.messages.clearAndFree(allocator);
+            },
+            .one_at_a_time => {
+                // Free and remove only the first message
+                if (queue.messages.items.len > 0) {
+                    allocator.free(queue.messages.items[0].content);
+                    _ = queue.messages.orderedRemove(0);
+                }
+            },
+        }
+    }
+
+    /// Check if there are any follow-up messages pending.
+    pub fn hasPending(self: *const FollowUpQueue) bool {
+        return self.messages.items.len > 0;
+    }
+
+    /// Clear all follow-up messages.
+    pub fn clear(queue: *FollowUpQueue, allocator: std.mem.Allocator) void {
+        for (queue.messages.items) |*msg| {
+            allocator.free(msg.content);
+        }
+        queue.messages.clearAndFree(allocator);
+    }
+
+    /// Cleanup - free all messages.
+    pub fn deinit(queue: *FollowUpQueue, allocator: std.mem.Allocator) void {
+        queue.clear(allocator);
+    }
+};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Agent
@@ -113,6 +280,18 @@ pub const Agent = struct {
 
     /// Agent start timestamp for agent_end event duration calculation.
     start_timestamp_ms: i64 = 0,
+
+    /// Optional hook to transform context messages before sending to LLM (Phase 3.5).
+    /// Allows custom context pruning, compression, or enrichment strategies.
+    transform_context: ?TransformContextFn = null,
+
+    /// Steering queue for interrupting agent execution during tool loops (Phase 3.6).
+    /// Allows users to inject messages that redirect or halt agent behavior.
+    steering_queue: SteeringQueue = .{},
+
+    /// Follow-up queue for post-processing messages after turn completion (Phase 3.6).
+    /// Allows users to add tasks that should be processed after the agent finishes its current work.
+    followup_queue: FollowUpQueue = .{},
 
     /// An owned copy of a ChatMessage, where content is heap-allocated.
     pub const OwnedMessage = struct {
@@ -185,6 +364,9 @@ pub const Agent = struct {
             .compaction_keep_recent = cfg.agent.compaction_keep_recent,
             .compaction_max_summary_chars = cfg.agent.compaction_max_summary_chars,
             .compaction_max_source_chars = cfg.agent.compaction_max_source_chars,
+            .transform_context = null,
+            .steering_queue = .{},
+            .followup_queue = .{}, // Phase 3.6: Initialize with default mode (all)
             .history = .empty,
             .total_tokens = 0,
             .has_system_prompt = false,
@@ -224,6 +406,10 @@ pub const Agent = struct {
         }
         self.history.deinit(self.allocator);
         self.allocator.free(self.tool_specs);
+        // Cleanup steering queue (Phase 3.6)
+        self.steering_queue.deinit(self.allocator);
+        // Cleanup follow-up queue (Phase 3.6)
+        self.followup_queue.deinit(self.allocator);
         // Free session IDs if owned
         if (self.session_id) |sid| self.allocator.free(sid);
         if (self.parent_session_id) |psid| self.allocator.free(psid);
@@ -297,6 +483,7 @@ pub const Agent = struct {
                 error_recovery.ErrorRecovery.init(self.allocator, er.config)
             else
                 null,
+            .transform_context = self.transform_context,
             .history = .empty,
             .total_tokens = self.total_tokens,
             .has_system_prompt = self.has_system_prompt,
@@ -309,6 +496,14 @@ pub const Agent = struct {
                 null,
             .event_emitter = EventEmitter.init(self.allocator),
             .start_timestamp_ms = std.time.milliTimestamp(),
+            .steering_queue = .{
+                .messages = .empty,
+                .mode = self.steering_queue.mode,
+            },
+            .followup_queue = .{
+                .messages = .empty,
+                .mode = self.followup_queue.mode,
+            },
         };
 
         // Copy history from parent to forked agent
@@ -560,6 +755,17 @@ pub const Agent = struct {
                 break :blk m;
             };
 
+            // Phase 3.5: Track if we need to free transformed messages
+            var need_free_transformed = false;
+            var transformed_messages: []ChatMessage = &.{};
+
+            // Phase 3.5: Apply transform_context hook if registered
+            if (self.transform_context) |hook| {
+                transformed_messages = try hook(self.allocator, messages, self);
+                messages = transformed_messages;
+                need_free_transformed = true;
+            }
+
             const timer_start = std.time.milliTimestamp();
             const is_streaming = self.stream_callback != null and self.provider.supportsStreaming();
 
@@ -689,6 +895,15 @@ pub const Agent = struct {
                 .error_message = null,
             } };
             self.observer.recordEvent(&resp_event);
+
+            // Phase 3.5: Free transformed messages after provider call
+            if (need_free_transformed) {
+                for (transformed_messages) |*msg| {
+                    if (msg.content.len > 0) self.allocator.free(msg.content);
+                }
+                self.allocator.free(transformed_messages);
+                need_free_transformed = false;
+            }
 
             // Track tokens
             self.total_tokens += response.usage.total_tokens;
@@ -899,6 +1114,39 @@ pub const Agent = struct {
                 .content = try self.allocator.dupe(u8, with_reflection),
             });
 
+            // Phase 3.6: Check for steering messages after tool execution
+            // This allows users to interrupt agent execution during tool loops
+            if (self.steering_queue.hasPending()) {
+                const steering_msgs = self.steering_queue.getSteeringMessages();
+
+                // Inject steering messages into conversation
+                for (steering_msgs) |steer_msg| {
+                    // Emit message_start event for steering message
+                    const steer_observability_msg = observability.AgentMessage{
+                        .role = @tagName(steer_msg.role),
+                        .content = steer_msg.content,
+                    };
+                    const steer_msg_start = ObserverEvent{ .message_start = .{ .message = steer_observability_msg } };
+                    self.event_emitter.emit(&steer_msg_start);
+
+                    // Add steering message to history
+                    try self.history.append(self.allocator, .{
+                        .role = steer_msg.role,
+                        .content = try self.allocator.dupe(u8, steer_msg.content),
+                    });
+
+                    // Emit message_end event
+                    const steer_msg_end = ObserverEvent{ .message_end = .{ .message = steer_observability_msg } };
+                    self.event_emitter.emit(&steer_msg_end);
+                }
+
+                // Remove processed steering messages based on mode
+                self.steering_queue.popProcessed(self.allocator);
+
+                // Continue the turn loop to process steering messages
+                // The LLM will see the steering messages and respond accordingly
+            }
+
             self.trimHistory();
 
             // Free provider response fields now that all borrows are consumed.
@@ -966,6 +1214,41 @@ pub const Agent = struct {
 
         const complete_event = ObserverEvent{ .turn_complete = {} };
         self.observer.recordEvent(&complete_event);
+
+        // Phase 3.6: Check for follow-up messages after turn completion
+        // This allows users to add post-processing tasks that should be handled
+        // after the agent completes its current work
+        if (self.followup_queue.hasPending()) {
+            const followup_msgs = self.followup_queue.getFollowUpMessages();
+
+            // Inject follow-up messages into conversation
+            for (followup_msgs) |followup_msg| {
+                // Emit message_start event for follow-up message
+                const followup_observability_msg = observability.AgentMessage{
+                    .role = @tagName(followup_msg.role),
+                    .content = followup_msg.content,
+                };
+                const followup_msg_start = ObserverEvent{ .message_start = .{ .message = followup_observability_msg } };
+                self.event_emitter.emit(&followup_msg_start);
+
+                // Add follow-up message to history
+                try self.history.append(self.allocator, .{
+                    .role = followup_msg.role,
+                    .content = try self.allocator.dupe(u8, followup_msg.content),
+                });
+
+                // Emit message_end event
+                const followup_msg_end = ObserverEvent{ .message_end = .{ .message = followup_observability_msg } };
+                self.event_emitter.emit(&followup_msg_end);
+            }
+
+            // Remove processed follow-up messages based on mode
+            self.followup_queue.popProcessed(self.allocator);
+
+            // RECURSIVELY call turn() again to process follow-up messages
+            // This creates the outer loop effect for follow-up processing
+            return self.turn(user_message);
+        }
 
         return prefixed;
     }
@@ -1198,6 +1481,100 @@ pub const Agent = struct {
     pub fn getSubscriberCount(self: *Agent) usize {
         return self.event_emitter.getSubscriberCount();
     }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Context Transformation API (Phase 3.5.1)
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /// Set a context transformation hook.
+    /// The hook will be called before each LLM request to transform messages.
+    /// Use null to remove an existing hook.
+    pub fn setTransformContext(self: *Agent, hook: ?TransformContextFn) void {
+        self.transform_context = hook;
+    }
+
+    /// Get the current context transformation hook (if any).
+    pub fn getTransformContext(self: *const Agent) ?TransformContextFn {
+        return self.transform_context;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Steering Queue API (Phase 3.6.1)
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /// Push a steering message onto the queue to interrupt agent execution.
+    /// Steering messages are injected during tool execution loops to redirect or halt behavior.
+    /// Example: "Stop what you're doing and focus on X" or "Cancel the current task"
+    pub fn steer(self: *Agent, message: []const u8) !void {
+        try self.steering_queue.push(self.allocator, .{
+            .role = .user,
+            .content = message,
+        });
+    }
+
+    /// Set the steering mode (all vs one-at-a-time).
+    pub fn setSteeringMode(self: *Agent, mode: SteeringMode) void {
+        self.steering_queue.mode = mode;
+    }
+
+    /// Get the current steering mode.
+    pub fn getSteeringMode(self: *const Agent) SteeringMode {
+        return self.steering_queue.mode;
+    }
+
+    /// Get pending steering messages (does not consume them).
+    /// Returns a slice of messages that will be processed on the next iteration.
+    pub fn getSteeringMessages(self: *const Agent) []ChatMessage {
+        return self.steering_queue.getSteeringMessages();
+    }
+
+    /// Check if there are pending steering messages.
+    pub fn hasSteeringMessages(self: *const Agent) bool {
+        return self.steering_queue.hasPending();
+    }
+
+    /// Clear all steering messages.
+    pub fn clearSteeringMessages(self: *Agent) void {
+        self.steering_queue.clear(self.allocator);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /// Push a follow-up message onto the queue for post-processing after turn completion.
+    /// Follow-up messages are processed after the agent completes its current turn.
+    /// Example: "After you're done, also check for security vulnerabilities"
+    pub fn followUp(self: *Agent, message: []const u8) !void {
+        try self.followup_queue.push(self.allocator, .{
+            .role = .user,
+            .content = message,
+        });
+    }
+
+    /// Set the follow-up mode (all vs one-at-a-time).
+    pub fn setFollowUpMode(self: *Agent, mode: FollowUpMode) void {
+        self.followup_queue.mode = mode;
+    }
+
+    /// Get the current follow-up mode.
+    pub fn getFollowUpMode(self: *const Agent) FollowUpMode {
+        return self.followup_queue.mode;
+    }
+
+    /// Get pending follow-up messages (does not consume them).
+    /// Returns a slice of messages that will be processed on the next iteration.
+    pub fn getFollowUpMessages(self: *const Agent) []ChatMessage {
+        return self.followup_queue.getFollowUpMessages();
+    }
+
+    /// Check if there are pending follow-up messages.
+    pub fn hasFollowUpMessages(self: *const Agent) bool {
+        return self.followup_queue.hasPending();
+    }
+
+    /// Clear all follow-up messages.
+    pub fn clearFollowUpMessages(self: *Agent) void {
+        self.followup_queue.clear(self.allocator);
+    }
 };
 
 pub const cli = @import("cli.zig");
@@ -1246,6 +1623,7 @@ test "Agent trim history preserves system prompt" {
         .max_tool_iterations = 10,
         .max_history_messages = 5,
         .auto_save = false,
+        .transform_context = null,
         .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
@@ -1301,6 +1679,7 @@ test "Agent clear history" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .transform_context = null,
         .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
@@ -1421,6 +1800,7 @@ test "Agent initial state" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .transform_context = null,
         .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
@@ -1449,6 +1829,7 @@ test "Agent tokens tracking" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .transform_context = null,
         .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
@@ -1478,6 +1859,7 @@ test "Agent trimHistory no-op when under limit" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .transform_context = null,
         .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
@@ -1514,6 +1896,7 @@ test "Agent trimHistory without system prompt" {
         .max_tool_iterations = 10,
         .max_history_messages = 3,
         .auto_save = false,
+        .transform_context = null,
         .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
@@ -1550,6 +1933,7 @@ test "Agent clearHistory resets all state" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .transform_context = null,
         .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
@@ -1595,6 +1979,7 @@ test "Agent buildMessageSlice" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .transform_context = null,
         .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
@@ -1645,6 +2030,7 @@ test "Agent trimHistory keeps most recent messages" {
         .max_tool_iterations = 10,
         .max_history_messages = 3,
         .auto_save = false,
+        .transform_context = null,
         .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
@@ -1689,6 +2075,7 @@ test "Agent clearHistory then add messages" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .transform_context = null,
         .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
@@ -1727,6 +2114,7 @@ fn makeTestAgent(allocator: std.mem.Allocator) !Agent {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .transform_context = null,
         .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
@@ -1852,6 +2240,7 @@ test "Agent streaming fields default to null" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .transform_context = null,
         .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
@@ -1911,6 +2300,7 @@ test "Agent streaming fields can be set" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .transform_context = null,
         .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
@@ -1927,4 +2317,303 @@ test "Agent streaming fields can be set" {
 
     try std.testing.expect(agent.stream_callback != null);
     try std.testing.expect(agent.stream_ctx != null);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Phase 3.6.1: Steering Queue Tests
+// ═══════════════════════════════════════════════════════════════════════════
+
+test "Steering queue push and retrieval" {
+    const allocator = std.testing.allocator;
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = undefined,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 10,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .transform_context = null,
+        .event_emitter = EventEmitter.init(allocator),
+        .steering_queue = .{},
+        .followup_queue = .{},
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+    defer agent.deinit();
+
+    // Test steering message push
+    try agent.steer("Stop and focus on X");
+
+    // Verify message is queued
+    try std.testing.expect(agent.hasSteeringMessages());
+    try std.testing.expectEqual(@as(usize, 1), agent.getSteeringMessages().len);
+    try std.testing.expectEqualStrings("Stop and focus on X", agent.getSteeringMessages()[0].content);
+}
+
+test "Steering queue mode all" {
+    const allocator = std.testing.allocator;
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = undefined,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 10,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .transform_context = null,
+        .event_emitter = EventEmitter.init(allocator),
+        .steering_queue = .{ .mode = .all },
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+    defer agent.deinit();
+
+    // Add multiple steering messages
+    try agent.steer("Message 1");
+    try agent.steer("Message 2");
+    try agent.steer("Message 3");
+
+    // In 'all' mode, all messages should be returned
+    try std.testing.expectEqual(@as(usize, 3), agent.getSteeringMessages().len);
+
+    // Clear should remove all
+    agent.clearSteeringMessages();
+    try std.testing.expect(!agent.hasSteeringMessages());
+}
+
+test "Steering queue mode one_at_a_time" {
+    const allocator = std.testing.allocator;
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = undefined,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 10,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .transform_context = null,
+        .event_emitter = EventEmitter.init(allocator),
+        .steering_queue = .{ .mode = .one_at_a_time },
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+    defer agent.deinit();
+
+    // Add multiple steering messages
+    try agent.steer("Message 1");
+    try agent.steer("Message 2");
+    try agent.steer("Message 3");
+
+    // In 'one_at_a_time' mode, only one message should be returned
+    try std.testing.expectEqual(@as(usize, 1), agent.getSteeringMessages().len);
+
+    // Pop processed and verify only first was removed
+    agent.steering_queue.popProcessed(allocator);
+    try std.testing.expectEqual(@as(usize, 2), agent.steering_queue.messages.items.len);
+}
+
+test "Steering mode getter/setter" {
+    const allocator = std.testing.allocator;
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = undefined,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 10,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .transform_context = null,
+        .event_emitter = EventEmitter.init(allocator),
+        .steering_queue = .{},
+        .followup_queue = .{},
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+    defer agent.deinit();
+
+    // Default mode should be 'all'
+    try std.testing.expectEqual(SteeringMode.all, agent.getSteeringMode());
+
+    // Change mode
+    agent.setSteeringMode(.one_at_a_time);
+    try std.testing.expectEqual(SteeringMode.one_at_a_time, agent.getSteeringMode());
+}
+
+test "Follow-up queue basic operations" {
+    const allocator = std.testing.allocator;
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = undefined,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 10,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .transform_context = null,
+        .event_emitter = EventEmitter.init(allocator),
+        .steering_queue = .{},
+        .followup_queue = .{},
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+    defer agent.deinit();
+
+    // Add follow-up message
+    try agent.followUp("Follow-up task 1");
+
+    // Verify message is pending
+    try std.testing.expect(agent.hasFollowUpMessages());
+
+    // Get messages
+    const msgs = agent.getFollowUpMessages();
+    try std.testing.expectEqual(@as(usize, 1), msgs.len);
+    try std.testing.expectEqualStrings("Follow-up task 1", msgs[0].content);
+}
+
+test "Follow-up queue mode all" {
+    const allocator = std.testing.allocator;
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = undefined,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 10,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .transform_context = null,
+        .event_emitter = EventEmitter.init(allocator),
+        .steering_queue = .{},
+        .followup_queue = .{ .mode = .all },
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+    defer agent.deinit();
+
+    // Add multiple follow-up messages
+    try agent.followUp("Task 1");
+    try agent.followUp("Task 2");
+    try agent.followUp("Task 3");
+
+    // In 'all' mode, all messages should be returned
+    try std.testing.expectEqual(@as(usize, 3), agent.getFollowUpMessages().len);
+
+    // Clear should remove all
+    agent.clearFollowUpMessages();
+    try std.testing.expect(!agent.hasFollowUpMessages());
+}
+
+test "Follow-up queue mode one_at_a_time" {
+    const allocator = std.testing.allocator;
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = undefined,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 10,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .transform_context = null,
+        .event_emitter = EventEmitter.init(allocator),
+        .steering_queue = .{},
+        .followup_queue = .{ .mode = .one_at_a_time },
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+    defer agent.deinit();
+
+    // Add multiple follow-up messages
+    try agent.followUp("Task 1");
+    try agent.followUp("Task 2");
+    try agent.followUp("Task 3");
+
+    // In 'one_at_a_time' mode, only one message should be returned
+    try std.testing.expectEqual(@as(usize, 1), agent.getFollowUpMessages().len);
+
+    // Pop processed and verify only first was removed
+    agent.followup_queue.popProcessed(allocator);
+    try std.testing.expectEqual(@as(usize, 2), agent.followup_queue.messages.items.len);
+}
+
+test "Follow-up mode getter/setter" {
+    const allocator = std.testing.allocator;
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = undefined,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 10,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .transform_context = null,
+        .event_emitter = EventEmitter.init(allocator),
+        .steering_queue = .{},
+        .followup_queue = .{},
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+    defer agent.deinit();
+
+    // Default mode should be 'all'
+    try std.testing.expectEqual(FollowUpMode.all, agent.getFollowUpMode());
+
+    // Change mode
+    agent.setFollowUpMode(.one_at_a_time);
+    try std.testing.expectEqual(FollowUpMode.one_at_a_time, agent.getFollowUpMode());
 }
