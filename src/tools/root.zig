@@ -727,54 +727,62 @@ test "all tools includes extras when enabled" {
     });
     defer {
         // Free all heap-allocated tool structs (mix of types)
-        // Order: shell, file_read, file_write, file_edit, git, image_info,
+        // Order: shell, file_read, file_write, file_edit, plan_write, git, image_info,
         //        memory_store, memory_recall, memory_forget, delegate, schedule,
-        //        http_request, browser
+        //        spawn, http_request, browser, location, device_location
         std.testing.allocator.destroy(@as(*shell.ShellTool, @ptrCast(@alignCast(tools[0].ptr))));
         std.testing.allocator.destroy(@as(*file_read.FileReadTool, @ptrCast(@alignCast(tools[1].ptr))));
         std.testing.allocator.destroy(@as(*file_write.FileWriteTool, @ptrCast(@alignCast(tools[2].ptr))));
         std.testing.allocator.destroy(@as(*file_edit.FileEditTool, @ptrCast(@alignCast(tools[3].ptr))));
-        std.testing.allocator.destroy(@as(*git.GitTool, @ptrCast(@alignCast(tools[4].ptr))));
-        std.testing.allocator.destroy(@as(*image.ImageInfoTool, @ptrCast(@alignCast(tools[5].ptr))));
-        std.testing.allocator.destroy(@as(*memory_store.MemoryStoreTool, @ptrCast(@alignCast(tools[6].ptr))));
-        std.testing.allocator.destroy(@as(*memory_recall.MemoryRecallTool, @ptrCast(@alignCast(tools[7].ptr))));
-        std.testing.allocator.destroy(@as(*memory_forget.MemoryForgetTool, @ptrCast(@alignCast(tools[8].ptr))));
-        std.testing.allocator.destroy(@as(*delegate.DelegateTool, @ptrCast(@alignCast(tools[9].ptr))));
-        std.testing.allocator.destroy(@as(*schedule.ScheduleTool, @ptrCast(@alignCast(tools[10].ptr))));
-        std.testing.allocator.destroy(@as(*spawn.SpawnTool, @ptrCast(@alignCast(tools[11].ptr))));
-        std.testing.allocator.destroy(@as(*http_request.HttpRequestTool, @ptrCast(@alignCast(tools[12].ptr))));
-        std.testing.allocator.destroy(@as(*browser.BrowserTool, @ptrCast(@alignCast(tools[13].ptr))));
+        std.testing.allocator.destroy(@as(*plan_write.PlanWriterTool, @ptrCast(@alignCast(tools[4].ptr))));
+        std.testing.allocator.destroy(@as(*git.GitTool, @ptrCast(@alignCast(tools[5].ptr))));
+        std.testing.allocator.destroy(@as(*image.ImageInfoTool, @ptrCast(@alignCast(tools[6].ptr))));
+        std.testing.allocator.destroy(@as(*memory_store.MemoryStoreTool, @ptrCast(@alignCast(tools[7].ptr))));
+        std.testing.allocator.destroy(@as(*memory_recall.MemoryRecallTool, @ptrCast(@alignCast(tools[8].ptr))));
+        std.testing.allocator.destroy(@as(*memory_forget.MemoryForgetTool, @ptrCast(@alignCast(tools[9].ptr))));
+        std.testing.allocator.destroy(@as(*delegate.DelegateTool, @ptrCast(@alignCast(tools[10].ptr))));
+        std.testing.allocator.destroy(@as(*schedule.ScheduleTool, @ptrCast(@alignCast(tools[11].ptr))));
+        std.testing.allocator.destroy(@as(*spawn.SpawnTool, @ptrCast(@alignCast(tools[12].ptr))));
+        std.testing.allocator.destroy(@as(*http_request.HttpRequestTool, @ptrCast(@alignCast(tools[13].ptr))));
+        std.testing.allocator.destroy(@as(*browser.BrowserTool, @ptrCast(@alignCast(tools[14].ptr))));
+        std.testing.allocator.destroy(@as(*location.LocationTool, @ptrCast(@alignCast(tools[15].ptr))));
+        std.testing.allocator.destroy(@as(*location.DeviceLocationTool, @ptrCast(@alignCast(tools[16].ptr))));
         std.testing.allocator.free(tools);
     }
-    // shell + file_read + file_write + file_edit + git + image_info
+    // shell + file_read + file_write + file_edit + plan_write + git + image_info
     // + memory_store + memory_recall + memory_forget + delegate + schedule
-    // + spawn + http_request + browser = 14
-    try std.testing.expectEqual(@as(usize, 14), tools.len);
+    // + spawn + http_request + browser + location + device_location = 17
+    try std.testing.expectEqual(@as(usize, 17), tools.len);
 }
 
 test "all tools excludes extras when disabled" {
     const tools = try allTools(std.testing.allocator, "/tmp/yc_test", .{});
     defer {
         // Free all heap-allocated tool structs
-        // Order: shell, file_read, file_write, file_edit, git, image_info,
-        //        memory_store, memory_recall, memory_forget, delegate, schedule
+        // Order: shell, file_read, file_write, file_edit, plan_write, git, image_info,
+        //        memory_store, memory_recall, memory_forget, delegate, schedule, spawn,
+        //        location, device_location
         std.testing.allocator.destroy(@as(*shell.ShellTool, @ptrCast(@alignCast(tools[0].ptr))));
         std.testing.allocator.destroy(@as(*file_read.FileReadTool, @ptrCast(@alignCast(tools[1].ptr))));
         std.testing.allocator.destroy(@as(*file_write.FileWriteTool, @ptrCast(@alignCast(tools[2].ptr))));
         std.testing.allocator.destroy(@as(*file_edit.FileEditTool, @ptrCast(@alignCast(tools[3].ptr))));
-        std.testing.allocator.destroy(@as(*git.GitTool, @ptrCast(@alignCast(tools[4].ptr))));
-        std.testing.allocator.destroy(@as(*image.ImageInfoTool, @ptrCast(@alignCast(tools[5].ptr))));
-        std.testing.allocator.destroy(@as(*memory_store.MemoryStoreTool, @ptrCast(@alignCast(tools[6].ptr))));
-        std.testing.allocator.destroy(@as(*memory_recall.MemoryRecallTool, @ptrCast(@alignCast(tools[7].ptr))));
-        std.testing.allocator.destroy(@as(*memory_forget.MemoryForgetTool, @ptrCast(@alignCast(tools[8].ptr))));
-        std.testing.allocator.destroy(@as(*delegate.DelegateTool, @ptrCast(@alignCast(tools[9].ptr))));
-        std.testing.allocator.destroy(@as(*schedule.ScheduleTool, @ptrCast(@alignCast(tools[10].ptr))));
-        std.testing.allocator.destroy(@as(*spawn.SpawnTool, @ptrCast(@alignCast(tools[11].ptr))));
+        std.testing.allocator.destroy(@as(*plan_write.PlanWriterTool, @ptrCast(@alignCast(tools[4].ptr))));
+        std.testing.allocator.destroy(@as(*git.GitTool, @ptrCast(@alignCast(tools[5].ptr))));
+        std.testing.allocator.destroy(@as(*image.ImageInfoTool, @ptrCast(@alignCast(tools[6].ptr))));
+        std.testing.allocator.destroy(@as(*memory_store.MemoryStoreTool, @ptrCast(@alignCast(tools[7].ptr))));
+        std.testing.allocator.destroy(@as(*memory_recall.MemoryRecallTool, @ptrCast(@alignCast(tools[8].ptr))));
+        std.testing.allocator.destroy(@as(*memory_forget.MemoryForgetTool, @ptrCast(@alignCast(tools[9].ptr))));
+        std.testing.allocator.destroy(@as(*delegate.DelegateTool, @ptrCast(@alignCast(tools[10].ptr))));
+        std.testing.allocator.destroy(@as(*schedule.ScheduleTool, @ptrCast(@alignCast(tools[11].ptr))));
+        std.testing.allocator.destroy(@as(*spawn.SpawnTool, @ptrCast(@alignCast(tools[12].ptr))));
+        std.testing.allocator.destroy(@as(*location.LocationTool, @ptrCast(@alignCast(tools[13].ptr))));
+        std.testing.allocator.destroy(@as(*location.DeviceLocationTool, @ptrCast(@alignCast(tools[14].ptr))));
         std.testing.allocator.free(tools);
     }
-    // shell + file_read + file_write + file_edit + git + image_info
-    // + memory_store + memory_recall + memory_forget + delegate + schedule + spawn = 12
-    try std.testing.expectEqual(@as(usize, 12), tools.len);
+    // shell + file_read + file_write + file_edit + plan_write + git + image_info
+    // + memory_store + memory_recall + memory_forget + delegate + schedule + spawn
+    // + location + device_location = 15
+    try std.testing.expectEqual(@as(usize, 15), tools.len);
 }
 
 test {

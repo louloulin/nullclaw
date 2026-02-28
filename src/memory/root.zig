@@ -418,9 +418,9 @@ test "selectable backends lucid is sqlite based" {
 }
 
 test "selectable backends none has no auto save" {
-    try std.testing.expect(!selectable_backends[3].auto_save_default);
-    try std.testing.expect(!selectable_backends[3].sqlite_based);
-    try std.testing.expect(!selectable_backends[3].uses_sqlite_hygiene);
+    try std.testing.expect(!selectable_backends[4].auto_save_default);
+    try std.testing.expect(!selectable_backends[4].sqlite_based);
+    try std.testing.expect(!selectable_backends[4].uses_sqlite_hygiene);
 }
 
 test "Memory convenience store accepts session_id" {
