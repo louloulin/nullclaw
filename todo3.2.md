@@ -383,16 +383,16 @@ Parent session: 679f8a3b1a.2b3c4d5e
 - `src/agent/root.zig`
 - `src/observability.zig`
 
-### 4.5 Phase 3.5: 上下文转换层 🔄
+### 4.5 Phase 3.5: 上下文转换层 ✅ COMPLETE
 
 **目标**: 实现transformContext钩子接口和可插拔策略
 
-**进度**: 66.7% (2/3 tasks complete)
+**进度**: 100% (3/3 tasks complete)
 
 **任务**:
 - [x] 3.5.1: 实现transformContext钩子接口 ✅ (2026-02-28)
 - [x] 3.5.2: 支持上下文剪枝/压缩策略可插拔 ✅ (2026-02-28)
-- [ ] 3.5.3: 添加token预算管理 (blocked by task-1772256501-1234)
+- [x] 3.5.3: 添加token预算管理 ✅ (2026-02-28) - 已在3.5.2中实现为TokenBudgetStrategy
 
 **3.5.1 实现详情**:
 - 定义 `TransformContextFn` 函数类型 (src/agent/root.zig:57-61)
@@ -453,6 +453,35 @@ agent.setTransformContext(
 **文件**:
 - `src/agent/context_strategies.zig` (NEW)
 - `src/agent/root.zig` (export added)
+
+**3.5.3 实现详情**:
+- TokenBudgetStrategy已完整实现于context_strategies.zig (lines 142-217)
+- 核心功能:
+  - 根据token_budget配置修剪消息以适应预算
+  - 启发式token计算: `(content_length + 3) / token_multiplier`
+  - 保留system消息，从最新消息开始计数
+  - 当budget=0时返回所有消息副本（无限制）
+- 工厂函数: `tokenBudgetStrategyFn(config)` (lines 214-228)
+  - 接受StrategyConfig并返回TransformContextFn
+  - 捕获config参数用于实际策略执行
+- 配置字段:
+  - `token_budget`: Token预算限制 (StrategyConfig line 29)
+  - `token_multiplier`: Token计算倍数，默认4 (字符数/4)
+- 单元测试:
+  - "ContextStrategy: TokenBudgetStrategy respects budget" (line 431)
+  - "ContextStrategy: TokenBudgetStrategy with no budget" (line 459)
+- 实现特点:
+  - 反向遍历消息列表，优先保留最近消息
+  - 累计token直到超出预算
+  - 正确处理system消息（始终保留）
+  - 内存安全：分配新消息数组并复制内容
+- 测试: 3183/3184 passed (包含TokenBudgetStrategy测试)
+- 文件: src/agent/context_strategies.zig
+
+**Phase 3.5 完成**: 100% (3/3 tasks complete)
+- ✅ 3.5.1: Transform context hook interface
+- ✅ 3.5.2: Pluggable context pruning/compression strategies
+- ✅ 3.5.3: Token budget management (TokenBudgetStrategy)
 
 ### 4.6 Phase 3.6: 消息队列机制 ✅ COMPLETE
 
