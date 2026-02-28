@@ -52,6 +52,7 @@ pub const known_providers = [_]ProviderInfo{
     .{ .key = "openrouter", .label = "OpenRouter (multi-provider, recommended)", .default_model = "anthropic/claude-sonnet-4.5", .env_var = "OPENROUTER_API_KEY" },
     .{ .key = "anthropic", .label = "Anthropic (Claude direct)", .default_model = "claude-sonnet-4-20250514", .env_var = "ANTHROPIC_API_KEY" },
     .{ .key = "openai", .label = "OpenAI (GPT direct)", .default_model = "gpt-5.2", .env_var = "OPENAI_API_KEY" },
+    .{ .key = "zhipu", .label = "Zhipu AI (GLM, 智谱)", .default_model = "glm-4-plus", .env_var = "ZHIPU_API_KEY" },
     .{ .key = "gemini", .label = "Google Gemini", .default_model = "gemini-2.5-pro", .env_var = "GEMINI_API_KEY" },
     .{ .key = "deepseek", .label = "DeepSeek", .default_model = "deepseek-chat", .env_var = "DEEPSEEK_API_KEY" },
     .{ .key = "groq", .label = "Groq (fast inference)", .default_model = "llama-3.3-70b-versatile", .env_var = "GROQ_API_KEY" },
@@ -63,6 +64,8 @@ pub fn canonicalProviderName(name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "grok")) return "xai";
     if (std.mem.eql(u8, name, "together")) return "together-ai";
     if (std.mem.eql(u8, name, "google") or std.mem.eql(u8, name, "google-gemini")) return "gemini";
+    // Zhipu AI aliases
+    if (std.mem.eql(u8, name, "glm") or std.mem.eql(u8, name, "z.ai") or std.mem.eql(u8, name, "zai")) return "zhipu";
     return name;
 }
 
@@ -101,6 +104,7 @@ pub fn fallbackModelsForProvider(provider: []const u8) []const []const u8 {
     if (std.mem.eql(u8, canonical, "anthropic")) return &anthropic_fallback;
     if (std.mem.eql(u8, canonical, "gemini")) return &gemini_fallback;
     if (std.mem.eql(u8, canonical, "deepseek")) return &deepseek_fallback;
+    if (std.mem.eql(u8, canonical, "zhipu")) return &zhipu_fallback;
     if (std.mem.eql(u8, canonical, "ollama")) return &ollama_fallback;
     return &anthropic_fallback;
 }
@@ -139,6 +143,17 @@ const gemini_fallback = [_][]const u8{
 const deepseek_fallback = [_][]const u8{
     "deepseek-chat",
     "deepseek-reasoner",
+};
+const zhipu_fallback = [_][]const u8{
+    "glm-4-plus",
+    "glm-4-plus-flash",
+    "glm-4-plus-air",
+    "glm-4-0520",
+    "glm-4-air",
+    "glm-4-flash",
+    "glm-4-flashx",
+    "glm-4-long",
+    "glm-3-turbo",
 };
 const ollama_fallback = [_][]const u8{
     "llama3.2",
@@ -196,6 +211,7 @@ pub fn fetchModelsFromApi(allocator: std.mem.Allocator, provider: []const u8, ap
     if (std.mem.eql(u8, canonical, "anthropic") or
         std.mem.eql(u8, canonical, "gemini") or
         std.mem.eql(u8, canonical, "deepseek") or
+        std.mem.eql(u8, canonical, "zhipu") or
         std.mem.eql(u8, canonical, "ollama"))
     {
         const fallback = fallbackModelsForProvider(canonical);
@@ -1526,7 +1542,7 @@ test "catalog_providers names are unique" {
 test "wizard promptChoice returns default for out-of-range" {
     // This tests the logic without actual I/O by validating the
     // boundary: max providers is known_providers.len
-    try std.testing.expect(known_providers.len == 7);
+    try std.testing.expect(known_providers.len == 8);
     // The wizard would clamp to default (0) for out of range input
 }
 
@@ -1943,4 +1959,64 @@ test "parseModelIds respects data ordering" {
     try std.testing.expectEqualStrings("z-model", models[0]);
     try std.testing.expectEqualStrings("a-model", models[1]);
     try std.testing.expectEqualStrings("m-model", models[2]);
+}
+
+// ── Zhipu AI tests ─────────────────────────────────────────────────
+
+test "canonicalProviderName handles zhipu aliases" {
+    try std.testing.expectEqualStrings("zhipu", canonicalProviderName("zhipu"));
+    try std.testing.expectEqualStrings("zhipu", canonicalProviderName("glm"));
+    try std.testing.expectEqualStrings("zhipu", canonicalProviderName("z.ai"));
+    try std.testing.expectEqualStrings("zhipu", canonicalProviderName("zai"));
+}
+
+test "defaultModelForProvider zhipu" {
+    try std.testing.expectEqualStrings("glm-4-plus", defaultModelForProvider("zhipu"));
+    try std.testing.expectEqualStrings("glm-4-plus", defaultModelForProvider("glm"));
+}
+
+test "providerEnvVar zhipu" {
+    try std.testing.expectEqualStrings("ZHIPU_API_KEY", providerEnvVar("zhipu"));
+    try std.testing.expectEqualStrings("ZHIPU_API_KEY", providerEnvVar("glm"));
+}
+
+test "fallbackModelsForProvider zhipu" {
+    const models = fallbackModelsForProvider("zhipu");
+    try std.testing.expect(models.len >= 5);
+    try std.testing.expectEqualStrings("glm-4-plus", models[0]);
+    try std.testing.expectEqualStrings("glm-4-plus-flash", models[1]);
+    try std.testing.expectEqualStrings("glm-4-plus-air", models[2]);
+}
+
+test "fetchModelsFromApi returns hardcoded for zhipu" {
+    const models = try fetchModelsFromApi(std.testing.allocator, "zhipu", null);
+    defer {
+        for (models) |m| std.testing.allocator.free(m);
+        std.testing.allocator.free(models);
+    }
+    try std.testing.expect(models.len >= 5);
+    try std.testing.expectEqualStrings("glm-4-plus", models[0]);
+}
+
+test "fetchModels returns zhipu fallback models" {
+    const models = try fetchModels(std.testing.allocator, "zhipu", null);
+    defer {
+        for (models) |m| std.testing.allocator.free(m);
+        std.testing.allocator.free(models);
+    }
+    try std.testing.expect(models.len >= 5);
+    try std.testing.expectEqualStrings("glm-4-plus", models[0]);
+}
+
+test "known_providers includes zhipu" {
+    var found_zhipu = false;
+    for (known_providers) |p| {
+        if (std.mem.eql(u8, p.key, "zhipu")) {
+            found_zhipu = true;
+            try std.testing.expect(std.mem.indexOf(u8, p.label, "智谱") != null);
+            try std.testing.expectEqualStrings("glm-4-plus", p.default_model);
+            try std.testing.expectEqualStrings("ZHIPU_API_KEY", p.env_var);
+        }
+    }
+    try std.testing.expect(found_zhipu);
 }
