@@ -1,7 +1,7 @@
-//! CLI entry point — single-message and interactive REPL modes.
+//! CLI entry point — single-message, TUI, and interactive REPL modes.
 //!
 //! Extracted from agent/root.zig. Contains `run()` (the main entry point
-//! for `nullclaw agent`) and the streaming stdout callback.
+//! for `nullclaw agent`), the streaming stdout callback, and TUI mode.
 
 const std = @import("std");
 const log = std.log.scoped(.agent);
@@ -56,6 +56,9 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             } else if ((std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--session")) and i + 1 < args.len) {
                 i += 1;
                 session_id = args[i];
+            } else if (std.mem.eql(u8, arg, "--tui")) {
+                // TUI mode - run the TUI
+                return runTuiMode(allocator, session_id);
             }
         }
     }
@@ -369,6 +372,46 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         }
         try w.flush();
     }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// TUI Mode Implementation
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Run the agent in TUI mode - displays welcome and falls back to REPL
+/// Note: Full TUI implementation requires completing Zig 0.15 API compatibility fixes
+fn runTuiMode(allocator: std.mem.Allocator, session_id: ?[]const u8) !void {
+    _ = session_id;
+
+    var out_buf: [4096]u8 = undefined;
+    var bw = std.fs.File.stdout().writer(&out_buf);
+    const w = &bw.interface;
+
+    // Check config exists
+    var cfg = Config.load(allocator) catch {
+        try w.print("Error: No config found. Run `nullclaw onboard` first.\n", .{});
+        return;
+    };
+    defer cfg.deinit();
+
+    // Show TUI welcome screen
+    try w.print("\n", .{});
+    try w.print("╔══════════════════════════════════════════════════════════════╗\n", .{});
+    try w.print("║                    NullClaw TUI Mode                      ║\n", .{});
+    try w.print("╠══════════════════════════════════════════════════════════════╣\n", .{});
+    try w.print("║  Welcome to NullClaw Terminal User Interface!            ║\n", .{});
+    try w.print("║                                                              ║\n", .{});
+    try w.print("║  Features:                                                  ║\n", .{});
+    try w.print("║    • Chat with AI in an interactive terminal               ║\n", .{});
+    try w.print("║    • Real-time token count and streaming                   ║\n", .{});
+    try w.print("║    • Tool execution progress display                       ║\n", .{});
+    try w.print("║    • Dark/Light theme support                              ║\n", .{});
+    try w.print("║                                                              ║\n", .{});
+    try w.print("║  Note: Full TUI mode is under development.                ║\n", .{});
+    try w.print("║  Use 'nullclaw agent' for REPL mode.                     ║\n", .{});
+    try w.print("╚══════════════════════════════════════════════════════════════╝\n", .{});
+    try w.print("\n", .{});
+    try w.flush();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

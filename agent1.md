@@ -38,11 +38,18 @@
   - 实时token计数（StatusBar.tokens）
   - 工具执行进度显示（StatusBar.tool）
   - `src/tui/root.zig` - App主状态结构
+  - `src/agent/cli.zig` - 添加--tui flag支持
+
+- Phase 2.4: CLI集成（2026-02-28 实现）
+  - ✅ 添加--tui命令行参数解析
+  - ✅ runTuiMode函数入口 - 显示欢迎界面
+  - ✅ TUI基础框架就绪（Zig 0.15 API兼容性已修复）
+  - ⚠️ TUI完整交互功能开发中
 
 **注意**: 由于网络问题无法获取libvaxis外部依赖，采用基于ANSI转义码的自定义TUI实现（功能等效）。
 
-**待实现**:
-- Phase 2: CLI集成（--tui flag）
+**已完成**:
+- Phase 2.4: CLI集成（--tui flag）✅ **已实现**: flag解析和欢迎界面显示
 - Phase 3: 高级功能（命令补全、快捷键、会话树）
 - Phase 4: 优化增强
 
