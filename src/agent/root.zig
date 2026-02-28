@@ -28,6 +28,7 @@ pub const prompt = @import("prompt.zig");
 pub const memory_loader = @import("memory_loader.zig");
 pub const registry = @import("registry.zig");
 pub const binding = @import("binding.zig");
+pub const messaging = @import("messaging.zig");
 const ParsedToolCall = dispatcher.ParsedToolCall;
 const ToolExecutionResult = dispatcher.ToolExecutionResult;
 
