@@ -12,7 +12,7 @@
 |------|------|------|------|----------|----------|
 | Phase 0 | MCP 与 Agent Skills | ✅ 已完成 | 100% | 2026-02-26 | 2026-02-26 |
 | Phase 1 | 核心基础 | 🔄 进行中 | 87.5% | 2026-02-26 | - |
-| Phase 2 | 高级特性 | ⏳ 待开始 | 0% | - | - |
+| Phase 2 | 高级特性 | 🔄 进行中 | 25% | 2026-02-28 | - |
 | Phase 3 | 生态完善 | ⏳ 待开始 | 0% | - | - |
 
 ---
@@ -1092,7 +1092,7 @@ tool_policies:
 | ID | 任务 | 预计工时 | 依赖 | 状态 |
 |----|------|---------|------|------|
 | 2.1 | 子 Agent 编排 | 7-10 天 | 1.1, 1.2 | ✅ 已实现 |
-| 2.2 | 绑定系统 | 5-7 天 | 1.2 | ⏳ 待开始 |
+| 2.2 | 绑定系统 | 5-7 天 | 1.2 | ✅ 已完成 |
 | 2.3 | Agent 通信机制 | 5-7 天 | 1.1 | ⏳ 待开始 |
 | 2.4 | 插件动态加载 | 7-10 天 | 1.4 | ⏳ 待开始 |
 | 2.5 | 插件发现机制 | 3-5 天 | 2.4 | ⏳ 待开始 |
@@ -1126,6 +1126,179 @@ pub const SubagentManager = struct {
 - ✅ 受限工具集 (无 message/spawn/delegate, 防止无限循环)
 - ✅ 任务状态跟踪 (running/completed/failed)
 - ✅ 通过事件总线路由结果
+
+---
+
+### ✅ Phase 2.2: 绑定系统 (已完成)
+
+**实现日期**: 2026-02-28
+**文件**: `src/agent/binding.zig` (~850 行)
+
+**核心组件**:
+
+#### BindingKind (绑定类型)
+```zig
+pub const BindingKind = enum(u8) {
+    peer = 0,    // 用户/对等端绑定
+    channel = 1, // 频道绑定
+    account = 2, // 服务账户绑定
+    role = 3,    // 角色绑定 (Discord/Slack)
+};
+```
+
+#### BindingCriteria (绑定条件)
+```zig
+pub const BindingCriteria = union(BindingKind) {
+    peer: struct { peer_id: []const u8 },
+    channel: struct { channel_id: []const u8 },
+    account: struct { account_id: []const u8 },
+    role: struct { role_id: []const u8, guild_id: ?[]const u8 = null },
+};
+```
+
+#### Binding (绑定规则)
+```zig
+pub const Binding = struct {
+    id: []const u8,
+    kind: BindingKind,
+    agent_id: []const u8,
+    channel: []const u8,
+    criteria: BindingCriteria,
+    priority: u32 = 0,
+    enabled: bool = true,
+    description: ?[]const u8 = null,
+    created_at: i64 = 0,
+    last_matched: i64 = 0,
+};
+```
+
+#### ResolvedRoute (解析结果)
+```zig
+pub const ResolvedRoute = struct {
+    agent_id: []const u8,
+    channel: []const u8,
+    session_key: []const u8,
+    main_session_key: []const u8,
+    matched_by: MatchedBy,
+    binding_id: []const u8,
+    confidence: f64 = 1.0,
+};
+```
+
+#### MatchedBy (匹配方式)
+```zig
+pub const MatchedBy = enum(u8) {
+    peer_binding,
+    channel_binding,
+    account_binding,
+    role_binding,
+    default,
+    round_robin,
+};
+```
+
+#### BindingSystem (绑定系统)
+```zig
+pub const BindingSystem = struct {
+    allocator: std.mem.Allocator,
+    bindings: std.ArrayList(Binding),
+    by_id: std.StringHashMap(usize),
+    by_channel: std.StringHashMap(std.ArrayList(usize)),
+    by_peer: std.StringHashMap(std.ArrayList(usize)),
+    default_agents: std.StringHashMap([]const u8),
+    // ...
+
+    pub fn init(allocator: std.mem.Allocator) !BindingSystem;
+    pub fn deinit(system: *BindingSystem) void;
+    pub fn addBinding(system: *BindingSystem, binding: Binding) !void;
+    pub fn removeBinding(system: *BindingSystem, binding_id: []const u8) !void;
+    pub fn resolveRoute(system: *BindingSystem, ctx: MatchContext, allocator: std.mem.Allocator) !ResolvedRoute;
+    pub fn setDefaultAgent(system: *BindingSystem, channel: []const u8, agent_id: []const u8) !void;
+};
+```
+
+**绑定类型**:
+1. **Peer 绑定**: 特定用户 → 特定 Agent
+   - 根据 peer_id 匹配用户
+   - 适用于个性化对话场景
+2. **Channel 绑定**: 整个频道 → Agent
+   - 频道内所有消息路由到指定 Agent
+   - 适用于频道专属助手
+3. **Account 绑定**: 服务账户 → Agent
+   - 根据账户 ID 匹配
+   - 适用于多账户管理
+4. **Role 绑定**: 角色 → Agent
+   - 根据 Discord/Slack 角色匹配
+   - 适用于权限分级场景
+
+**评分机制**:
+- Peer 匹配: 100 分
+- Account 匹配: 90 分
+- Channel ID 匹配: 80 分
+- Role 匹配: 70 分
+- Channel 类型默认: 50 分
+- 优先级加成: @min(priority / 10, 20) 分
+
+**使用示例**:
+```zig
+var binding_system = try BindingSystem.init(allocator);
+defer binding_system.deinit();
+
+// 添加 Peer 绑定
+try binding_system.addBinding(.{
+    .id = "binding-1",
+    .kind = .peer,
+    .agent_id = "claude-default",
+    .channel = "telegram",
+    .criteria = .{ .peer = .{ .peer_id = "user123" } },
+    .priority = 100,
+});
+
+// 添加 Role 绑定
+try binding_system.addBinding(.{
+    .id = "admin-binding",
+    .kind = .role,
+    .agent_id = "admin-agent",
+    .channel = "discord",
+    .criteria = .{ .role = .{ .role_id = "admin-role", .guild_id = "guild-123" } },
+    .priority = 50,
+});
+
+// 解析路由
+const route = try binding_system.resolveRoute(.{
+    .channel = "telegram",
+    .peer_id = "user123",
+    .default_agent = "fallback-agent",
+}, allocator);
+
+// route.agent_id = "claude-default" (匹配 peer 绑定)
+```
+
+**测试**: 7/7 通过
+- BindingSystem: init and deinit
+- BindingSystem: add and resolve peer binding
+- BindingSystem: resolve with no match uses default
+- BindingSystem: priority ordering
+- BindingSystem: channel binding
+- BindingSystem: role binding
+- BindingCriteria: union equality
+
+**代码统计**: ~850 行
+
+**设计亮点**:
+1. **多维绑定支持**: 支持 peer/channel/account/role 四种绑定类型
+2. **优先级评分**: 基于匹配类型和优先级计算最佳匹配
+3. **快速查找**: 使用 HashMap 实现 O(1) 查找
+4. **默认路由**: 无匹配时使用默认 Agent
+5. **统计追踪**: 记录匹配次数、默认路由使用等统计信息
+
+**对标 OpenClaw**:
+- ✅ BindingKind (peer/channel/account/role)
+- ✅ BindingCriteria (匹配条件)
+- ✅ BindingSystem (绑定管理系统)
+- ✅ resolveRoute (路由解析)
+
+---
 
 #### DelegateTool (`src/tools/delegate.zig`)
 ```zig
@@ -1491,7 +1664,7 @@ Phase 2 将实现以下高级功能:
 | ID | 任务 | 预计工时 | 依赖 | 状态 |
 |----|------|---------|------|------|
 | 2.1 | 子 Agent 编排 | 7-10 天 | 1.1, 1.2 | ⏳ 待开始 |
-| 2.2 | 绑定系统 | 5-7 天 | 1.2 | ⏳ 待开始 |
+| 2.2 | 绑定系统 | 5-7 天 | 1.2 | ✅ 已完成 |
 | 2.3 | Agent 通信机制 | 5-7 天 | 1.1 | ⏳ 待开始 |
 | 2.4 | 插件动态加载 | 7-10 天 | 1.4 | ⏳ 待开始 |
 | 2.5 | 插件发现机制 | 3-5 天 | 2.4 | ⏳ 待开始 |
