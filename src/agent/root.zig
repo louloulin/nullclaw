@@ -30,6 +30,8 @@ pub const registry = @import("registry.zig");
 pub const binding = @import("binding.zig");
 pub const messaging = @import("messaging.zig");
 pub const lifecycle = @import("lifecycle.zig");
+pub const state_machine = @import("state_machine.zig");
+pub const error_recovery = @import("error_recovery.zig");
 const ParsedToolCall = dispatcher.ParsedToolCall;
 const ToolExecutionResult = dispatcher.ToolExecutionResult;
 
@@ -1057,6 +1059,18 @@ test "lifecycle module reexport" {
     _ = lifecycle.LifecycleManager;
 }
 
+test "state_machine module reexport" {
+    _ = state_machine.AgentStateMachine;
+    _ = state_machine.AgentState;
+    _ = state_machine.RecoveryAction;
+}
+
+test "error_recovery module reexport" {
+    _ = error_recovery.ErrorRecovery;
+    _ = error_recovery.ErrorRecoveryStrategy;
+    _ = error_recovery.ErrorRecoveryResult;
+}
+
 test {
     _ = dispatcher;
     _ = compaction;
@@ -1064,6 +1078,8 @@ test {
     _ = prompt;
     _ = memory_loader;
     _ = lifecycle;
+    _ = state_machine;
+    _ = error_recovery;
 }
 
 // ── Additional agent tests ──────────────────────────────────────
