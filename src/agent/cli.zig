@@ -378,11 +378,66 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 // TUI Mode Implementation
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Run the agent in TUI mode - displays welcome and falls back to REPL
-/// Note: Full TUI implementation requires completing Zig 0.15 API compatibility fixes
-fn runTuiMode(allocator: std.mem.Allocator, session_id: ?[]const u8) !void {
-    _ = session_id;
+const tui_mod = @import("../tui/root.zig");
+const tui_input = @import("../tui/input.zig");
+const tui_screen = @import("../tui/screen.zig");
+const tui_theme = @import("../tui/theme.zig");
 
+/// TUI Stream Context - holds state for streaming responses
+const TuiStreamContext = struct {
+    app: *tui_mod.App,
+    allocator: std.mem.Allocator,
+    message_buffer: std.ArrayList(u8),
+    streaming_started: bool = false,
+
+    fn init(app: *tui_mod.App, allocator: std.mem.Allocator) TuiStreamContext {
+        return .{
+            .app = app,
+            .allocator = allocator,
+            .message_buffer = std.ArrayList(u8).init(allocator),
+            .streaming_started = false,
+        };
+    }
+
+    fn deinit(self: *TuiStreamContext) void {
+        self.message_buffer.deinit();
+    }
+};
+
+/// TUI streaming callback - updates ChatView with streaming tokens
+fn tuiStreamCallback(ctx: *anyopaque, chunk: providers.StreamChunk) void {
+    const context = @as(*TuiStreamContext, @ptrCast(@alignCast(ctx)));
+    if (chunk.delta.len == 0 and !chunk.is_final) return;
+
+    // Start streaming on first non-empty chunk
+    if (!context.streaming_started and chunk.delta.len > 0) {
+        context.app.chat_view.startStreaming(.assistant) catch return;
+        context.streaming_started = true;
+    }
+
+    // Append tokens to chat view
+    if (chunk.delta.len > 0) {
+        context.app.chat_view.appendToken(chunk.delta) catch return;
+        // Accumulate message
+        context.message_buffer.appendSlice(chunk.delta) catch return;
+    }
+
+    // Update app token count using actual token count from chunk
+    context.app.updateTokens(context.app.token_count + chunk.token_count);
+    context.app.setStreaming(true);
+
+    // Finalize streaming when is_final flag is set
+    if (chunk.is_final) {
+        context.app.chat_view.finalizeStreaming() catch {};
+        context.streaming_started = false;
+    }
+
+    // Render current state
+    context.app.render();
+}
+
+/// Run the agent in full TUI mode
+fn runTuiMode(allocator: std.mem.Allocator, session_id: ?[]const u8) !void {
     var out_buf: [4096]u8 = undefined;
     var bw = std.fs.File.stdout().writer(&out_buf);
     const w = &bw.interface;
@@ -394,24 +449,272 @@ fn runTuiMode(allocator: std.mem.Allocator, session_id: ?[]const u8) !void {
     };
     defer cfg.deinit();
 
-    // Show TUI welcome screen
-    try w.print("\n", .{});
-    try w.print("╔══════════════════════════════════════════════════════════════╗\n", .{});
-    try w.print("║                    NullClaw TUI Mode                      ║\n", .{});
-    try w.print("╠══════════════════════════════════════════════════════════════╣\n", .{});
-    try w.print("║  Welcome to NullClaw Terminal User Interface!            ║\n", .{});
-    try w.print("║                                                              ║\n", .{});
-    try w.print("║  Features:                                                  ║\n", .{});
-    try w.print("║    • Chat with AI in an interactive terminal               ║\n", .{});
-    try w.print("║    • Real-time token count and streaming                   ║\n", .{});
-    try w.print("║    • Tool execution progress display                       ║\n", .{});
-    try w.print("║    • Dark/Light theme support                              ║\n", .{});
-    try w.print("║                                                              ║\n", .{});
-    try w.print("║  Note: Full TUI mode is under development.                ║\n", .{});
-    try w.print("║  Use 'nullclaw agent' for REPL mode.                     ║\n", .{});
-    try w.print("╚══════════════════════════════════════════════════════════════╝\n", .{});
-    try w.print("\n", .{});
-    try w.flush();
+    // Get provider info
+    const provider_i = cfg.getProvider(cfg.default_provider) orelse {
+        log.err("Default provider '{s}' not found in config", .{cfg.default_provider});
+        return error.ProviderNotFound;
+    };
+
+    // Load all available tools
+    const all_tools = tools_mod.allTools;
+    var tools = try std.ArrayList(*const Tool).initCapacity(allocator, all_tools.len);
+    defer {
+        for (tools.items) |tool| tool.deinitTool(tool.ctx);
+        tools.deinit();
+    }
+
+    // Load tools that are enabled in config
+    for (all_tools) |tool| {
+        const tool_enabled = cfg.getToolEnabled(tool.name);
+        if (tool_enabled) {
+            tools.appendAssumeCapacity(tool);
+            tool.initTool(allocator, cfg) catch |err| {
+                log.warn("Failed to initialize tool {s}: {}", .{ tool.name, err });
+            };
+        }
+    }
+
+    // Initialize memory (optional)
+    const memory_path: ?[]const u8 = null;
+    var mem_opt: ?Memory = null;
+    defer if (mem_opt) |*m| m.deinit();
+
+    if (memory_path) |mp| {
+        mem_opt = Memory.init(allocator, mp, null) catch |err| {
+            log.warn("Failed to initialize memory: {}", .{err});
+            null;
+        };
+    }
+
+    // Create observer
+    var noop = observability.NoopObserver{};
+    const obs = noop.observer();
+
+    // Create security policy
+    var policy = security.Policy.init(allocator, &cfg);
+    defer policy.deinit();
+
+    // Initialize Agent
+    var agent = try Agent.fromConfig(allocator, &cfg, provider_i, tools.items, mem_opt, obs);
+    agent.policy = &policy;
+    defer agent.deinit();
+
+    // Ensure session ID is initialized
+    agent.ensureSessionId() catch {
+        log.warn("Failed to initialize session ID", .{});
+    };
+
+    // Check if provider supports streaming
+    const supports_streaming = provider_i.provider.capabilities.stream;
+
+    // Initialize terminal for TUI mode
+    try tui_mod.initTty();
+    defer tui_mod.deinitTty();
+
+    // Create TUI App
+    var app = try tui_mod.App.init(allocator);
+    defer app.deinit();
+
+    // Setup TUI stream context
+    var tui_stream_ctx: TuiStreamContext = undefined;
+    if (supports_streaming) {
+        tui_stream_ctx = TuiStreamContext.init(&app, allocator);
+        defer tui_stream_ctx.deinit();
+        agent.stream_callback = tuiStreamCallback;
+        agent.stream_ctx = @ptrCast(&tui_stream_ctx);
+    }
+
+    // Show welcome message in chat
+    const init_session_info = agent.getSessionInfo();
+    var welcome_buf: [512]u8 = undefined;
+    const welcome_msg = if (init_session_info.session_id) |sid|
+        try std.fmt.bufPrint(&welcome_buf,
+            \\Welcome to NullClaw TUI Mode!
+            \\
+            \\Session: {s}
+            \\Model: {s}
+            \\Tools loaded: {d}
+            \\
+            \\Type your message and press Enter to send.
+            \\Press Ctrl+C to exit.
+            \\
+            \\Commands:
+            \\  /clear - Clear chat
+            \\  /theme - Toggle dark/light theme
+        , .{ sid, cfg.default_model orelse "(default)", tools.items.len })
+    else
+        \\Welcome to NullClaw TUI Mode!
+        \\
+        \\Type your message and press Enter to send.
+        \\Press Ctrl+C to exit.
+        \\
+        \\Commands:
+        \\  /clear - Clear chat
+        \\  /theme - Toggle dark/light theme
+    ;
+
+    try app.chat_view.addMessage(.assistant, welcome_msg);
+
+    // Initial render
+    app.render();
+
+    // Main TUI event loop
+    while (app.running) {
+        // Read key input (blocking)
+        const key = tui_input.readKey() catch |err| {
+            // Handle read errors gracefully
+            if (err == error.Closed) {
+                break;
+            }
+            continue;
+        };
+
+        // Handle key input
+        switch (key) {
+            .ctrl => |c| {
+                if (c == 'c') {
+                    // Ctrl+C to exit
+                    app.running = false;
+                    break;
+                }
+            },
+            .special => |sp| {
+                switch (sp) {
+                    .escape => {
+                        // Escape to exit
+                        app.running = false;
+                    },
+                    .enter => {
+                        // Submit message
+                        const text = app.editor.getText();
+                        if (text.len > 0) {
+                            // Handle slash commands
+                            if (std.mem.startsWith(u8, text, "/")) {
+                                try handleSlashCommand(&app, &agent, allocator, text);
+                            } else {
+                                // Add user message to chat
+                                try app.chat_view.addMessage(.user, text);
+                                app.render();
+
+                                // Process with Agent
+                                app.setStreaming(true);
+                                app.updateTool("processing");
+
+                                const response = agent.turn(text) catch |err| {
+                                    try app.chat_view.addMessage(.assistant,
+                                        try std.fmt.allocPrint(allocator, "Error: {}", .{err}));
+                                    app.setStreaming(false);
+                                    app.updateTool(null);
+                                    break;
+                                };
+                                defer allocator.free(response);
+
+                                app.setStreaming(false);
+                                app.updateTool(null);
+
+                                // If not streaming, add the complete response
+                                if (!supports_streaming) {
+                                    try app.chat_view.addMessage(.assistant, response);
+                                }
+                            }
+                            app.editor.clear();
+                        }
+                    },
+                    .backspace => {
+                        app.editor.deleteChar();
+                    },
+                    .tab => {
+                        // TODO: Command autocomplete
+                    },
+                    .up => {
+                        // TODO: Command history navigation
+                    },
+                    .down => {
+                        // TODO: Command history navigation
+                    },
+                    else => {},
+                }
+            },
+            .char => |c| {
+                app.editor.insertChar(c);
+            },
+            else => {},
+        }
+
+        // Re-render after each input
+        app.render();
+    }
+
+    // Show exit message
+    tui_screen.clearScreen();
+    try w.print("\nGoodbye! Thanks for using NullClaw TUI.\n\n", .{});
+}
+
+/// Handle slash commands in TUI mode
+fn handleSlashCommand(
+    app: *tui_mod.App,
+    agent: *Agent,
+    allocator: std.mem.Allocator,
+    command: []const u8,
+) !void {
+    if (std.mem.eql(u8, command, "/clear")) {
+        app.chat_view.clear();
+    } else if (std.mem.eql(u8, command, "/theme")) {
+        // Toggle theme (TODO: implement)
+        _ = agent;
+        try app.chat_view.addMessage(.assistant, "Theme toggle coming soon!");
+    } else if (std.mem.eql(u8, command, "/help")) {
+        try app.chat_view.addMessage(.assistant,
+            \\Available commands:
+            \\  /clear - Clear chat history
+            \\  /theme - Toggle dark/light theme
+            \\  /help - Show this help
+            \\  /tree - Display session tree
+            \\  /fork - Create a new session branch
+        );
+    } else if (std.mem.startsWith(u8, command, "/tree")) {
+        // Display session tree
+        agent.ensureSessionId() catch {
+            try app.chat_view.addMessage(.assistant, "Error: Failed to initialize session");
+            return;
+        };
+
+        const tree_str = agent.formatSessionTree(allocator) catch {
+            try app.chat_view.addMessage(.assistant, "Error: Failed to format session tree");
+            return;
+        };
+        defer allocator.free(tree_str);
+
+        try app.chat_view.addMessage(.assistant, tree_str);
+    } else if (std.mem.startsWith(u8, command, "/fork")) {
+        // Fork session
+        agent.ensureSessionId() catch {
+            try app.chat_view.addMessage(.assistant, "Error: Failed to initialize session");
+            return;
+        };
+
+        const forked_agent = agent.fork() catch |err| {
+            try app.chat_view.addMessage(.assistant,
+                try std.fmt.allocPrint(allocator, "Error: Failed to fork session: {}", .{err}));
+            return;
+        };
+
+        const forked_info = forked_agent.getSessionInfo();
+        var msg_buf: [256]u8 = undefined;
+        const msg = if (forked_info.session_id) |sid|
+            try std.fmt.bufPrint(&msg_buf, "Created new branch: {s}", .{sid})
+        else
+            "Created new session branch";
+
+        try app.chat_view.addMessage(.assistant, msg);
+
+        // Replace agent (similar to REPL mode)
+        agent.deinit();
+        agent.* = forked_agent.*;
+        allocator.destroy(forked_agent);
+    } else {
+        try app.chat_view.addMessage(.assistant, "Unknown command. Type /help for available commands.");
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
