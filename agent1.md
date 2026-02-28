@@ -19,6 +19,28 @@
 
 ---
 
+### 📌 实现状态 (2026-02-28)
+
+**已实现** ✅:
+- Phase 1: TUI基础框架
+  - `src/tui/root.zig` - TUI模块入口
+  - `src/tui/screen.zig` - 屏幕管理（ANSI转义码）
+  - `src/tui/widgets.zig` - 基础组件（Label, Button, ProgressBar, Input, Box）
+  - `src/tui/input.zig` - 输入处理（键盘事件解析）
+  - `src/tui/theme.zig` - 主题系统（dark/light主题）
+  - `src/tui/components/chatview.zig` - 聊天视图
+  - `src/tui/components/statusbar.zig` - 状态栏
+  - `src/tui/components/editor.zig` - 文本编辑器
+
+**注意**: 由于网络问题无法获取libvaxis外部依赖，采用基于ANSI转义码的自定义TUI实现（功能等效）。
+
+**待实现**:
+- Phase 2: Agent集成（流式输出、token计数、工具进度）
+- Phase 3: 高级功能（命令补全、快捷键、会话树）
+- Phase 4: 优化增强
+
+---
+
 ## 1. 代码架构分析
 
 ### 1.1 NullClaw项目结构
@@ -643,9 +665,11 @@ class TUI extends Container {
    ```
 
 **验收标准**:
-- [ ] 能显示带颜色的消息
-- [ ] 能接收用户输入
-- [ ] 能处理Ctrl+C退出
+- [x] 能显示带颜色的消息
+- [x] 能接收用户输入
+- [x] 能处理Ctrl+C退出
+
+> **注意**: 由于网络问题无法获取libvaxis依赖，采用了基于ANSI转义码的自定义TUI实现。功能等效，代码位于 `src/tui/` 目录。
 
 ### 5.2 Phase 2: Agent集成（1-2周）
 
