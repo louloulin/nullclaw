@@ -46,10 +46,10 @@
   - ✅ TUI基础框架就绪（Zig 0.15 API兼容性已修复）
 
 - Phase 3: 高级功能 ✅ **已实现**:
-  - Tab键触发命令补全 (src/tui/components/autocomplete.zig)
-  - Ctrl+L打开模型选择器 (src/tui/components/model_selector.zig)
-  - Ctrl+T切换会话树视图 (src/tui/components/treeview.zig)
-  - ESC+ESC打开历史导航 (src/tui/components/history.zig)
+  - ✅ Tab键触发命令补全 (src/tui/components/autocomplete.zig)
+  - ✅ Ctrl+L打开模型选择器 (src/tui/components/model_selector.zig)
+  - ✅ Ctrl+T切换会话树视图 (src/tui/components/treeview.zig)
+  - ✅ ESC+ESC打开历史导航 (src/tui/components/history.zig)
 
 - Phase 4: 优化增强 ✅ **已实现**:
   - 差异渲染优化 - ScreenBuffer和needs_full_redraw标志

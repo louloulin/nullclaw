@@ -592,76 +592,58 @@ pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void 
             continue;
         };
 
-        // Handle key input
-        switch (key) {
-            .ctrl => |c| {
-                if (c == 'c') {
-                    // Ctrl+C to exit
-                    app.running = false;
-                    break;
+        // Handle key input - use App.handleKey for UI features
+        try app.handleKey(key);
+
+        // Handle message submission separately (after handleKey processes Enter)
+        // Check if Enter was pressed (special.enter)
+        const is_enter = switch (key) {
+            .special => |sp| sp == .enter,
+            else => false,
+        };
+        if (is_enter) {
+            const text = app.editor.getText();
+            if (text.len > 0) {
+                // Handle slash commands
+                if (std.mem.startsWith(u8, text, "/")) {
+                    try handleSlashCommand(&app, &agent, allocator, text);
+                } else {
+                    // Add user message to chat
+                    try app.chat_view.addMessage(.user, text);
+                    app.render();
+
+                    // Process with Agent
+                    app.setStreaming(true);
+                    app.updateTool("processing");
+
+                    const response = agent.turn(text) catch |err| {
+                        try app.chat_view.addMessage(.assistant,
+                            try std.fmt.allocPrint(allocator, "Error: {}", .{err}));
+                        app.setStreaming(false);
+                        app.updateTool(null);
+                        continue;
+                    };
+                    defer allocator.free(response);
+
+                    app.setStreaming(false);
+                    app.updateTool(null);
+
+                    // If not streaming, add the complete response
+                    if (!supports_streaming) {
+                        try app.chat_view.addMessage(.assistant, response);
+                    }
                 }
-            },
-            .special => |sp| {
-                switch (sp) {
-                    .escape => {
-                        // Escape to exit
-                        app.running = false;
-                    },
-                    .enter => {
-                        // Submit message
-                        const text = app.editor.getText();
-                        if (text.len > 0) {
-                            // Handle slash commands
-                            if (std.mem.startsWith(u8, text, "/")) {
-                                try handleSlashCommand(&app, &agent, allocator, text);
-                            } else {
-                                // Add user message to chat
-                                try app.chat_view.addMessage(.user, text);
-                                app.render();
+                app.editor.clear();
+            }
+        }
 
-                                // Process with Agent
-                                app.setStreaming(true);
-                                app.updateTool("processing");
-
-                                const response = agent.turn(text) catch |err| {
-                                    try app.chat_view.addMessage(.assistant,
-                                        try std.fmt.allocPrint(allocator, "Error: {}", .{err}));
-                                    app.setStreaming(false);
-                                    app.updateTool(null);
-                                    break;
-                                };
-                                defer allocator.free(response);
-
-                                app.setStreaming(false);
-                                app.updateTool(null);
-
-                                // If not streaming, add the complete response
-                                if (!supports_streaming) {
-                                    try app.chat_view.addMessage(.assistant, response);
-                                }
-                            }
-                            app.editor.clear();
-                        }
-                    },
-                    .backspace => {
-                        app.editor.deleteChar();
-                    },
-                    .tab => {
-                        // TODO: Command autocomplete
-                    },
-                    .up => {
-                        // TODO: Command history navigation
-                    },
-                    .down => {
-                        // TODO: Command history navigation
-                    },
-                    else => {},
-                }
-            },
-            .char => |c| {
-                app.editor.insertChar(c);
-            },
-            else => {},
+        // Handle Ctrl+C for exit (also handled in app.handleKey)
+        const is_ctrl_c = switch (key) {
+            .ctrl => |c| c == 'c',
+            else => false,
+        };
+        if (is_ctrl_c) {
+            app.running = false;
         }
 
         // Re-render after each input

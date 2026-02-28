@@ -94,7 +94,7 @@ pub const TreeView = struct {
     pub fn addChild(self: *TreeView, parent_index: usize, label: []const u8) !void {
         if (parent_index < self.root.items.len) {
             const node = try TreeNode.init(label, self.allocator);
-            try self.root.items[parent_index].children.append(node);
+            try self.root.items[parent_index].children.append(self.allocator, node);
         }
     }
 
@@ -107,7 +107,7 @@ pub const TreeView = struct {
                 self.selected_path.items[last_idx] -= 1;
             }
         } else if (self.root.items.len > 0) {
-            self.selected_path.append(0) catch {};
+            self.selected_path.append(self.allocator, 0) catch {};
         }
     }
 
@@ -118,7 +118,7 @@ pub const TreeView = struct {
             const last_idx = self.selected_path.items.len - 1;
             self.selected_path.items[last_idx] += 1;
         } else if (self.root.items.len > 0) {
-            self.selected_path.append(0) catch {};
+            self.selected_path.append(self.allocator, 0) catch {};
         }
     }
 

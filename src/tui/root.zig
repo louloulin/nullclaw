@@ -141,86 +141,120 @@ pub const App = struct {
     /// Handle a key event
     pub fn handleKey(self: *App, key: input.Key) !void {
         switch (key) {
-            .ctrl_c => {
-                self.running = false;
-            },
-            .ctrl_l => {
-                // Toggle model selector (Ctrl+L)
-                self.show_model_selector = !self.show_model_selector;
-                self.show_session_tree = false;
-                self.show_history = false;
-                self.autocomplete.cancel();
-                self.show_autocomplete = false;
-            },
-            .ctrl_t => {
-                // Toggle session tree view (Ctrl+T)
-                self.show_session_tree = !self.show_session_tree;
-                self.show_history = false;
-                self.show_model_selector = false;
-            },
-            .escape => {
-                // ESC+ESC to open history
-                self.escape_count += 1;
-                if (self.escape_count >= 2) {
-                    self.show_history = !self.show_history;
+            .ctrl => |c| {
+                if (c == 'c' or c == 3) {
+                    // Ctrl+C to exit
+                    self.running = false;
+                } else if (c == 'l' or c == 12) {
+                    // Toggle model selector (Ctrl+L)
+                    self.show_model_selector = !self.show_model_selector;
                     self.show_session_tree = false;
-                    self.show_model_selector = false;
-                    self.escape_count = 0;
-                }
-                // Cancel autocomplete on ESC
-                self.autocomplete.cancel();
-                self.show_autocomplete = false;
-            },
-            .tab => {
-                // Tab for autocomplete
-                const current_text = self.editor.getText();
-
-                if (!self.show_autocomplete) {
-                    // Start autocomplete
-                    self.autocomplete.getSuggestions(current_text, components.getSlashCommands());
-                    if (self.autocomplete.active) {
-                        self.show_autocomplete = true;
-                    }
-                } else {
-                    // Cycle through suggestions
-                    self.autocomplete.next();
-                }
-            },
-            .shift_tab => {
-                // Shift+Tab to go backwards in suggestions
-                if (self.show_autocomplete) {
-                    self.autocomplete.prev();
-                }
-            },
-            .enter => {
-                // Submit message
-                if (self.show_autocomplete) {
-                    // Apply current suggestion if active
-                    if (self.autocomplete.applySuggestion()) |suggestion| {
-                        self.editor.clear();
-                        for (suggestion) |c| {
-                            self.editor.insertChar(c);
-                        }
-                    }
+                    self.show_history = false;
                     self.autocomplete.cancel();
                     self.show_autocomplete = false;
-                } else {
-                    const text = self.editor.getText();
-                    if (text.len > 0) {
-                        try self.chat_view.addMessage(.user, text);
-                        self.editor.clear();
-                    }
+                } else if (c == 't' or c == 20) {
+                    // Toggle session tree view (Ctrl+T)
+                    self.show_session_tree = !self.show_session_tree;
+                    self.show_history = false;
+                    self.show_model_selector = false;
                 }
             },
-            .backspace => {
-                self.editor.deleteChar();
-                // Update autocomplete suggestions
-                if (self.show_autocomplete) {
-                    const current_text = self.editor.getText();
-                    self.autocomplete.getSuggestions(current_text, components.getSlashCommands());
-                    if (!self.autocomplete.active) {
+            .special => |sp| {
+                switch (sp) {
+                    .escape => {
+                        // ESC+ESC to open history
+                        self.escape_count += 1;
+                        if (self.escape_count >= 2) {
+                            self.show_history = !self.show_history;
+                            self.show_session_tree = false;
+                            self.show_model_selector = false;
+                            self.escape_count = 0;
+                        }
+                        // Cancel autocomplete on ESC
+                        self.autocomplete.cancel();
                         self.show_autocomplete = false;
-                    }
+                    },
+                    .tab => {
+                        // Tab for autocomplete
+                        const current_text = self.editor.getText();
+
+                        if (!self.show_autocomplete) {
+                            // Start autocomplete
+                            self.autocomplete.getSuggestions(current_text, components.getSlashCommands());
+                            if (self.autocomplete.active) {
+                                self.show_autocomplete = true;
+                            }
+                        } else {
+                            // Cycle through suggestions
+                            self.autocomplete.next();
+                        }
+                    },
+                    .shift_tab => {
+                        // Shift+Tab to go backwards in suggestions
+                        if (self.show_autocomplete) {
+                            self.autocomplete.prev();
+                        }
+                    },
+                    .enter => {
+                        // Submit message
+                        if (self.show_autocomplete) {
+                            // Apply current suggestion if active
+                            if (self.autocomplete.applySuggestion()) |suggestion| {
+                                self.editor.clear();
+                                for (suggestion) |c| {
+                                    self.editor.insertChar(c);
+                                }
+                            }
+                            self.autocomplete.cancel();
+                            self.show_autocomplete = false;
+                        } else {
+                            const text = self.editor.getText();
+                            if (text.len > 0) {
+                                try self.chat_view.addMessage(.user, text);
+                                self.editor.clear();
+                            }
+                        }
+                    },
+                    .backspace => {
+                        self.editor.deleteChar();
+                        // Update autocomplete suggestions
+                        if (self.show_autocomplete) {
+                            const current_text = self.editor.getText();
+                            self.autocomplete.getSuggestions(current_text, components.getSlashCommands());
+                            if (!self.autocomplete.active) {
+                                self.show_autocomplete = false;
+                            }
+                        }
+                    },
+                    .up => {
+                        if (self.show_autocomplete) {
+                            self.autocomplete.prev();
+                        } else if (self.show_session_tree) {
+                            self.tree_view.moveUp();
+                        } else if (self.show_history) {
+                            self.history_view.moveUp();
+                        } else if (self.show_model_selector) {
+                            self.model_selector.moveUp();
+                        } else {
+                            // Editor history navigation - pass the full key
+                            _ = try self.editor.handleKey(key);
+                        }
+                    },
+                    .down => {
+                        if (self.show_autocomplete) {
+                            self.autocomplete.next();
+                        } else if (self.show_session_tree) {
+                            self.tree_view.moveDown();
+                        } else if (self.show_history) {
+                            self.history_view.moveDown();
+                        } else if (self.show_model_selector) {
+                            self.model_selector.moveDown();
+                        } else {
+                            // Editor history navigation - pass the full key
+                            _ = try self.editor.handleKey(key);
+                        }
+                    },
+                    else => {},
                 }
             },
             .char => |c| {
@@ -232,80 +266,7 @@ pub const App = struct {
                     self.show_autocomplete = true;
                 }
             },
-            .up => {
-                if (self.show_autocomplete) {
-                    self.autocomplete.prev();
-                } else if (self.show_session_tree) {
-                    self.tree_view.moveUp();
-                } else if (self.show_history) {
-                    self.history_view.moveUp();
-                } else if (self.show_model_selector) {
-                    self.model_selector.moveUp();
-                } else {
-                    // Editor history navigation
-                    try self.editor.handleKey(key);
-                }
-            },
-            .down => {
-                if (self.show_autocomplete) {
-                    self.autocomplete.next();
-                } else if (self.show_session_tree) {
-                    self.tree_view.moveDown();
-                } else if (self.show_history) {
-                    self.history_view.moveDown();
-                } else if (self.show_model_selector) {
-                    self.model_selector.moveDown();
-                } else {
-                    // Editor history navigation
-                    try self.editor.handleKey(key);
-                }
-            },
-            .page_up => {
-                // Scroll chat view up by page
-                self.chat_view.pageUp();
-            },
-            .page_down => {
-                // Scroll chat view down by page
-                self.chat_view.pageDown();
-            },
-            .home => {
-                // Scroll to top
-                self.chat_view.scrollToTop();
-            },
-            .end => {
-                // Scroll to bottom
-                self.chat_view.scrollToBottom();
-            },
-            .enter => {
-                if (self.show_model_selector) {
-                    // Select model
-                    if (self.model_selector.getSelected()) |model| {
-                        self.current_model = model.id;
-                        self.model_selector.setCurrentModel(model.id);
-                    }
-                    self.show_model_selector = false;
-                } else if (self.show_autocomplete) {
-                    // Apply current suggestion if active
-                    if (self.autocomplete.applySuggestion()) |suggestion| {
-                        self.editor.clear();
-                        for (suggestion) |c| {
-                            self.editor.insertChar(c);
-                        }
-                    }
-                    self.autocomplete.cancel();
-                    self.show_autocomplete = false;
-                } else {
-                    const text = self.editor.getText();
-                    if (text.len > 0) {
-                        try self.chat_view.addMessage(.user, text);
-                        self.editor.clear();
-                    }
-                }
-            },
-            else => {
-                // Pass to editor for other keys
-                try self.editor.handleKey(key);
-            },
+            else => {},
         }
     }
 

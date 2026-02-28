@@ -44,7 +44,7 @@ pub const Autocomplete = struct {
         if (prefix.len == 0) {
             // Show all commands if no prefix
             for (all_commands) |cmd| {
-                self.suggestions.append(.{
+                self.suggestions.append(self.allocator, .{
                     .text = cmd,
                     .description = "",
                 }) catch {};
@@ -53,7 +53,7 @@ pub const Autocomplete = struct {
             // Filter by prefix
             for (all_commands) |cmd| {
                 if (cmd.len >= prefix.len and std.mem.eql(u8, cmd[0..prefix.len], prefix)) {
-                    self.suggestions.append(.{
+                    self.suggestions.append(self.allocator, .{
                         .text = cmd,
                         .description = "",
                     }) catch {};
