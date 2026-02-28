@@ -338,8 +338,8 @@ Parent session: 679f8a3b1a.2b3c4d5e
 **任务**:
 - [x] 3.4.1: 定义AgentEvent枚举类型
 - [x] 3.4.2: 实现EventEmitter结构
-- [ ] 3.4.3: 支持事件订阅/退订
-- [ ] 3.4.4: 实现事件: agent_start, agent_end, turn_start, turn_end, tool_execution_*
+- [x] 3.4.3: 支持事件订阅/退订
+- [x] 3.4.4: 实现事件: agent_start, agent_end, turn_start, turn_end, tool_execution_*
 
 **3.4.1 实现详情**:
 - 扩展 ObserverEvent 枚举添加 pi-mono 风格事件类型
@@ -359,6 +359,25 @@ Parent session: 679f8a3b1a.2b3c4d5e
 - 6 个单元测试全部通过
 - 设计特点: Mutex 保护，copy-on-read，回调在锁外执行
 - 文件: src/observability.zig (lines 71-228, 1587-1750)
+
+**3.4.3 实现详情**:
+- 在 Agent 结构体添加 EventEmitter 字段 (line 112)
+- 实现事件订阅/退订公共接口 (5个方法: subscribe, subscribeFiltered, unsubscribe, emitEvent, getSubscriberCount)
+- 集成到 Agent 初始化流程 (fromConfig, deinit)
+- 更新相关测试 (所有测试 Agent 结构体添加 event_emitter 字段)
+- 已有 agent_start/agent_end 事件发射
+- 测试: 3175/3176 passed
+- 文件: src/agent/root.zig (lines 112, 1122-1157)
+
+**3.4.4 实现详情**:
+- 添加 turn_start/turn_end 事件发射 (lines 467-468, 785-789)
+- 添加 message_start/message_end 事件 (用户消息: lines 520-535, 助手消息: lines 768-784)
+- 添加 tool_execution_start/end 事件 (lines 828-862)
+- 保留 legacy 事件 (tool_call_start/tool_call) 以向后兼容
+- 双事件发射策略: pi-mono 风格 (event_emitter.emit) + legacy (observer.recordEvent)
+- 测试: 3175/3176 passed (1 pre-existing failure, 20 pre-existing leaks)
+- 文件: src/agent/root.zig
+- Phase 3.4 完成: 100% (4/4)
 
 **文件**:
 - `src/agent/root.zig`

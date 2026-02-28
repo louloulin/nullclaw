@@ -11,6 +11,7 @@ const ChatMessage = providers.ChatMessage;
 
 const Agent = @import("root.zig").Agent;
 const OwnedMessage = Agent.OwnedMessage;
+const EventEmitter = @import("../observability.zig").EventEmitter;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Constants
@@ -325,6 +326,7 @@ fn makeTestAgent(allocator: std.mem.Allocator) !Agent {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
         .has_system_prompt = false,

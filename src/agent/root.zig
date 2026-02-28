@@ -517,10 +517,22 @@ pub const Agent = struct {
             try self.allocator.dupe(u8, user_message);
         errdefer self.allocator.free(enriched);
 
+        // Emit message_start event (pi-mono style)
+        const user_msg = observability.AgentMessage{
+            .role = "user",
+            .content = enriched,
+        };
+        const msg_start_event = ObserverEvent{ .message_start = .{ .message = user_msg } };
+        self.event_emitter.emit(&msg_start_event);
+
         try self.history.append(self.allocator, .{
             .role = .user,
             .content = enriched,
         });
+
+        // Emit message_end event (pi-mono style)
+        const msg_end_event = ObserverEvent{ .message_end = .{ .message = user_msg } };
+        self.event_emitter.emit(&msg_end_event);
 
         // Record agent event
         const start_event = ObserverEvent{ .llm_request = .{
@@ -753,11 +765,23 @@ pub const Agent = struct {
                     break :blk try std.fmt.allocPrint(self.allocator, "[Context compacted]\n\n{s}", .{display_text});
                 } else try self.allocator.dupe(u8, display_text);
 
+                // Emit message_start event (pi-mono style)
+                const assistant_msg = observability.AgentMessage{
+                    .role = "assistant",
+                    .content = display_text,
+                };
+                const asst_msg_start = ObserverEvent{ .message_start = .{ .message = assistant_msg } };
+                self.event_emitter.emit(&asst_msg_start);
+
                 // Dupe from display_text directly (not from final_text) to avoid double-dupe
                 try self.history.append(self.allocator, .{
                     .role = .assistant,
                     .content = try self.allocator.dupe(u8, display_text),
                 });
+
+                // Emit message_end event (pi-mono style)
+                const asst_msg_end = ObserverEvent{ .message_end = .{ .message = assistant_msg } };
+                self.event_emitter.emit(&asst_msg_end);
 
                 // Auto-compaction before hard trimming to preserve context
                 self.last_turn_compacted = self.autoCompactHistory() catch false;
@@ -825,6 +849,16 @@ pub const Agent = struct {
             try results_buf.ensureTotalCapacity(self.allocator, parsed_calls.len);
 
             for (parsed_calls) |call| {
+                // Emit tool_execution_start (pi-mono style)
+                const tool_call_id = call.tool_call_id orelse "unknown";
+                const tool_exec_start = ObserverEvent{ .tool_execution_start = .{
+                    .tool_call_id = tool_call_id,
+                    .tool_name = call.name,
+                    .args = call.arguments_json,
+                } };
+                self.event_emitter.emit(&tool_exec_start);
+
+                // Emit legacy tool_call_start (backward compatibility)
                 const tool_start_event = ObserverEvent{ .tool_call_start = .{ .tool = call.name } };
                 self.observer.recordEvent(&tool_start_event);
 
@@ -832,6 +866,16 @@ pub const Agent = struct {
                 const result = self.executeTool(call);
                 const tool_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - tool_timer)));
 
+                // Emit tool_execution_end (pi-mono style)
+                const tool_exec_end = ObserverEvent{ .tool_execution_end = .{
+                    .tool_call_id = tool_call_id,
+                    .tool_name = call.name,
+                    .result = result.output,
+                    .is_error = !result.success,
+                } };
+                self.event_emitter.emit(&tool_exec_end);
+
+                // Emit legacy tool_call (backward compatibility)
                 const tool_event = ObserverEvent{ .tool_call = .{
                     .tool = call.name,
                     .duration_ms = tool_duration,
@@ -1118,6 +1162,42 @@ pub const Agent = struct {
         }
         return result;
     }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Event Subscription API (Phase 3.4.3)
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /// Subscribe to all agent events.
+    /// Returns a subscription ID that can be used to unsubscribe.
+    /// Callback is invoked synchronously when events are emitted.
+    pub fn subscribe(self: *Agent, callback: observability.EventCallback) !usize {
+        return self.event_emitter.subscribe(callback);
+    }
+
+    /// Subscribe to specific event type (filtered).
+    /// Only events matching the tag will trigger the callback.
+    /// Returns a subscription ID that can be used to unsubscribe.
+    pub fn subscribeFiltered(self: *Agent, callback: observability.EventCallback, tag: observability.ObserverEventTag) !usize {
+        return self.event_emitter.subscribeFiltered(callback, tag);
+    }
+
+    /// Unsubscribe from events using the subscription ID returned by subscribe/subscribeFiltered.
+    /// Safe to call with invalid IDs (no-ops).
+    pub fn unsubscribe(self: *Agent, index: usize) void {
+        self.event_emitter.unsubscribe(index);
+    }
+
+    /// Emit an event to all subscribers (internal use).
+    /// This is primarily used by the Agent itself during lifecycle events,
+    /// but can also be used for custom event injection if needed.
+    pub fn emitEvent(self: *Agent, event: *const ObserverEvent) void {
+        self.event_emitter.emit(event);
+    }
+
+    /// Get current subscriber count (for monitoring/testing).
+    pub fn getSubscriberCount(self: *Agent) usize {
+        return self.event_emitter.getSubscriberCount();
+    }
 };
 
 pub const cli = @import("cli.zig");
@@ -1166,6 +1246,7 @@ test "Agent trim history preserves system prompt" {
         .max_tool_iterations = 10,
         .max_history_messages = 5,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
         .has_system_prompt = false,
@@ -1220,6 +1301,7 @@ test "Agent clear history" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
         .has_system_prompt = true,
@@ -1339,6 +1421,7 @@ test "Agent initial state" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
         .has_system_prompt = false,
@@ -1366,6 +1449,7 @@ test "Agent tokens tracking" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
         .has_system_prompt = false,
@@ -1394,6 +1478,7 @@ test "Agent trimHistory no-op when under limit" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
         .has_system_prompt = false,
@@ -1429,6 +1514,7 @@ test "Agent trimHistory without system prompt" {
         .max_tool_iterations = 10,
         .max_history_messages = 3,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
         .has_system_prompt = false,
@@ -1464,6 +1550,7 @@ test "Agent clearHistory resets all state" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
         .has_system_prompt = true,
@@ -1508,6 +1595,7 @@ test "Agent buildMessageSlice" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
         .has_system_prompt = false,
@@ -1557,6 +1645,7 @@ test "Agent trimHistory keeps most recent messages" {
         .max_tool_iterations = 10,
         .max_history_messages = 3,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
         .has_system_prompt = false,
@@ -1600,6 +1689,7 @@ test "Agent clearHistory then add messages" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
         .has_system_prompt = true,
@@ -1637,6 +1727,7 @@ fn makeTestAgent(allocator: std.mem.Allocator) !Agent {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
         .history = .empty,
         .total_tokens = 0,
         .has_system_prompt = false,
@@ -1761,6 +1852,10 @@ test "Agent streaming fields default to null" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
     };
     defer agent.deinit();
 
@@ -1816,6 +1911,10 @@ test "Agent streaming fields can be set" {
         .max_tool_iterations = 10,
         .max_history_messages = 50,
         .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
     };
     defer agent.deinit();
 
