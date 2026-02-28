@@ -312,7 +312,7 @@ pub const LogObserver = struct {
 
             // Message lifecycle
             .message_start => |e| std.log.info("message.start role={s}", .{e.message.role}),
-            .message_update => |e| std.log.info("message.update role={s} event_type={}", .{ e.message.role, @intFromEnum(e.assistant_event) }),
+            .message_update => |e| std.log.info("message.update role={s} event_type={d}", .{ e.message.role, @intFromEnum(e.assistant_event) }),
             .message_end => |e| std.log.info("message.end role={s}", .{e.message.role}),
 
             // LLM requests/responses

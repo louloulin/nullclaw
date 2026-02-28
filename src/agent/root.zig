@@ -423,7 +423,7 @@ pub const Agent = struct {
 
         // Format: timestamp_hex.random_hex (e.g., 679f8a3b.1a2b3c4d5e6f7a8b9)
         const hex_chars = "0123456789abcdef";
-        var buf: [26]u8 = undefined; // 10 + 1 + 8 + 1 (timestamp + . + random + null)
+        var buf: [27]u8 = undefined; // 10 + 1 + 16 (timestamp + . + random)
 
         // Convert timestamp to hex (10 hex chars for 64-bit timestamp)
         buf[0] = hex_chars[(timestamp >> 36) & 0xf];
