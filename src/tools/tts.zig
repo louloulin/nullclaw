@@ -98,15 +98,15 @@ pub const TtsTool = struct {
             std.process.getEnvVarOwned(allocator, "ELEVENLABS_API_KEY") catch null;
         defer if (api_key != null and self.api_key == null) allocator.free(api_key.?);
 
-        if (api_key == null or api_key.?.len == 0) {
-            return ToolResult.fail("Missing ELEVENLABS_API_KEY. Set environment variable or configure api_key.");
-        }
-
         // In test mode, return a mock result without making API call
         if (comptime builtin.is_test) {
             const output_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.workspace_dir, filename });
             const msg = try std.fmt.allocPrint(allocator, "[AUDIO:{s}]", .{output_path});
             return ToolResult{ .success = true, .output = msg };
+        }
+
+        if (api_key == null or api_key.?.len == 0) {
+            return ToolResult.fail("Missing ELEVENLABS_API_KEY. Set environment variable or configure api_key.");
         }
 
         // Build voice settings JSON

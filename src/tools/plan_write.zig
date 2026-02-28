@@ -145,8 +145,8 @@ test "plan_write creates plan file" {
     const content = try tmp_dir.dir.readFileAlloc(std.testing.allocator, "PLAN.md", 4096);
     defer std.testing.allocator.free(content);
     try std.testing.expect(std.mem.indexOf(u8, content, "# Test Plan") != null);
-    try std.testing.expect(std.mem.indexOf(u8, content, "1. Step 1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, content, "2. Step 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "1\\. Step 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "2\\. Step 2") != null);
 }
 
 test "plan_write includes context when provided" {

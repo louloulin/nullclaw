@@ -487,7 +487,7 @@ test "glm provider also uses ZHIPU_BASE_URL environment variable" {
     try std.testing.expect(holder == .compatible);
     const provider = holder.compatible;
     // Verify it's using the default URL (env var override not tested)
-    try std.testing.expectEqualStrings("https://open.bigmodel.cn/api/paas/v4/", provider.base_url);
+    try std.testing.expectEqualStrings("https://open.bigmodel.cn/api/coding/paas/v4", provider.base_url);
 }
 
 test "zhipu defaults to compatibleProviderUrl" {

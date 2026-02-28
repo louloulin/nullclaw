@@ -52,7 +52,6 @@ pub const OAuthToken = struct {
 
         const access_token = obj.get("access_token") orelse return error.MissingAccessToken;
         const refresh_token = obj.get("refresh_token") orelse return error.MissingRefreshToken;
-        const expires_in = obj.get("expires_in") orelse return error.MissingExpiresIn;
 
         const access_str = switch (access_token) {
             .string => |s| try allocator.dupe(u8, s),
@@ -64,13 +63,18 @@ pub const OAuthToken = struct {
             else => return error.InvalidRefreshToken,
         };
 
-        const expires_in_int = switch (expires_in) {
+        // Support both expires_in (relative seconds) and expires_at (absolute timestamp)
+        const expires_at: i64 = if (obj.get("expires_at")) |ea| switch (ea) {
             .integer => |i| i,
             .float => |f| @as(i64, @intFromFloat(f)),
             else => return error.InvalidExpiresIn,
+        } else if (obj.get("expires_in")) |ei| switch (ei) {
+            .integer => |i| std.time.timestamp() + i,
+            .float => |f| std.time.timestamp() + @as(i64, @intFromFloat(f)),
+            else => return error.InvalidExpiresIn,
+        } else {
+            return error.MissingExpiresIn;
         };
-
-        const expires_at = std.time.timestamp() + expires_in_int;
 
         const token_type = if (obj.get("token_type")) |tt| switch (tt) {
             .string => |s| try allocator.dupe(u8, s),
