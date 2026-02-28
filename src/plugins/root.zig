@@ -34,6 +34,13 @@ pub const manifest = @import("manifest.zig");
 pub const loader = @import("loader.zig");
 pub const registry = @import("registry.zig");
 pub const dynamic_loader = @import("dynamic_loader.zig");
+pub const discovery = @import("discovery.zig");
+
+// Re-export main types from discovery
+pub const PluginDiscovery = discovery.PluginDiscovery;
+pub const DiscoveryConfig = discovery.DiscoveryConfig;
+pub const SearchPriority = discovery.SearchPriority;
+pub const SearchPath = discovery.SearchPath;
 
 // Re-export main types from manifest
 pub const PluginManifest = manifest.PluginManifest;

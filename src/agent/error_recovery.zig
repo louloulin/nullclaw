@@ -298,7 +298,8 @@ pub const ErrorRecovery = struct {
     }
 
     /// Calculate retry delay with optional exponential backoff
-    fn calculateDelay(self: *const ErrorRecovery, attempt: u32) u32 {
+    /// Public method to allow external calculation of delays
+    pub fn calculateDelay(self: *const ErrorRecovery, attempt: u32) u32 {
         var delay = self.config.retry_delay_ms * attempt;
         if (self.config.exponential_backoff) {
             delay = self.config.retry_delay_ms * std.math.pow(u32, 2, attempt - 1);

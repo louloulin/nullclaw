@@ -543,7 +543,7 @@ test "parse plugin manifest" {
     ;
 
     const allocator = std.testing.allocator;
-    const manifest = try PluginManifest.parse(allocator, json);
+    var manifest = try PluginManifest.parse(allocator, json);
     defer manifest.deinit();
 
     try std.testing.expectEqualStrings("test-plugin", manifest.id);

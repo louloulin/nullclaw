@@ -82,6 +82,10 @@ pub const Agent = struct {
     /// Context pointer passed to stream_callback.
     stream_ctx: ?*anyopaque = null,
 
+    /// Error recovery manager for retry/backoff strategies.
+    /// Null means use default configuration.
+    error_recovery: ?error_recovery.ErrorRecovery = null,
+
     /// Conversation history — owned, growable list.
     history: std.ArrayListUnmanaged(OwnedMessage) = .empty,
 
@@ -154,16 +158,52 @@ pub const Agent = struct {
             .total_tokens = 0,
             .has_system_prompt = false,
             .last_turn_compacted = false,
+            .error_recovery = error_recovery.ErrorRecovery.init(allocator, .{
+                .max_retries = cfg.reliability.provider_retries,
+                .retry_delay_ms = @truncate(cfg.reliability.provider_backoff_ms),
+                .exponential_backoff = true,
+                .max_retry_delay_ms = 30000,
+                .fallback_enabled = true,
+                .max_errors_before_ask = 5,
+            }),
         };
     }
 
     pub fn deinit(self: *Agent) void {
+        if (self.error_recovery) |*er| {
+            er.deinit();
+        }
         if (self.model_name_owned) self.allocator.free(self.model_name);
         for (self.history.items) |*msg| {
             msg.deinit(self.allocator);
         }
         self.history.deinit(self.allocator);
         self.allocator.free(self.tool_specs);
+    }
+
+    /// Get error recovery config with sensible defaults
+    fn getErrorRecoveryConfig(self: *const Agent) error_recovery.ErrorRecoveryConfig {
+        if (self.error_recovery) |er| {
+            return er.config;
+        }
+        return .{
+            .max_retries = 3,
+            .retry_delay_ms = 1000,
+            .exponential_backoff = true,
+            .max_retry_delay_ms = 30000,
+            .fallback_enabled = true,
+            .max_errors_before_ask = 5,
+        };
+    }
+
+    /// Calculate retry delay with exponential backoff
+    fn getRetryDelay(self: *const Agent, attempt: u32) u32 {
+        const config = self.getErrorRecoveryConfig();
+        var delay = config.retry_delay_ms * attempt;
+        if (config.exponential_backoff) {
+            delay = config.retry_delay_ms * std.math.pow(u32, 2, attempt - 1);
+        }
+        return @min(delay, config.max_retry_delay_ms);
     }
 
     /// Estimate total tokens in conversation history.
@@ -320,7 +360,7 @@ pub const Agent = struct {
             const arena = iter_arena.allocator();
 
             // Build messages slice for provider (arena-owned; freed at end of iteration)
-            const messages = blk: {
+            var messages = blk: {
                 const m = try arena.alloc(ChatMessage, self.history.items.len);
                 for (self.history.items, 0..) |*msg, i| {
                     m[i] = msg.toChatMessage();
@@ -331,96 +371,68 @@ pub const Agent = struct {
             const timer_start = std.time.milliTimestamp();
             const is_streaming = self.stream_callback != null and self.provider.supportsStreaming();
 
-            // Call provider: streaming (no retries, no native tools) or blocking with retry
+            // Call provider: streaming (with retry) or blocking (with retry)
             var response: ChatResponse = undefined;
             if (is_streaming) {
-                const stream_result = self.provider.streamChat(
-                    self.allocator,
-                    .{
-                        .messages = messages,
-                        .model = self.model_name,
-                        .temperature = self.temperature,
-                        .max_tokens = self.max_tokens,
-                        .tools = null,
-                        .timeout_secs = self.message_timeout_secs,
-                        .reasoning_effort = self.reasoning_effort,
-                    },
-                    self.model_name,
-                    self.temperature,
-                    self.stream_callback.?,
-                    self.stream_ctx.?,
-                ) catch |err| {
-                    const fail_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - timer_start)));
-                    const fail_event = ObserverEvent{ .llm_response = .{
-                        .provider = self.provider.getName(),
-                        .model = self.model_name,
-                        .duration_ms = fail_duration,
-                        .success = false,
-                        .error_message = @errorName(err),
-                    } };
-                    self.observer.recordEvent(&fail_event);
-                    return err;
-                };
-                response = ChatResponse{
-                    .content = stream_result.content,
-                    .tool_calls = &.{},
-                    .usage = stream_result.usage,
-                    .model = stream_result.model,
-                };
+                // Phase 2.8: Streaming with retry and exponential backoff
+                var stream_retry_count: u32 = 0;
+                const max_stream_retries = self.getErrorRecoveryConfig().max_retries;
+
+                while (true) {
+                    const stream_result = self.provider.streamChat(
+                        self.allocator,
+                        .{
+                            .messages = messages,
+                            .model = self.model_name,
+                            .temperature = self.temperature,
+                            .max_tokens = self.max_tokens,
+                            .tools = null,
+                            .timeout_secs = self.message_timeout_secs,
+                            .reasoning_effort = self.reasoning_effort,
+                        },
+                        self.model_name,
+                        self.temperature,
+                        self.stream_callback.?,
+                        self.stream_ctx.?,
+                    ) catch |err| {
+                        const fail_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - timer_start)));
+                        const fail_event = ObserverEvent{ .llm_response = .{
+                            .provider = self.provider.getName(),
+                            .model = self.model_name,
+                            .duration_ms = fail_duration,
+                            .success = false,
+                            .error_message = @errorName(err),
+                        } };
+                        self.observer.recordEvent(&fail_event);
+
+                        // Check if we should retry
+                        stream_retry_count += 1;
+                        if (stream_retry_count > max_stream_retries) {
+                            return err;
+                        }
+
+                        // Calculate delay with exponential backoff
+                        const delay_ms = self.getRetryDelay(stream_retry_count);
+                        log.info("Streaming retry #{d} after {d}ms", .{ stream_retry_count, delay_ms });
+                        std.Thread.sleep(delay_ms * std.time.ns_per_ms);
+                        continue;
+                    };
+
+                    response = ChatResponse{
+                        .content = stream_result.content,
+                        .tool_calls = &.{},
+                        .usage = stream_result.usage,
+                        .model = stream_result.model,
+                    };
+                    break;
+                }
             } else {
-                response = self.provider.chat(
-                    self.allocator,
-                    .{
-                        .messages = messages,
-                        .model = self.model_name,
-                        .temperature = self.temperature,
-                        .max_tokens = self.max_tokens,
-                        .tools = if (self.provider.supportsNativeTools()) self.tool_specs else null,
-                        .timeout_secs = self.message_timeout_secs,
-                        .reasoning_effort = self.reasoning_effort,
-                    },
-                    self.model_name,
-                    self.temperature,
-                ) catch |err| retry_blk: {
-                    // Record the failed attempt
-                    const fail_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - timer_start)));
-                    const fail_event = ObserverEvent{ .llm_response = .{
-                        .provider = self.provider.getName(),
-                        .model = self.model_name,
-                        .duration_ms = fail_duration,
-                        .success = false,
-                        .error_message = @errorName(err),
-                    } };
-                    self.observer.recordEvent(&fail_event);
+                // Phase 2.7: Blocking with retry and exponential backoff
+                var retry_count: u32 = 0;
+                const max_retries = self.getErrorRecoveryConfig().max_retries;
 
-                    // Context exhaustion: compact immediately before first retry
-                    const err_name = @errorName(err);
-                    if (providers.reliable.isContextExhausted(err_name) and
-                        self.history.items.len > compaction.CONTEXT_RECOVERY_MIN_HISTORY and
-                        self.forceCompressHistory())
-                    {
-                        self.context_was_compacted = true;
-                        const recovery_msgs = self.buildMessageSlice() catch return err;
-                        defer self.allocator.free(recovery_msgs);
-                        break :retry_blk self.provider.chat(
-                            self.allocator,
-                            .{
-                                .messages = recovery_msgs,
-                                .model = self.model_name,
-                                .temperature = self.temperature,
-                                .max_tokens = self.max_tokens,
-                                .tools = if (self.provider.supportsNativeTools()) self.tool_specs else null,
-                                .timeout_secs = self.message_timeout_secs,
-                                .reasoning_effort = self.reasoning_effort,
-                            },
-                            self.model_name,
-                            self.temperature,
-                        ) catch return err;
-                    }
-
-                    // Retry once
-                    std.Thread.sleep(500 * std.time.ns_per_ms);
-                    break :retry_blk self.provider.chat(
+                while (true) {
+                    response = self.provider.chat(
                         self.allocator,
                         .{
                             .messages = messages,
@@ -433,31 +445,47 @@ pub const Agent = struct {
                         },
                         self.model_name,
                         self.temperature,
-                    ) catch |retry_err| {
-                        // Context exhaustion recovery: if we have enough history,
-                        // force-compress and retry once more
-                        if (self.history.items.len > compaction.CONTEXT_RECOVERY_MIN_HISTORY and self.forceCompressHistory()) {
-                            self.context_was_compacted = true;
-                            const recovery_msgs = self.buildMessageSlice() catch return retry_err;
-                            defer self.allocator.free(recovery_msgs);
-                            break :retry_blk self.provider.chat(
-                                self.allocator,
-                                .{
-                                    .messages = recovery_msgs,
-                                    .model = self.model_name,
-                                    .temperature = self.temperature,
-                                    .max_tokens = self.max_tokens,
-                                    .tools = if (self.provider.supportsNativeTools()) self.tool_specs else null,
-                                    .timeout_secs = self.message_timeout_secs,
-                                    .reasoning_effort = self.reasoning_effort,
-                                },
-                                self.model_name,
-                                self.temperature,
-                            ) catch return retry_err;
+                    ) catch |err| {
+                        // Record the failed attempt
+                        const fail_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - timer_start)));
+                        const fail_event = ObserverEvent{ .llm_response = .{
+                            .provider = self.provider.getName(),
+                            .model = self.model_name,
+                            .duration_ms = fail_duration,
+                            .success = false,
+                            .error_message = @errorName(err),
+                        } };
+                        self.observer.recordEvent(&fail_event);
+
+                        // Check if we should retry
+                        retry_count += 1;
+                        if (retry_count > max_retries) {
+                            return err;
                         }
-                        return retry_err;
+
+                        // Context exhaustion: compact immediately before retry
+                        const err_name = @errorName(err);
+                        if (providers.reliable.isContextExhausted(err_name) and
+                            self.history.items.len > compaction.CONTEXT_RECOVERY_MIN_HISTORY and
+                            self.forceCompressHistory())
+                        {
+                            self.context_was_compacted = true;
+                            const recovery_msgs = self.buildMessageSlice() catch return err;
+                            defer self.allocator.free(recovery_msgs);
+                            messages = recovery_msgs;
+                            // Retry with compacted context - no delay needed
+                            continue;
+                        }
+
+                        // Calculate delay with exponential backoff
+                        const delay_ms = self.getRetryDelay(retry_count);
+                        log.info("Retry #{d} after {d}ms for error: {s}", .{ retry_count, delay_ms, err_name });
+                        std.Thread.sleep(delay_ms * std.time.ns_per_ms);
+                        continue;
                     };
-                };
+                    // Success - break out of retry loop
+                    break;
+                }
             }
 
             const duration_ms: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - timer_start)));
@@ -1421,6 +1449,14 @@ fn makeTestAgent(allocator: std.mem.Allocator) !Agent {
         .history = .empty,
         .total_tokens = 0,
         .has_system_prompt = false,
+        .error_recovery = error_recovery.ErrorRecovery.init(allocator, .{
+            .max_retries = 3,
+            .retry_delay_ms = 1000,
+            .exponential_backoff = true,
+            .max_retry_delay_ms = 30000,
+            .fallback_enabled = true,
+            .max_errors_before_ask = 5,
+        }),
     };
 }
 

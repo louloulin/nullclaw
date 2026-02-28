@@ -142,12 +142,11 @@ pub const PluginLoader = struct {
 
     /// Load a single plugin manifest from a file path.
     pub fn loadManifest(loader: *Self, path: []const u8) !PluginManifest {
-        _ = loader;
-        var manifest = try PluginManifest.loadFromFile(loader.allocator, path);
-        errdefer manifest.deinit();
+        var m = try PluginManifest.loadFromFile(loader.allocator, path);
+        errdefer m.deinit();
 
-        try manifest.validate();
-        return manifest;
+        try m.validate();
+        return m;
     }
 };
 
