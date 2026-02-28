@@ -19,6 +19,7 @@ const Memory = memory_mod.Memory;
 const observability = @import("../observability.zig");
 const Observer = observability.Observer;
 const ObserverEvent = observability.ObserverEvent;
+const EventEmitter = observability.EventEmitter;
 const SecurityPolicy = @import("../security/policy.zig").SecurityPolicy;
 const SandboxManager = @import("../sandbox/manager.zig").SandboxManager;
 
@@ -107,6 +108,12 @@ pub const Agent = struct {
     /// Parent session ID for branching (when forked from another session).
     parent_session_id: ?[]const u8 = null,
 
+    /// Event emitter for event-driven architecture (pi-mono alignment).
+    event_emitter: EventEmitter,
+
+    /// Agent start timestamp for agent_end event duration calculation.
+    start_timestamp_ms: i64 = 0,
+
     /// An owned copy of a ChatMessage, where content is heap-allocated.
     pub const OwnedMessage = struct {
         role: providers.Role,
@@ -143,6 +150,19 @@ pub const Agent = struct {
             };
         }
 
+        // Initialize event emitter
+        var event_emitter = EventEmitter.init(allocator);
+
+        // Record start timestamp
+        const start_time = std.time.milliTimestamp();
+
+        // Emit agent_start event
+        const start_event = ObserverEvent{ .agent_start = .{
+            .provider = provider_i.getName(),
+            .model = cfg.default_model orelse "anthropic/claude-sonnet-4",
+        } };
+        event_emitter.emit(&start_event);
+
         return .{
             .allocator = allocator,
             .provider = provider_i,
@@ -150,6 +170,8 @@ pub const Agent = struct {
             .tool_specs = specs,
             .mem = mem,
             .observer = observer_i,
+            .event_emitter = event_emitter,
+            .start_timestamp_ms = start_time,
             .model_name = cfg.default_model orelse "anthropic/claude-sonnet-4",
             .temperature = cfg.default_temperature,
             .workspace_dir = cfg.workspace_dir,
@@ -179,6 +201,20 @@ pub const Agent = struct {
     }
 
     pub fn deinit(self: *Agent) void {
+        // Calculate duration
+        const duration_ms: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - self.start_timestamp_ms)));
+
+        // Emit agent_end event before cleanup
+        const end_event = ObserverEvent{ .agent_end = .{
+            .duration_ms = duration_ms,
+            .tokens_used = self.total_tokens,
+            .messages = &.{},
+        } };
+        self.event_emitter.emit(&end_event);
+
+        // Cleanup event emitter
+        self.event_emitter.deinit();
+
         if (self.error_recovery) |*er| {
             er.deinit();
         }
@@ -271,6 +307,8 @@ pub const Agent = struct {
                 try self.allocator.dupe(u8, sid)
             else
                 null,
+            .event_emitter = EventEmitter.init(self.allocator),
+            .start_timestamp_ms = std.time.milliTimestamp(),
         };
 
         // Copy history from parent to forked agent
@@ -425,6 +463,10 @@ pub const Agent = struct {
     /// Execute a single conversation turn: send messages to LLM, parse tool calls,
     /// execute tools, and loop until a final text response is produced.
     pub fn turn(self: *Agent, user_message: []const u8) ![]const u8 {
+        // Emit turn_start event
+        const turn_start_event = ObserverEvent{ .turn_start = {} };
+        self.event_emitter.emit(&turn_start_event);
+
         self.context_was_compacted = false;
 
         // Handle slash commands before sending to LLM (saves tokens)
@@ -734,6 +776,17 @@ pub const Agent = struct {
 
                 const complete_event = ObserverEvent{ .turn_complete = {} };
                 self.observer.recordEvent(&complete_event);
+
+                // Emit turn_end event
+                const turn_end_msg = observability.AgentMessage{
+                    .role = "assistant",
+                    .content = final_text,
+                };
+                const turn_end_event = ObserverEvent{ .turn_end = .{
+                    .message = turn_end_msg,
+                    .tool_results = &.{},
+                } };
+                self.event_emitter.emit(&turn_end_event);
 
                 // Free provider response fields (content, tool_calls, model)
                 // All borrows have been duped into final_text and history at this point.

@@ -79,6 +79,7 @@ pub const whisper = @import("whisper.zig");
 pub const wake_word = @import("wake_word.zig");
 pub const talk_mode = @import("talk_mode.zig");
 pub const browser_open = @import("browser_open.zig");
+pub const plan_write = @import("plan_write.zig");
 pub const hardware_info = @import("hardware_info.zig");
 pub const hardware_memory = @import("hardware_memory.zig");
 pub const cron_add = @import("cron_add.zig");
@@ -323,6 +324,11 @@ pub fn allTools(
     const et2 = try allocator.create(file_edit.FileEditTool);
     et2.* = .{ .workspace_dir = workspace_dir, .allowed_paths = opts.allowed_paths, .max_file_size = tc.max_file_size_bytes };
     try list.append(allocator, et2.tool());
+
+    // Planning tool (Phase 3.3.1 - pi-mono philosophy: write plans to files)
+    const pwt = try allocator.create(plan_write.PlanWriterTool);
+    pwt.* = .{ .workspace_dir = workspace_dir };
+    try list.append(allocator, pwt.tool());
 
     const gt = try allocator.create(git.GitTool);
     gt.* = .{ .workspace_dir = workspace_dir };

@@ -1,18 +1,63 @@
 const std = @import("std");
 
 /// Events the observer can record.
+/// Based on pi-mono AgentEvent design with comprehensive lifecycle tracking.
 pub const ObserverEvent = union(enum) {
+    // Agent lifecycle
     agent_start: struct { provider: []const u8, model: []const u8 },
+    agent_end: struct { duration_ms: u64, tokens_used: ?u64, messages: []const AgentMessage },
+
+    // Turn lifecycle - one response + any tool calls/results
+    turn_start: void,
+    turn_end: struct { message: AgentMessage, tool_results: []const ToolResultMessage },
+
+    // Message lifecycle - for user, assistant, and tool result messages
+    message_start: struct { message: AgentMessage },
+    message_update: struct { message: AgentMessage, assistant_event: AssistantMessageEvent },
+    message_end: struct { message: AgentMessage },
+
+    // LLM requests/responses (existing for backward compatibility)
     llm_request: struct { provider: []const u8, model: []const u8, messages_count: usize },
     llm_response: struct { provider: []const u8, model: []const u8, duration_ms: u64, success: bool, error_message: ?[]const u8 },
-    agent_end: struct { duration_ms: u64, tokens_used: ?u64 },
+
+    // Tool execution lifecycle (extended from pi-mono)
+    tool_execution_start: struct { tool_call_id: []const u8, tool_name: []const u8, args: ?[]const u8 },
+    tool_execution_update: struct { tool_call_id: []const u8, tool_name: []const u8, args: ?[]const u8, partial_result: ?[]const u8 },
+    tool_execution_end: struct { tool_call_id: []const u8, tool_name: []const u8, result: ?[]const u8, is_error: bool },
+
+    // Legacy tool events (for backward compatibility)
     tool_call_start: struct { tool: []const u8 },
     tool_call: struct { tool: []const u8, duration_ms: u64, success: bool },
     tool_iterations_exhausted: struct { iterations: u32 },
+
+    // Other events
     turn_complete: void,
     channel_message: struct { channel: []const u8, direction: []const u8 },
     heartbeat_tick: void,
     err: struct { component: []const u8, message: []const u8 },
+};
+
+/// Minimal AgentMessage representation for event payloads.
+pub const AgentMessage = struct {
+    role: []const u8,
+    content: []const u8,
+};
+
+/// Tool result message representation.
+pub const ToolResultMessage = struct {
+    tool_call_id: []const u8,
+    result: []const u8,
+    is_error: bool,
+};
+
+/// Assistant message event for streaming updates (from pi-mono).
+pub const AssistantMessageEvent = union(enum) {
+    metadata: struct { model: ?[]const u8, finish_reason: ?[]const u8 },
+    content_delta: struct { delta: []const u8 },
+    content_done: void,
+    tool_call_start: struct { tool_call_id: []const u8, tool_name: []const u8 },
+    tool_call_delta: struct { tool_call_id: []const u8, delta: []const u8 },
+    tool_call_done: struct { tool_call_id: []const u8 },
 };
 
 /// Numeric metrics.
@@ -22,6 +67,165 @@ pub const ObserverMetric = union(enum) {
     active_sessions: u64,
     queue_depth: u64,
 };
+
+// ── EventEmitter ────────────────────────────────────────────────────────
+
+/// Event callback function type.
+/// Called when an event is emitted to subscribers.
+pub const EventCallback = *const fn (event: *const ObserverEvent) void;
+
+/// Event subscription entry.
+const Subscription = struct {
+    callback: EventCallback,
+    // Optional filter: if set, only events matching this tag trigger the callback
+    filter: ?ObserverEventTag = null,
+    // Active flag for removed subscriptions
+    active: bool = true,
+};
+
+/// Event tag for filtering subscriptions (matches ObserverEvent variants).
+pub const ObserverEventTag = enum {
+    agent_start,
+    agent_end,
+    turn_start,
+    turn_end,
+    message_start,
+    message_update,
+    message_end,
+    llm_request,
+    llm_response,
+    tool_execution_start,
+    tool_execution_update,
+    tool_execution_end,
+    tool_call_start,
+    tool_call,
+    tool_iterations_exhausted,
+    turn_complete,
+    channel_message,
+    heartbeat_tick,
+    err,
+};
+
+/// EventEmitter - Observer pattern implementation for event-driven architecture.
+/// Based on pi-mono design with thread-safe subscriber management.
+///
+/// Features:
+/// - Subscribe/unsubscribe to events with optional filtering
+/// - Thread-safe subscriber list (mutex protected)
+/// - Efficient emit with callback invocation
+/// - Memory-safe with allocator-backed subscriber list
+pub const EventEmitter = struct {
+    allocator: std.mem.Allocator,
+    mutex: std.Thread.Mutex,
+    subscribers: std.ArrayList(Subscription),
+
+    /// Initialize a new EventEmitter.
+    pub fn init(allocator: std.mem.Allocator) EventEmitter {
+        return .{
+            .allocator = allocator,
+            .mutex = std.Thread.Mutex{},
+            .subscribers = .empty,
+        };
+    }
+
+    /// Clean up subscriber list.
+    pub fn deinit(self: *EventEmitter) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.subscribers.deinit(self.allocator);
+    }
+
+    /// Subscribe to all events.
+    /// Returns a subscription ID (currently just the index).
+    pub fn subscribe(self: *EventEmitter, callback: EventCallback) !usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        try self.subscribers.append(self.allocator, .{ .callback = callback, .filter = null, .active = true });
+        return self.subscribers.items.len - 1;
+    }
+
+    /// Subscribe to specific event type (filtered).
+    /// Only events matching the tag will trigger the callback.
+    pub fn subscribeFiltered(self: *EventEmitter, callback: EventCallback, tag: ObserverEventTag) !usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        try self.subscribers.append(self.allocator, .{ .callback = callback, .filter = tag, .active = true });
+        return self.subscribers.items.len - 1;
+    }
+
+    /// Unsubscribe by index.
+    /// Safe to call with invalid indices (no-ops).
+    pub fn unsubscribe(self: *EventEmitter, index: usize) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (index < self.subscribers.items.len) {
+            // Mark as removed
+            self.subscribers.items[index].active = false;
+        }
+    }
+
+    /// Emit an event to all matching subscribers.
+    /// Thread-safe: copies subscriber list under lock, then invokes callbacks.
+    pub fn emit(self: *EventEmitter, event: *const ObserverEvent) void {
+        // Get event tag for filtering
+        const tag = getEventTag(event);
+
+        // Copy subscriber list under lock (minimal critical section)
+        self.mutex.lock();
+        const subscribers_copy = self.allocator.dupe(Subscription, self.subscribers.items) catch return;
+        self.mutex.unlock();
+        defer self.allocator.free(subscribers_copy);
+
+        // Invoke callbacks outside lock (prevents deadlocks)
+        for (subscribers_copy) |sub| {
+            // Skip removed subscriptions
+            if (!sub.active) continue;
+
+            // Check filter
+            if (sub.filter) |filter_tag| {
+                if (filter_tag != tag) continue;
+            }
+
+            // Invoke callback
+            sub.callback(event);
+        }
+    }
+
+    /// Get current subscriber count (for monitoring/testing).
+    pub fn getSubscriberCount(self: *EventEmitter) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.subscribers.items.len;
+    }
+};
+
+/// Extract event tag from ObserverEvent for filtering.
+fn getEventTag(event: *const ObserverEvent) ObserverEventTag {
+    return switch (event.*) {
+        .agent_start => .agent_start,
+        .agent_end => .agent_end,
+        .turn_start => .turn_start,
+        .turn_end => .turn_end,
+        .message_start => .message_start,
+        .message_update => .message_update,
+        .message_end => .message_end,
+        .llm_request => .llm_request,
+        .llm_response => .llm_response,
+        .tool_execution_start => .tool_execution_start,
+        .tool_execution_update => .tool_execution_update,
+        .tool_execution_end => .tool_execution_end,
+        .tool_call_start => .tool_call_start,
+        .tool_call => .tool_call,
+        .tool_iterations_exhausted => .tool_iterations_exhausted,
+        .turn_complete => .turn_complete,
+        .channel_message => .channel_message,
+        .heartbeat_tick => .heartbeat_tick,
+        .err => .err,
+    };
+}
 
 /// Core observability interface — Zig vtable pattern.
 pub const Observer = struct {
@@ -98,13 +302,34 @@ pub const LogObserver = struct {
 
     fn logRecordEvent(_: *anyopaque, event: *const ObserverEvent) void {
         switch (event.*) {
+            // Agent lifecycle
             .agent_start => |e| std.log.info("agent.start provider={s} model={s}", .{ e.provider, e.model }),
+            .agent_end => |e| std.log.info("agent.end duration_ms={d} messages_count={d}", .{ e.duration_ms, e.messages.len }),
+
+            // Turn lifecycle
+            .turn_start => std.log.info("turn.start", .{}),
+            .turn_end => |e| std.log.info("turn.end role={s} tool_results_count={d}", .{ e.message.role, e.tool_results.len }),
+
+            // Message lifecycle
+            .message_start => |e| std.log.info("message.start role={s}", .{e.message.role}),
+            .message_update => |e| std.log.info("message.update role={s} event_type={}", .{ e.message.role, @intFromEnum(e.assistant_event) }),
+            .message_end => |e| std.log.info("message.end role={s}", .{e.message.role}),
+
+            // LLM requests/responses
             .llm_request => |e| std.log.info("llm.request provider={s} model={s} messages={d}", .{ e.provider, e.model, e.messages_count }),
             .llm_response => |e| std.log.info("llm.response provider={s} model={s} duration_ms={d} success={}", .{ e.provider, e.model, e.duration_ms, e.success }),
-            .agent_end => |e| std.log.info("agent.end duration_ms={d}", .{e.duration_ms}),
+
+            // Tool execution lifecycle
+            .tool_execution_start => |e| std.log.info("tool_execution.start tool_call_id={s} tool_name={s}", .{ e.tool_call_id, e.tool_name }),
+            .tool_execution_update => |e| std.log.info("tool_execution.update tool_call_id={s} tool_name={s}", .{ e.tool_call_id, e.tool_name }),
+            .tool_execution_end => |e| std.log.info("tool_execution.end tool_call_id={s} tool_name={s} is_error={}", .{ e.tool_call_id, e.tool_name, e.is_error }),
+
+            // Legacy tool events
             .tool_call_start => |e| std.log.info("tool.start tool={s}", .{e.tool}),
             .tool_call => |e| std.log.info("tool.call tool={s} duration_ms={d} success={}", .{ e.tool, e.duration_ms, e.success }),
             .tool_iterations_exhausted => |e| std.log.info("tool.iterations_exhausted iterations={d}", .{e.iterations}),
+
+            // Other events
             .turn_complete => std.log.info("turn.complete", .{}),
             .channel_message => |e| std.log.info("channel.message channel={s} direction={s}", .{ e.channel, e.direction }),
             .heartbeat_tick => std.log.info("heartbeat.tick", .{}),
@@ -268,13 +493,34 @@ pub const FileObserver = struct {
         const self = resolve(ptr);
         var buf: [2048]u8 = undefined;
         const line = switch (event.*) {
+            // Agent lifecycle
             .agent_start => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"agent_start\",\"provider\":\"{s}\",\"model\":\"{s}\"}}", .{ e.provider, e.model }) catch return,
+            .agent_end => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"agent_end\",\"duration_ms\":{d},\"messages_count\":{d}}}", .{ e.duration_ms, e.messages.len }) catch return,
+
+            // Turn lifecycle
+            .turn_start => std.fmt.bufPrint(&buf, "{{\"event\":\"turn_start\"}}", .{}) catch return,
+            .turn_end => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"turn_end\",\"role\":\"{s}\",\"tool_results_count\":{d}}}", .{ e.message.role, e.tool_results.len }) catch return,
+
+            // Message lifecycle
+            .message_start => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"message_start\",\"role\":\"{s}\"}}", .{e.message.role}) catch return,
+            .message_update => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"message_update\",\"role\":\"{s}\"}}", .{e.message.role}) catch return,
+            .message_end => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"message_end\",\"role\":\"{s}\"}}", .{e.message.role}) catch return,
+
+            // LLM requests/responses
             .llm_request => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"llm_request\",\"provider\":\"{s}\",\"model\":\"{s}\",\"messages_count\":{d}}}", .{ e.provider, e.model, e.messages_count }) catch return,
             .llm_response => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"llm_response\",\"provider\":\"{s}\",\"model\":\"{s}\",\"duration_ms\":{d},\"success\":{}}}", .{ e.provider, e.model, e.duration_ms, e.success }) catch return,
-            .agent_end => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"agent_end\",\"duration_ms\":{d}}}", .{e.duration_ms}) catch return,
+
+            // Tool execution lifecycle
+            .tool_execution_start => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"tool_execution_start\",\"tool_call_id\":\"{s}\",\"tool_name\":\"{s}\"}}", .{ e.tool_call_id, e.tool_name }) catch return,
+            .tool_execution_update => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"tool_execution_update\",\"tool_call_id\":\"{s}\",\"tool_name\":\"{s}\"}}", .{ e.tool_call_id, e.tool_name }) catch return,
+            .tool_execution_end => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"tool_execution_end\",\"tool_call_id\":\"{s}\",\"tool_name\":\"{s}\",\"is_error\":{}}}", .{ e.tool_call_id, e.tool_name, e.is_error }) catch return,
+
+            // Legacy tool events
             .tool_call_start => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"tool_call_start\",\"tool\":\"{s}\"}}", .{e.tool}) catch return,
             .tool_call => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"tool_call\",\"tool\":\"{s}\",\"duration_ms\":{d},\"success\":{}}}", .{ e.tool, e.duration_ms, e.success }) catch return,
             .tool_iterations_exhausted => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"tool_iterations_exhausted\",\"iterations\":{d}}}", .{e.iterations}) catch return,
+
+            // Other events
             .turn_complete => std.fmt.bufPrint(&buf, "{{\"event\":\"turn_complete\"}}", .{}) catch return,
             .channel_message => |e| std.fmt.bufPrint(&buf, "{{\"event\":\"channel_message\",\"channel\":\"{s}\",\"direction\":\"{s}\"}}", .{ e.channel, e.direction }) catch return,
             .heartbeat_tick => std.fmt.bufPrint(&buf, "{{\"event\":\"heartbeat_tick\"}}", .{}) catch return,
@@ -439,6 +685,7 @@ pub const OtelObserver = struct {
         const now = nowNs();
 
         switch (event.*) {
+            // Agent lifecycle
             .agent_start => |e| {
                 randomHex(&self.current_trace_id);
                 self.current_start_ns = now;
@@ -450,11 +697,46 @@ pub const OtelObserver = struct {
             .agent_end => |e| {
                 const start = if (self.current_start_ns > 0) self.current_start_ns else now;
                 var dur_buf: [20]u8 = undefined;
+                var msg_buf: [20]u8 = undefined;
                 const dur_str = std.fmt.bufPrint(&dur_buf, "{d}", .{e.duration_ms}) catch "0";
+                const msg_str = std.fmt.bufPrint(&msg_buf, "{d}", .{e.messages.len}) catch "0";
                 self.addSpan("agent.end", start, now, &.{
                     .{ .key = "duration_ms", .value = dur_str },
+                    .{ .key = "messages_count", .value = msg_str },
                 });
             },
+
+            // Turn lifecycle
+            .turn_start => {
+                self.addSpan("turn.start", now, now, &.{});
+            },
+            .turn_end => |e| {
+                var buf: [20]u8 = undefined;
+                const tool_str = std.fmt.bufPrint(&buf, "{d}", .{e.tool_results.len}) catch "0";
+                self.addSpan("turn.end", now, now, &.{
+                    .{ .key = "role", .value = e.message.role },
+                    .{ .key = "tool_results_count", .value = tool_str },
+                });
+            },
+
+            // Message lifecycle
+            .message_start => |e| {
+                self.addSpan("message.start", now, now, &.{
+                    .{ .key = "role", .value = e.message.role },
+                });
+            },
+            .message_update => |e| {
+                self.addSpan("message.update", now, now, &.{
+                    .{ .key = "role", .value = e.message.role },
+                });
+            },
+            .message_end => |e| {
+                self.addSpan("message.end", now, now, &.{
+                    .{ .key = "role", .value = e.message.role },
+                });
+            },
+
+            // LLM requests/responses
             .llm_request => |e| {
                 _ = self.requests_total.fetchAdd(1, .monotonic);
                 self.addSpan("llm.request", now, now, &.{
@@ -475,6 +757,29 @@ pub const OtelObserver = struct {
                     .{ .key = "success", .value = if (e.success) "true" else "false" },
                 });
             },
+
+            // Tool execution lifecycle
+            .tool_execution_start => |e| {
+                self.addSpan("tool_execution.start", now, now, &.{
+                    .{ .key = "tool_call_id", .value = e.tool_call_id },
+                    .{ .key = "tool_name", .value = e.tool_name },
+                });
+            },
+            .tool_execution_update => |e| {
+                self.addSpan("tool_execution.update", now, now, &.{
+                    .{ .key = "tool_call_id", .value = e.tool_call_id },
+                    .{ .key = "tool_name", .value = e.tool_name },
+                });
+            },
+            .tool_execution_end => |e| {
+                self.addSpan("tool_execution.end", now, now, &.{
+                    .{ .key = "tool_call_id", .value = e.tool_call_id },
+                    .{ .key = "tool_name", .value = e.tool_name },
+                    .{ .key = "is_error", .value = if (e.is_error) "true" else "false" },
+                });
+            },
+
+            // Legacy tool events
             .tool_call_start => |e| {
                 self.addSpan("tool.start", now, now, &.{
                     .{ .key = "tool", .value = e.tool },
@@ -496,6 +801,8 @@ pub const OtelObserver = struct {
                     .{ .key = "iterations", .value = iter_str },
                 });
             },
+
+            // Other events
             .turn_complete => {
                 self.addSpan("turn.complete", now, now, &.{});
             },
@@ -664,7 +971,7 @@ test "LogObserver does not panic on events" {
         .{ .agent_start = .{ .provider = "openrouter", .model = "claude" } },
         .{ .llm_request = .{ .provider = "openrouter", .model = "claude", .messages_count = 2 } },
         .{ .llm_response = .{ .provider = "openrouter", .model = "claude", .duration_ms = 250, .success = true, .error_message = null } },
-        .{ .agent_end = .{ .duration_ms = 500, .tokens_used = 100 } },
+        .{ .agent_end = .{ .duration_ms = 500, .tokens_used = 100, .messages = &.{} } },
         .{ .tool_call_start = .{ .tool = "shell" } },
         .{ .tool_call = .{ .tool = "shell", .duration_ms = 10, .success = false } },
         .{ .turn_complete = {} },
@@ -760,7 +1067,7 @@ test "FileObserver handles all event types" {
         .{ .agent_start = .{ .provider = "test", .model = "test" } },
         .{ .llm_request = .{ .provider = "test", .model = "test", .messages_count = 1 } },
         .{ .llm_response = .{ .provider = "test", .model = "test", .duration_ms = 100, .success = true, .error_message = null } },
-        .{ .agent_end = .{ .duration_ms = 1000, .tokens_used = 500 } },
+        .{ .agent_end = .{ .duration_ms = 1000, .tokens_used = 500, .messages = &.{} } },
         .{ .tool_call_start = .{ .tool = "shell" } },
         .{ .tool_call = .{ .tool = "shell", .duration_ms = 50, .success = true } },
         .{ .turn_complete = {} },
@@ -795,7 +1102,7 @@ test "VerboseObserver handles all event types" {
         .{ .tool_call = .{ .tool = "shell", .duration_ms = 50, .success = true } },
         .{ .turn_complete = {} },
         .{ .agent_start = .{ .provider = "test", .model = "test" } },
-        .{ .agent_end = .{ .duration_ms = 1000, .tokens_used = 500 } },
+        .{ .agent_end = .{ .duration_ms = 1000, .tokens_used = 500, .messages = &.{} } },
         .{ .channel_message = .{ .channel = "cli", .direction = "inbound" } },
         .{ .heartbeat_tick = {} },
         .{ .err = .{ .component = "test", .message = "error" } },
@@ -842,7 +1149,7 @@ test "ObserverEvent agent_start fields" {
 }
 
 test "ObserverEvent agent_end fields" {
-    const event = ObserverEvent{ .agent_end = .{ .duration_ms = 1500, .tokens_used = 250 } };
+    const event = ObserverEvent{ .agent_end = .{ .duration_ms = 1500, .tokens_used = 250, .messages = &.{} } };
     switch (event) {
         .agent_end => |e| {
             try std.testing.expectEqual(@as(u64, 1500), e.duration_ms);
@@ -1024,7 +1331,7 @@ test "OtelObserver span building on all event types" {
     try std.testing.expectEqualStrings("error", otel.spans.items[8].name);
 
     // Verify agent_end works too (10th event triggers batch flush)
-    const end_event = ObserverEvent{ .agent_end = .{ .duration_ms = 1000, .tokens_used = 500 } };
+    const end_event = ObserverEvent{ .agent_end = .{ .duration_ms = 1000, .tokens_used = 500, .messages = &.{} } };
     obs.recordEvent(&end_event);
     // After flush, spans are cleared
     try std.testing.expect(otel.spans.items.len < 10);
@@ -1275,4 +1582,169 @@ test "OtelObserver counters combined scenario" {
 
     try std.testing.expectEqual(@as(u64, 3), otel.requests_total.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 3), otel.errors_total.load(.monotonic)); // 1 failed response + 2 error events
+}
+
+// ── EventEmitter Tests ────────────────────────────────────────────────────
+
+threadlocal var test_call_count: u32 = 0;
+threadlocal var test_agent_count: u32 = 0;
+threadlocal var test_turn_count: u32 = 0;
+threadlocal var test_ctx1: u32 = 0;
+threadlocal var test_ctx2: u32 = 0;
+threadlocal var test_ctx3: u32 = 0;
+
+test "EventEmitter init and deinit" {
+    var emitter = EventEmitter.init(std.testing.allocator);
+    defer emitter.deinit();
+
+    try std.testing.expectEqual(@as(usize, 0), emitter.getSubscriberCount());
+}
+
+test "EventEmitter subscribe and emit" {
+    var emitter = EventEmitter.init(std.testing.allocator);
+    defer emitter.deinit();
+
+    test_call_count = 0;
+
+    const callback = struct {
+        fn handler(event: *const ObserverEvent) void {
+            _ = event;
+            test_call_count += 1;
+        }
+    }.handler;
+
+    _ = try emitter.subscribe(callback);
+
+    const event = ObserverEvent{ .heartbeat_tick = {} };
+    emitter.emit(&event);
+
+    try std.testing.expectEqual(@as(u32, 1), test_call_count);
+}
+
+test "EventEmitter subscribeFiltered" {
+    var emitter = EventEmitter.init(std.testing.allocator);
+    defer emitter.deinit();
+
+    test_agent_count = 0;
+    test_turn_count = 0;
+
+    const agentCallback = struct {
+        fn handler(event: *const ObserverEvent) void {
+            _ = event;
+            test_agent_count += 1;
+        }
+    }.handler;
+
+    const turnCallback = struct {
+        fn handler(event: *const ObserverEvent) void {
+            _ = event;
+            test_turn_count += 1;
+        }
+    }.handler;
+
+    _ = try emitter.subscribeFiltered(agentCallback, .agent_start);
+    _ = try emitter.subscribeFiltered(turnCallback, .turn_start);
+
+    // Emit agent_start - should only trigger agentCallback
+    const agent_event = ObserverEvent{ .agent_start = .{ .provider = "test", .model = "gpt-4" } };
+    emitter.emit(&agent_event);
+
+    try std.testing.expectEqual(@as(u32, 1), test_agent_count);
+    try std.testing.expectEqual(@as(u32, 0), test_turn_count);
+
+    // Emit turn_start - should only trigger turnCallback
+    const turn_event = ObserverEvent{ .turn_start = {} };
+    emitter.emit(&turn_event);
+
+    try std.testing.expectEqual(@as(u32, 1), test_agent_count);
+    try std.testing.expectEqual(@as(u32, 1), test_turn_count);
+}
+
+test "EventEmitter unsubscribe" {
+    var emitter = EventEmitter.init(std.testing.allocator);
+    defer emitter.deinit();
+
+    test_call_count = 0;
+
+    const callback = struct {
+        fn handler(event: *const ObserverEvent) void {
+            _ = event;
+            test_call_count += 1;
+        }
+    }.handler;
+
+    const sub_id = try emitter.subscribe(callback);
+
+    // First emit - should call callback
+    const event = ObserverEvent{ .heartbeat_tick = {} };
+    emitter.emit(&event);
+    try std.testing.expectEqual(@as(u32, 1), test_call_count);
+
+    // Unsubscribe
+    emitter.unsubscribe(sub_id);
+
+    // Second emit - should not call callback
+    emitter.emit(&event);
+    try std.testing.expectEqual(@as(u32, 1), test_call_count); // Still 1
+}
+
+test "EventEmitter multiple subscribers" {
+    var emitter = EventEmitter.init(std.testing.allocator);
+    defer emitter.deinit();
+
+    test_ctx1 = 0;
+    test_ctx2 = 0;
+    test_ctx3 = 0;
+
+    const callback1 = struct {
+        fn handler(event: *const ObserverEvent) void {
+            _ = event;
+            test_ctx1 += 1;
+        }
+    }.handler;
+
+    const callback2 = struct {
+        fn handler(event: *const ObserverEvent) void {
+            _ = event;
+            test_ctx2 += 1;
+        }
+    }.handler;
+
+    const callback3 = struct {
+        fn handler(event: *const ObserverEvent) void {
+            _ = event;
+            test_ctx3 += 1;
+        }
+    }.handler;
+
+    _ = try emitter.subscribe(callback1);
+    _ = try emitter.subscribe(callback2);
+    _ = try emitter.subscribe(callback3);
+
+    const event = ObserverEvent{ .heartbeat_tick = {} };
+    emitter.emit(&event);
+
+    try std.testing.expectEqual(@as(u32, 1), test_ctx1);
+    try std.testing.expectEqual(@as(u32, 1), test_ctx2);
+    try std.testing.expectEqual(@as(u32, 1), test_ctx3);
+}
+
+test "EventEmitter getSubscriberCount" {
+    var emitter = EventEmitter.init(std.testing.allocator);
+    defer emitter.deinit();
+
+    const dummyCallback = struct {
+        fn handler(event: *const ObserverEvent) void {
+            _ = event;
+        }
+    }.handler;
+
+    try std.testing.expectEqual(@as(usize, 0), emitter.getSubscriberCount());
+
+    _ = try emitter.subscribe(dummyCallback);
+    try std.testing.expectEqual(@as(usize, 1), emitter.getSubscriberCount());
+
+    _ = try emitter.subscribe(dummyCallback);
+    _ = try emitter.subscribe(dummyCallback);
+    try std.testing.expectEqual(@as(usize, 3), emitter.getSubscriberCount());
 }

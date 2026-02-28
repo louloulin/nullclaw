@@ -33,13 +33,8 @@ pub fn buildSystemPrompt(
     // Tools section
     try buildToolsSection(w, ctx.tools);
 
-    // Safety section
-    try w.writeAll("## Safety\n\n");
-    try w.writeAll("- Do not exfiltrate private data.\n");
-    try w.writeAll("- Do not run destructive commands without asking.\n");
-    try w.writeAll("- Do not bypass oversight or approval mechanisms.\n");
-    try w.writeAll("- Prefer `trash` over `rm`.\n");
-    try w.writeAll("- When in doubt, ask before acting externally.\n\n");
+    // Planning section
+    try buildPlanningSection(w);
 
     // Skills section
     try appendSkillsSection(allocator, w, ctx.workspace_dir);
@@ -69,13 +64,6 @@ fn buildIdentitySection(
 
     const identity_files = [_][]const u8{
         "AGENTS.md",
-        "SOUL.md",
-        "TOOLS.md",
-        "IDENTITY.md",
-        "USER.md",
-        "HEARTBEAT.md",
-        "BOOTSTRAP.md",
-        "MEMORY.md",
     };
 
     for (identity_files) |filename| {
@@ -85,14 +73,24 @@ fn buildIdentitySection(
 
 fn buildToolsSection(w: anytype, tools: []const Tool) !void {
     try w.writeAll("## Tools\n\n");
+    try w.writeAll("Available tools for executing actions. Use tool calls to invoke them.\n\n");
     for (tools) |t| {
-        try std.fmt.format(w, "- **{s}**: {s}\n  Parameters: `{s}`\n", .{
+        try std.fmt.format(w, "- **{s}**: {s}\n", .{
             t.name(),
             t.description(),
-            t.parametersJson(),
         });
     }
     try w.writeAll("\n");
+}
+
+fn buildPlanningSection(w: anytype) !void {
+    try w.writeAll("## Planning\n\n");
+    try w.writeAll("Plans are external artifacts (files), not internal state.\n\n");
+    try w.writeAll("For complex tasks (>3 steps), use the **plan_write** tool to:\n");
+    try w.writeAll("1. Create a plan file (e.g., `PLAN.md`)\n");
+    try w.writeAll("2. Outline task steps and context\n");
+    try w.writeAll("3. Update status as you progress\n\n");
+    try w.writeAll("This keeps plans transparent, version-controlled, and minimal.\n\n");
 }
 
 /// Append available skills with progressive loading.
@@ -253,7 +251,8 @@ test "buildSystemPrompt includes core sections" {
 
     try std.testing.expect(std.mem.indexOf(u8, prompt, "## Project Context") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "## Tools") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "## Safety") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "## Planning") != null);
+    // Safety section removed in Phase 3.1.3 - now integrated into AGENTS.md
     try std.testing.expect(std.mem.indexOf(u8, prompt, "## Workspace") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "## Current Date & Time") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "## Runtime") != null);

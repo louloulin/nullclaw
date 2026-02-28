@@ -314,6 +314,44 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             continue;
         }
 
+        // Handle /plan command - display or create plan file
+        if (std.mem.startsWith(u8, line, "/plan")) {
+            // Default plan file path
+            const plan_path = "PLAN.md";
+
+            // Check if plan exists
+            const plan_file = std.fs.openFileAbsolute(
+                try std.fs.path.join(allocator, &.{ agent.workspace_dir, plan_path }),
+                .{},
+            ) catch |err| {
+                if (err == error.FileNotFound) {
+                    try w.print("\nNo plan file found at: {s}\n", .{plan_path});
+                    try w.print("To create a plan, use the plan_write tool:\n", .{});
+                    try w.print("  path: \"{s}\"\n", .{plan_path});
+                    try w.print("  title: \"Your Plan Title\"\n", .{});
+                    try w.print("  steps: [\"Step 1\", \"Step 2\", ...]\n", .{});
+                    try w.print("  status: \"draft\" | \"in-progress\" | \"complete\"\n\n", .{});
+                } else {
+                    try w.print("Error: Failed to open plan file: {}\n", .{err});
+                }
+                try w.flush();
+                continue;
+            };
+            defer plan_file.close();
+
+            // Read and display plan content
+            const plan_content = plan_file.readToEndAlloc(allocator, 1024 * 1024) catch |err| {
+                try w.print("Error: Failed to read plan file: {}\n", .{err});
+                try w.flush();
+                continue;
+            };
+            defer allocator.free(plan_content);
+
+            try w.print("\n{s}\n\n", .{plan_content});
+            try w.flush();
+            continue;
+        }
+
         // Append to history
         repl_history.append(allocator, allocator.dupe(u8, line) catch continue) catch {};
 
