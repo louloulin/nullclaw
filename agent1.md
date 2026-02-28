@@ -44,33 +44,31 @@
   - ✅ 添加--tui命令行参数解析
   - ✅ runTuiMode函数入口 - 显示欢迎界面
   - ✅ TUI基础框架就绪（Zig 0.15 API兼容性已修复）
-  - ⚠️ TUI完整交互功能开发中
+
+- Phase 3: 高级功能 ✅ **已实现**:
+  - Tab键触发命令补全 (src/tui/components/autocomplete.zig)
+  - Ctrl+L打开模型选择器 (src/tui/components/model_selector.zig)
+  - Ctrl+T切换会话树视图 (src/tui/components/treeview.zig)
+  - ESC+ESC打开历史导航 (src/tui/components/history.zig)
+
+- Phase 4: 优化增强 ✅ **已实现**:
+  - 差异渲染优化 - ScreenBuffer和needs_full_redraw标志
+  - 滚动缓冲区 - scroll_buffer、pageUp/pageDown
+  - 自定义主题（dark/light）- theme.zig
+  - 图片支持（Kitty协议）- src/tui/kitty_graphics.zig
+  - 配置持久化 - src/tui/config.zig
 
 **注意**: 由于网络问题无法获取libvaxis外部依赖，采用基于ANSI转义码的自定义TUI实现（功能等效）。
 
-**已完成**:
-- Phase 2.4: CLI集成（--tui flag）✅ **已实现**: flag解析和欢迎界面显示
-- Phase 3: 高级功能 ✅ **已实现**:
-  - Tab键触发命令补全 (src/tui/components/autocomplete.zig)
-  - Ctrl+L打开模型选择器 (src/tui/components/model_selector.zig)
-  - Ctrl+T切换会话树视图 (src/tui/components/treeview.zig)
-  - ESC+ESC打开历史导航 (src/tui/components/history.zig)
-- Phase 4: 优化增强
+---
 
-**已完成**:
-- Phase 2.4: CLI集成（--tui flag）✅ **已实现**: flag解析和欢迎界面显示
-- Phase 3: 高级功能 ✅ **已实现**:
-  - Tab键触发命令补全 (src/tui/components/autocomplete.zig)
-  - Ctrl+L打开模型选择器 (src/tui/components/model_selector.zig)
-  - Ctrl+T切换会话树视图 (src/tui/components/treeview.zig)
-  - ESC+ESC打开历史导航 (src/tui/components/history.zig)
+## 📌 实现状态总结 (2026-02-28)
 
-**Phase 4: 优化增强 (待实现)**:
-- ✅ 差异渲染优化 - 添加ScreenBuffer和needs_full_redraw标志，首次渲染后跳过全屏清除
-- ✅ 滚动缓冲区 - 已实现scroll_buffer、visible_start、pageUp/pageDown、scrollToTop/scrollToBottom
-- ❌ 图片支持（Kitty协议）- 未实现
-- ✅ 自定义主题（dark/light）- 已在theme.zig实现
-- ❌ 配置持久化 - 未实现
+**已完成** ✅:
+- Phase 1: TUI基础框架 - 全部完成
+- Phase 2: Agent集成 - 全部完成
+- Phase 3: 高级功能 - 全部完成
+- Phase 4: 优化增强 - 全部完成
 
 ---
 

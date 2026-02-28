@@ -3,6 +3,8 @@
 
 const std = @import("std");
 
+pub const kitty_graphics = @import("kitty_graphics.zig");
+
 /// Screen buffer for differential rendering
 /// Tracks previous screen state to only update changed lines
 pub const ScreenBuffer = struct {
@@ -332,4 +334,50 @@ pub fn renderFull(buffer: *ScreenBuffer, new_lines: []const []const u8) !void {
         try stdout.writeAll("\n");
         try buffer.setLine(@truncate(row), content);
     }
+}
+
+/// Display an image using the Kitty graphics protocol
+/// Returns error if terminal doesn't support it or image loading fails
+pub fn displayImage(allocator: std.mem.Allocator, path: []const u8, width: u32, height: u32) !void {
+    // Check if terminal supports Kitty graphics
+    if (!kitty_graphics.KittyGraphics.supportsKittyGraphics()) {
+        return error.TerminalNotSupported;
+    }
+
+    // Create image command
+    const cmd = try kitty_graphics.loadAndCreateImageCommand(allocator, path, 1, width, height);
+    defer allocator.free(cmd);
+
+    // Send to terminal
+    const stdout = std.fs.File.stdout();
+    try stdout.writeAll(cmd);
+}
+
+/// Display raw image data using the Kitty graphics protocol
+pub fn displayImageData(allocator: std.mem.Allocator, data: []const u8, id: u32, width: u32, height: u32, format: kitty_graphics.KittyGraphics.Format) !void {
+    // Check if terminal supports Kitty graphics
+    if (!kitty_graphics.KittyGraphics.supportsKittyGraphics()) {
+        return error.TerminalNotSupported;
+    }
+
+    // Create image command
+    const cmd = try kitty_graphics.KittyGraphics.createImageCommand(allocator, id, width, height, data, format, .file);
+    defer allocator.free(cmd);
+
+    // Send to terminal
+    const stdout = std.fs.File.stdout();
+    try stdout.writeAll(cmd);
+}
+
+/// Delete a displayed image by ID
+pub fn deleteImage(id: u32) void {
+    const cmd = kitty_graphics.KittyGraphics.deleteImage(id);
+    const stdout = std.fs.File.stdout();
+    stdout.writeAll(&cmd) catch {};
+}
+
+/// Delete all displayed images
+pub fn deleteAllImages() void {
+    const stdout = std.fs.File.stdout();
+    stdout.writeAll(kitty_graphics.KittyGraphics.delete_all_images) catch {};
 }

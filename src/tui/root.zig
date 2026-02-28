@@ -9,6 +9,8 @@ pub const widgets = @import("widgets.zig");
 pub const input = @import("input.zig");
 pub const theme = @import("theme.zig");
 pub const agent = @import("agent.zig");
+pub const kitty_graphics = @import("kitty_graphics.zig");
+pub const config = @import("config.zig");
 
 pub const components = struct {
     pub const ChatView = @import("components/chatview.zig").ChatView;
