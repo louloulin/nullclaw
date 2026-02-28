@@ -534,11 +534,20 @@ pub fn runChannelsOnly(allocator: std.mem.Allocator) !void {
 
 /// Read a line from stdin, trimming trailing newline/carriage return.
 /// Returns null on EOF (Ctrl+D).
-fn readLine(buf: []u8) ?[]const u8 {
+fn readLine(buffer: []u8) ?[]const u8 {
     const stdin = std.fs.File.stdin();
-    const n = stdin.read(buf) catch return null;
-    if (n == 0) return null;
-    return std.mem.trimRight(u8, buf[0..n], "\r\n");
+    var index: usize = 0;
+    while (index < buffer.len) {
+        const byte = stdin.read(buffer[index..index+1]) catch return null;
+        if (byte == 0) break;
+        if (buffer[index] == '\n') {
+            buffer[index] = 0; // Replace newline with null terminator
+            return std.mem.trimRight(u8, buffer[0..index], "\r");
+        }
+        index += 1;
+    }
+    if (index == 0) return null;
+    return std.mem.trimRight(u8, buffer[0..index], "\r");
 }
 
 /// Prompt user with a message, read a line. Returns default_val if input is empty.
@@ -576,6 +585,43 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     try out.flush();
 
     var input_buf: [512]u8 = undefined;
+
+    // ── Risk Acknowledgment (inspired by OpenClaw) ──
+    try out.writeAll(
+        \\  ═══════════════════════════════════════════════════════════════
+        \\  SECURITY WARNING — PLEASE READ
+        \\  ═══════════════════════════════════════════════════════════════
+        \\
+        \\  NullClaw is a powerful AI assistant that can read files and execute
+        \\  shell commands if tools are enabled. A bad prompt can trick it into
+        \\  doing unsafe things.
+        \\
+        \\  Recommended security baseline:
+        \\  • Use allowlists and mention gating where available
+        \\  • Run with least-privilege user permissions
+        \\  • Keep secrets out of the agent's reachable filesystem
+        \\  • Use strong models for any bot with tools or network access
+        \\
+        \\  If you're not comfortable with basic security and access control,
+        \\  don't enable tools or expose this agent to the internet.
+        \\
+        \\  ═══════════════════════════════════════════════════════════════
+        \\
+    );
+    try out.writeAll("  I understand this is powerful and inherently risky. Continue? [y/N]: ");
+    try out.flush();
+
+    const risk_confirm = readLine(&input_buf) orelse {
+        try out.writeAll("\n  Setup cancelled.\n");
+        try out.flush();
+        return;
+    };
+    if (risk_confirm.len == 0 or !(risk_confirm[0] == 'y' or risk_confirm[0] == 'Y')) {
+        try out.writeAll("\n  Setup cancelled.\n");
+        try out.flush();
+        return;
+    }
+    try out.writeAll("\n");
 
     // Load existing or create fresh config
     var cfg = Config.load(allocator) catch try initFreshConfig(allocator);
@@ -616,7 +662,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
 
     // ── Step 3: Model (with live fetching) ──
     try out.writeAll("  Step 3/8: Select a model\n");
-    try out.writeAll("  Fetching available models...\n");
+    try out.writeAll("  Fetching available models... ");
     try out.flush();
 
     const live_models = fetchModels(allocator, selected_provider.key, cfg.defaultProviderKey()) catch
@@ -625,6 +671,8 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
         for (live_models) |m| allocator.free(m);
         allocator.free(live_models);
     }
+
+    try out.writeAll("done!\n");
 
     // Show up to 15 models as numbered choices
     const display_max: usize = @min(live_models.len, 15);
@@ -720,6 +768,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
 
     // ── Step 8: Workspace path ──
     const default_workspace = try getDefaultWorkspace(allocator);
+    defer allocator.free(default_workspace);
     try out.print("  Step 8/8: Workspace path [{s}]: ", .{default_workspace});
     const ws_input = prompt(out, &input_buf, "", default_workspace) orelse {
         try out.writeAll("\n  Aborted.\n");
