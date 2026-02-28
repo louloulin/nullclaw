@@ -26,6 +26,11 @@ pub const ChatView = struct {
     messages: std.ArrayList(Message),
     max_lines: u32 = 0,
     scroll_offset: u32 = 0,
+    /// Current streaming message (being built)
+    streaming_message: ?struct {
+        role: MessageRole,
+        content: std.ArrayList(u8),
+    } = null,
 
     /// Create a new chat view
     pub fn init(allocator: std.mem.Allocator) ChatView {
@@ -43,6 +48,54 @@ pub const ChatView = struct {
             self.allocator.free(msg.content);
         }
         self.messages.deinit();
+        if (self.streaming_message) |*sm| {
+            sm.content.deinit();
+        }
+    }
+
+    /// Start streaming a new message
+    pub fn startStreaming(self: *ChatView, role: MessageRole) !void {
+        // Finish any existing streaming message first
+        if (self.streaming_message) |*sm| {
+            try self.finalizeStreaming();
+        }
+
+        self.streaming_message = .{
+            .role = role,
+            .content = std.ArrayList(u8).init(self.allocator),
+        };
+    }
+
+    /// Append token to current streaming message
+    pub fn appendToken(self: *ChatView, token: []const u8) !void {
+        if (self.streaming_message) |*sm| {
+            try sm.content.appendSlice(token);
+        }
+    }
+
+    /// Finalize the current streaming message
+    pub fn finalizeStreaming(self: *ChatView) !void {
+        if (self.streaming_message) |*sm| {
+            try self.addMessage(sm.role, sm.content.items);
+            sm.content.deinit();
+            self.streaming_message = null;
+        }
+    }
+
+    /// Cancel streaming without saving
+    pub fn cancelStreaming(self: *ChatView) void {
+        if (self.streaming_message) |*sm| {
+            sm.content.deinit();
+            self.streaming_message = null;
+        }
+    }
+
+    /// Get current streaming content (for real-time display)
+    pub fn getStreamingContent(self: *const ChatView) ?[]const u8 {
+        if (self.streaming_message) |sm| {
+            return sm.content.items;
+        }
+        return null;
     }
 
     /// Add a message to the chat

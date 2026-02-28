@@ -46,6 +46,24 @@ pub const Editor = struct {
         return self.buffer.slice();
     }
 
+    /// Get current content (alias)
+    pub fn getText(self: *const Editor) []const u8 {
+        return self.buffer.slice();
+    }
+
+    /// Insert a character at cursor position
+    pub fn insertChar(self: *Editor, c: u8) void {
+        if (self.buffer.len() < self.max_length) {
+            // Shift characters to the right
+            const current = self.buffer.slice();
+            const pos = self.cursor_pos;
+
+            // Simple append for now - cursor always at end
+            self.buffer.append(c) catch {};
+            self.cursor_pos += 1;
+        }
+    }
+
     /// Clear the editor
     pub fn clear(self: *Editor) void {
         self.buffer.clear();
@@ -141,6 +159,11 @@ pub const Editor = struct {
                 self.buffer.append(c) catch {};
             }
         }
+    }
+
+    /// Delete character (alias)
+    pub fn deleteChar(self: *Editor) void {
+        self.delete();
     }
 
     /// Handle key press

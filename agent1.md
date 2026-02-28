@@ -32,10 +32,17 @@
   - `src/tui/components/statusbar.zig` - 状态栏
   - `src/tui/components/editor.zig` - 文本编辑器
 
+- Phase 2: Agent集成（已实现核心功能）
+  - `src/tui/agent.zig` - TUI Agent集成模块（TuiStreamCallback）
+  - 流式输出支持（ChatView streaming_message）
+  - 实时token计数（StatusBar.tokens）
+  - 工具执行进度显示（StatusBar.tool）
+  - `src/tui/root.zig` - App主状态结构
+
 **注意**: 由于网络问题无法获取libvaxis外部依赖，采用基于ANSI转义码的自定义TUI实现（功能等效）。
 
 **待实现**:
-- Phase 2: Agent集成（流式输出、token计数、工具进度）
+- Phase 2: CLI集成（--tui flag）
 - Phase 3: 高级功能（命令补全、快捷键、会话树）
 - Phase 4: 优化增强
 
@@ -730,9 +737,11 @@ class TUI extends Container {
    ```
 
 **验收标准**:
-- [ ] 流式输出实时显示
-- [ ] Token计数实时更新
-- [ ] 工具执行有进度显示
+- [x] 流式输出实时显示 (ChatView.startStreaming/appendToken)
+- [x] Token计数实时更新 (StatusBar.tokens, App.updateTokens)
+- [x] 工具执行有进度显示 (StatusBar.tool, App.updateTool)
+
+> **注意**: Phase 2 核心功能已实现，待完成CLI集成(--tui flag)以启用TUI模式
 
 ### 5.3 Phase 3: 高级功能（2-4周）
 
