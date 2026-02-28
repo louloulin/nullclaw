@@ -204,7 +204,7 @@ interface AgentTool<TParameters> extends Tool<TParameters> {
 **文件**:
 - `src/agent/prompt.zig`
 
-### 4.2 Phase 3.2: 会话树结构 ✅
+### 4.2 Phase 3.2: 会话树结构 ✅ COMPLETE
 
 **目标**: 添加父子会话关系
 
@@ -214,16 +214,58 @@ interface AgentTool<TParameters> extends Tool<TParameters> {
 - [x] 3.2.3: 添加/fork斜杠命令
 - [x] 3.2.4: 添加/tree命令查看会话树
 
+**实现状态**: ✅ 已完成 (2026-02-28)
+
+**核心实现**:
+
+1. **Agent结构体字段** (`src/agent/root.zig:105-108, 116`)
+   ```zig
+   /// Unique session identifier for session tree tracking.
+   session_id: ?[]const u8 = null,
+
+   /// Parent session ID for branching (when forked from another session).
+   parent_session_id: ?[]const u8 = null,
+   ```
+
+2. **OwnedMessage结构体字段** (`src/agent/root.zig:122`)
+   ```zig
+   /// Optional parent session ID for session tree tracking.
+   parent_session_id: ?[]const u8 = null,
+   ```
+
+3. **fork()方法** (`src/agent/root.zig:228-296`)
+   - 生成新的session_id
+   - 继承父会话的parent_session_id
+   - 复制历史记录并标记parent_session_id
+   - 返回新的分支Agent
+
+4. **CLI命令** (`src/agent/cli.zig`)
+   - `/fork`: 创建新分支并切换 (line 275-291)
+   - `/tree`: 显示会话树结构 (line 255-273)
+
+**Session ID格式**: `{timestamp_hex}.{random_hex}`
+- 示例: `679f8a3b1a.2b3c4d5e6f7a8b9`
+- 由`generateSessionId()`函数生成
+
+**使用示例**:
+```
+# 查看当前会话树
+/tree
+# Output:
+Session: 679f8a3b1a.2b3c4d5e
+└─ Parent: (root)
+
+# 创建分支
+/fork
+# Output:
+Forking session...
+Forked to: 679f8a3b2c.3d4e5f6a7b
+Parent session: 679f8a3b1a.2b3c4d5e
+```
+
 **文件**:
 - `src/agent/root.zig`
 - `src/agent/cli.zig`
-
-**实现状态**: 已完成 (2026-02-28)
-- OwnedMessage新增parent_session_id字段
-- Agent新增session_id和parent_session_id字段
-- 实现fork()方法创建会话分支
-- /fork命令: 创建新分支并切换
-- /tree命令: 显示会话树结构
 
 ### 4.3 Phase 3.3: 最小规划模式
 
