@@ -2,8 +2,8 @@
 //! A simple line editor for user input
 
 const std = @import("std");
-const screen = @import("screen.zig");
-const theme = @import("theme.zig");
+const screen = @import("../screen.zig");
+const theme = @import("../theme.zig");
 const input = @import("../input.zig");
 
 /// Editor component for text input
@@ -18,11 +18,12 @@ pub const Editor = struct {
 
     /// Create a new editor
     pub fn init(allocator: std.mem.Allocator) Editor {
+        const history: std.ArrayList([]const u8) = .empty;
         return .{
             .allocator = allocator,
             .buffer = input.InputBuffer.init(allocator),
             .prompt = "> ",
-            .history = std.ArrayList([]const u8).init(allocator),
+            .history = history,
             .history_index = 0,
         };
     }
@@ -54,10 +55,6 @@ pub const Editor = struct {
     /// Insert a character at cursor position
     pub fn insertChar(self: *Editor, c: u8) void {
         if (self.buffer.len() < self.max_length) {
-            // Shift characters to the right
-            const current = self.buffer.slice();
-            const pos = self.cursor_pos;
-
             // Simple append for now - cursor always at end
             self.buffer.append(c) catch {};
             self.cursor_pos += 1;
@@ -205,7 +202,6 @@ pub const Editor = struct {
                 // Regular character
                 if (self.buffer.len() < self.max_length) {
                     // Insert at cursor position
-                    const rest = self.buffer.slice()[self.cursor_pos..];
                     try self.buffer.append(c);
                     // Note: For proper insert behavior, we'd need to shift the rest
                     // For simplicity, we append and let the cursor catch up

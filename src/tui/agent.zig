@@ -27,19 +27,19 @@ pub const TuiStreamCallback = struct {
     pub fn init(allocator: std.mem.Allocator) !TuiStreamCallback {
         return .{
             .allocator = allocator,
-            .buffer = std.ArrayList(u8).init(allocator),
+            .buffer = .{},
         };
     }
 
     /// Free allocated memory
     pub fn deinit(self: *TuiStreamCallback) void {
-        self.buffer.deinit();
+        self.buffer.deinit(self.allocator);
     }
 
     /// Handle streaming token
     pub fn onToken(self: *TuiStreamCallback, token: []const u8, is_thinking: bool) void {
         // Accumulate tokens
-        self.buffer.appendSlice(token) catch return;
+        self.buffer.appendSlice(self.allocator, token) catch return;
         self.token_count += 1;
         self.is_thinking = is_thinking;
 
@@ -86,7 +86,7 @@ pub fn handleObserverEvent(
     current_tool: *?[]const u8,
 ) void {
     switch (event.*) {
-        .message_update => |msg| {
+        .message_update => |_| {
             // Update token count from streaming
             token_count.* += 1;
         },

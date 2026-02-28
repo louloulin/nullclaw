@@ -2,8 +2,8 @@
 //! Displays status information at the bottom of the screen
 
 const std = @import("std");
-const screen = @import("screen.zig");
-const theme = @import("theme.zig");
+const screen = @import("../screen.zig");
+const theme = @import("../theme.zig");
 
 /// Status information to display
 pub const StatusInfo = struct {
@@ -74,8 +74,6 @@ pub const StatusBar = struct {
     /// Render the status bar
     pub fn render(self: *const StatusBar) void {
         const theme_current = theme.getTheme();
-        const bg_style = theme.Style.bgColorScheme(theme_current.border);
-        const fg_style = theme.Style.fgColorScheme(theme_current.fg);
 
         // Use dim style for status bar
         const style = screen.Ansi.dim;
@@ -85,32 +83,37 @@ pub const StatusBar = struct {
         screen.writeStyled(" | ", style);
 
         // Tokens
-        const token_str = std.fmt.comptimePrint("{} tokens", .{self.info.tokens});
+        var token_buf: [32]u8 = undefined;
+        const token_str = std.fmt.bufPrint(&token_buf, "{} tokens", .{self.info.tokens}) catch "0 tokens";
         screen.writeStyled(token_str, style);
         screen.writeStyled(" | ", style);
 
         // Messages
-        const msg_str = std.fmt.comptimePrint("{} msgs", .{self.info.messages});
+        var msg_buf: [32]u8 = undefined;
+        const msg_str = std.fmt.bufPrint(&msg_buf, "{} msgs", .{self.info.messages}) catch "0 msgs";
         screen.writeStyled(msg_str, style);
 
         // Tool (if running)
         if (self.info.tool) |tool| {
             screen.writeStyled(" | ", style);
-            screen.writeStyled("Running: ", theme.Style.fgColorScheme(theme_current.warning));
-            screen.writeStyled(tool, theme.Style.fgColorScheme(theme_current.warning));
+            screen.writeStyled("Running: ", &theme.Style.fgColorScheme(theme_current.warning));
+            screen.writeStyled(tool, &theme.Style.fgColorScheme(theme_current.warning));
         }
 
         // Streaming indicator
         if (self.info.streaming) {
             screen.writeStyled(" | ", style);
-            screen.writeStyled("Streaming...", theme.Style.fgColorScheme(theme_current.primary));
+            screen.writeStyled("Streaming...", &theme.Style.fgColorScheme(theme_current.primary));
         }
 
         // Fill rest of line
         const current_len = self.estimateLength();
         if (current_len < self.width) {
             const fill_len = self.width - current_len;
-            screen.writeStyled(std.mem.repeatedElement(u8, fill_len, ' '), style);
+            var fill_buf: [256]u8 = undefined;
+            const fill_str = fill_buf[0..fill_len];
+            @memset(fill_str, ' ');
+            screen.writeStyled(fill_str, style);
         }
     }
 

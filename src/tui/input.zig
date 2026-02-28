@@ -81,21 +81,23 @@ pub const MouseAction = enum {
 
 /// Input buffer for reading characters
 pub const InputBuffer = struct {
+    allocator: std.mem.Allocator,
     buffer: std.ArrayList(u8),
 
     pub fn init(allocator: std.mem.Allocator) InputBuffer {
         return .{
-            .buffer = std.ArrayList(u8).init(allocator),
+            .allocator = allocator,
+            .buffer = .{},
         };
     }
 
     pub fn deinit(self: *InputBuffer) void {
-        self.buffer.deinit();
+        self.buffer.deinit(self.allocator);
     }
 
     /// Append a character to the buffer
     pub fn append(self: *InputBuffer, c: u8) !void {
-        try self.buffer.append(c);
+        try self.buffer.append(self.allocator, c);
     }
 
     /// Remove last character
@@ -189,9 +191,7 @@ pub fn parseEscapeSequence(bytes: []const u8) ?Key {
                 '7' => return Key{ .special = .f7 },
                 '8' => return Key{ .special = .f8 },
                 '9' => return Key{ .special = .f9 },
-                '1' => return Key{ .special = .f10 },
-                '2' => return Key{ .special = .f11 },
-                '3' => return Key{ .special = .f12 },
+                '0' => return Key{ .special = .f10 },
                 else => {},
             }
         }
@@ -214,7 +214,7 @@ pub fn parseEscapeSequence(bytes: []const u8) ?Key {
 /// Read a single key press from stdin (blocking)
 pub fn readKey() !Key {
     var buf: [16]u8 = undefined;
-    const n = try std.io.getStdIn().read(buf[0..1]);
+    const n = try std.fs.File.stdin().read(buf[0..1]);
 
     if (n == 0) {
         return error.Closed;
@@ -229,7 +229,7 @@ pub fn readKey() !Key {
 
     // Escape sequence
     if (c == 0x1b) {
-        const more = try std.io.getStdIn().read(buf[1..3]);
+        const more = try std.fs.File.stdin().read(buf[1..3]);
 
         if (more == 0) {
             return Key{ .special = .escape };
@@ -239,7 +239,7 @@ pub fn readKey() !Key {
             // CSI sequence
             var seq_end: usize = 2;
             while (seq_end < buf.len) {
-                const additional = try std.io.getStdIn().read(buf[seq_end .. seq_end + 1]);
+                const additional = try std.fs.File.stdin().read(buf[seq_end .. seq_end + 1]);
                 if (additional == 0) break;
                 seq_end += 1;
 

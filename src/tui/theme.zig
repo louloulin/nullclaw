@@ -15,7 +15,7 @@ pub const ColorScheme = struct {
     /// Secondary accent color (RGB)
     secondary: [3]u8,
     /// Error color (RGB)
-    error: [3]u8,
+    err: [3]u8,
     /// Success color (RGB)
     success: [3]u8,
     /// Warning color (RGB)
@@ -34,7 +34,7 @@ pub const dark = ColorScheme{
     .fg = .{ 220, 220, 220 },
     .primary = .{ 97, 175, 239 },
     .secondary = .{ 86, 182, 194 },
-    .error = .{ 224, 108, 117 },
+    .err = .{ 224, 108, 117 },
     .success = .{ 152, 195, 121 },
     .warning = .{ 229, 192, 123 },
     .border = .{ 80, 80, 90 },
@@ -48,7 +48,7 @@ pub const light = ColorScheme{
     .fg = .{ 50, 50, 50 },
     .primary = .{ 0, 95, 189 },
     .secondary = .{ 0, 134, 179 },
-    .error = .{ 185, 0, 0 },
+    .err = .{ 185, 0, 0 },
     .success = .{ 0, 128, 0 },
     .warning = .{ 180, 135, 0 },
     .border = .{ 180, 180, 180 },
@@ -99,13 +99,13 @@ pub const Style = struct {
         return bg(color[0], color[1], color[2]);
     }
 
-    /// Combine multiple styles
-    pub fn combine(styles: ...[]const u8) []const u8 {
+    /// Combine multiple styles (simplified version)
+    pub fn combine(styles: []const []const u8) []const u8 {
         // This is a simplified version - in practice you'd want to concatenate strings
         var result: [256]u8 = undefined;
         var len: usize = 0;
 
-        inline for (styles) |style| {
+        for (styles) |style| {
             @memcpy(result[len..len + style.len], style);
             len += style.len;
         }
@@ -129,10 +129,6 @@ pub fn setTheme(theme: *const ColorScheme) void {
 
 /// Apply theme colors to screen
 pub fn applyTheme() void {
-    const theme = getTheme();
-    const bg_style = Style.bgColorScheme(theme.bg);
-    const fg_style = Style.fgColorScheme(theme.fg);
-
     // Set default colors
     screen.writeStyled("\x1b[39m", ""); // Default foreground
     screen.writeStyled("\x1b[49m", ""); // Default background

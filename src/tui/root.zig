@@ -28,7 +28,7 @@ pub const Options = struct {
 pub fn initTty() !void {
     // Enable raw mode and other terminal settings
     try screen.enableRawMode();
-    try screen.enableBracketedPaste();
+    screen.enableBracketedPaste();
 }
 
 /// Restore terminal to normal mode
@@ -128,8 +128,8 @@ pub const App = struct {
         // Render editor at bottom
         const size = screen.getScreenSize() catch .{ .width = 80, .height = 24 };
         screen.moveCursor(size.height - 2, 0);
-        screen.writeStyled("> ", theme.Style.fgColorScheme(theme.getTheme().primary));
-        screen.writeStyled(self.editor.getText(), .{});
+        screen.writeStyled("> ", &theme.Style.fgColorScheme(theme.getTheme().primary));
+        screen.writeStyled(self.editor.getText(), "");
 
         // Render status bar at bottom
         screen.moveCursor(size.height - 1, 0);

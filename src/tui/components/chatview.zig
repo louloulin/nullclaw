@@ -48,9 +48,9 @@ pub const ChatView = struct {
         for (self.messages.items) |msg| {
             self.allocator.free(msg.content);
         }
-        self.messages.deinit();
+        self.messages.deinit(self.allocator);
         if (self.streaming_message) |*sm| {
-            sm.content.deinit();
+            sm.content.deinit(self.allocator);
         }
     }
 
@@ -63,14 +63,14 @@ pub const ChatView = struct {
 
         self.streaming_message = .{
             .role = role,
-            .content = std.ArrayList(u8).init(self.allocator),
+            .content = .{},
         };
     }
 
     /// Append token to current streaming message
     pub fn appendToken(self: *ChatView, token: []const u8) !void {
         if (self.streaming_message) |*sm| {
-            try sm.content.appendSlice(token);
+            try sm.content.appendSlice(self.allocator, token);
         }
     }
 
@@ -78,7 +78,7 @@ pub const ChatView = struct {
     pub fn finalizeStreaming(self: *ChatView) !void {
         if (self.streaming_message) |*sm| {
             try self.addMessage(sm.role, sm.content.items);
-            sm.content.deinit();
+            sm.content.deinit(self.allocator);
             self.streaming_message = null;
         }
     }
@@ -86,7 +86,7 @@ pub const ChatView = struct {
     /// Cancel streaming without saving
     pub fn cancelStreaming(self: *ChatView) void {
         if (self.streaming_message) |*sm| {
-            sm.content.deinit();
+            sm.content.deinit(self.allocator);
             self.streaming_message = null;
         }
     }
@@ -154,6 +154,7 @@ pub const ChatView = struct {
     /// Render the chat view
     pub fn render(self: *const ChatView) void {
         const theme_current = theme.getTheme();
+        const fg_style = theme.Style.fgColorScheme(theme_current.fg);
 
         var row: u32 = 0;
 
@@ -164,18 +165,18 @@ pub const ChatView = struct {
             // Role label
             const role_label = self.getRoleLabel(msg.role);
             screen.writeStyled(role_label, style);
-            screen.writeStyled(": ", theme_current.fg_style);
+            screen.writeStyled(": ", &fg_style);
 
             // Content (with word wrapping)
             const lines = self.wrapContent(msg.content, 78);
             for (lines, 0..) |line, i| {
                 if (i == 0) {
                     // First line after role label
-                    screen.writeStyled(line, theme_current.fg_style);
+                    screen.writeStyled(line, &fg_style);
                 } else {
                     // Continuation lines
                     screen.moveCursor(row, 0);
-                    screen.writeStyled(line, theme_current.fg_style);
+                    screen.writeStyled(line, &fg_style);
                 }
                 row += 1;
 
@@ -192,10 +193,10 @@ pub const ChatView = struct {
     fn getStyleForRole(self: *const ChatView, role: MessageRole, theme_current: *const theme.ColorScheme) []const u8 {
         _ = self;
         return switch (role) {
-            .user => theme.Style.fgColorScheme(theme_current.primary),
-            .assistant => theme.Style.fgColorScheme(theme_current.secondary),
-            .system => theme.Style.fgColorScheme(theme_current.warning),
-            .tool => theme.Style.fgColorScheme(theme_current.success),
+            .user => &theme.Style.fgColorScheme(theme_current.primary),
+            .assistant => &theme.Style.fgColorScheme(theme_current.secondary),
+            .system => &theme.Style.fgColorScheme(theme_current.warning),
+            .tool => &theme.Style.fgColorScheme(theme_current.success),
         };
     }
 
@@ -212,8 +213,8 @@ pub const ChatView = struct {
 
     /// Wrap content to fit width
     fn wrapContent(self: *const ChatView, content: []const u8, width: u32) [][]const u8 {
-        var lines = std.ArrayList([]const u8).init(self.allocator);
-        var current_line = std.ArrayList(u8).init(self.allocator);
+        var lines: std.ArrayList([]const u8) = .{};
+        var current_line: std.ArrayList(u8) = .{};
         var current_width: u32 = 0;
 
         var i: usize = 0;
@@ -222,8 +223,9 @@ pub const ChatView = struct {
 
             if (c == '\n') {
                 // Newline in content
-                try lines.append(try current_line.toOwnedSlice());
-                current_line = std.ArrayList(u8).init(self.allocator);
+                const owned = current_line.toOwnedSlice(self.allocator) catch continue;
+                lines.append(self.allocator, owned) catch continue;
+                current_line = .{};
                 current_width = 0;
                 i += 1;
                 continue;
@@ -231,18 +233,20 @@ pub const ChatView = struct {
 
             if (current_width >= width) {
                 // Line full, wrap
-                try lines.append(try current_line.toOwnedSlice());
-                current_line = std.ArrayList(u8).init(self.allocator);
+                const owned = current_line.toOwnedSlice(self.allocator) catch continue;
+                lines.append(self.allocator, owned) catch continue;
+                current_line = .{};
                 current_width = 0;
             }
 
-            try current_line.append(c);
+            current_line.append(self.allocator, c) catch continue;
             current_width += 1;
             i += 1;
         }
 
         if (current_width > 0) {
-            try lines.append(try current_line.toOwnedSlice());
+            const owned = current_line.toOwnedSlice(self.allocator) catch return &.{};
+            lines.append(self.allocator, owned) catch return &.{};
         }
 
         return lines.items;

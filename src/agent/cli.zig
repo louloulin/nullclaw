@@ -394,13 +394,13 @@ const TuiStreamContext = struct {
         return .{
             .app = app,
             .allocator = allocator,
-            .message_buffer = std.ArrayList(u8).init(allocator),
+            .message_buffer = .{},
             .streaming_started = false,
         };
     }
 
     fn deinit(self: *TuiStreamContext) void {
-        self.message_buffer.deinit();
+        self.message_buffer.deinit(self.allocator);
     }
 };
 
@@ -419,7 +419,7 @@ fn tuiStreamCallback(ctx: *anyopaque, chunk: providers.StreamChunk) void {
     if (chunk.delta.len > 0) {
         context.app.chat_view.appendToken(chunk.delta) catch return;
         // Accumulate message
-        context.message_buffer.appendSlice(chunk.delta) catch return;
+        context.message_buffer.appendSlice(context.allocator, chunk.delta) catch return;
     }
 
     // Update app token count using actual token count from chunk
@@ -438,6 +438,8 @@ fn tuiStreamCallback(ctx: *anyopaque, chunk: providers.StreamChunk) void {
 
 /// Run the agent in full TUI mode
 pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void {
+    _ = _session_id;
+
     var out_buf: [4096]u8 = undefined;
     var bw = std.fs.File.stdout().writer(&out_buf);
     const w = &bw.interface;
