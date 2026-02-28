@@ -3,6 +3,84 @@
 
 const std = @import("std");
 
+/// Screen buffer for differential rendering
+/// Tracks previous screen state to only update changed lines
+pub const ScreenBuffer = struct {
+    allocator: std.mem.Allocator,
+    /// Previous rendered lines
+    lines: std.ArrayList([]const u8),
+    /// Width of the screen when buffer was created
+    width: u32 = 0,
+    /// Height of the screen when buffer was created
+    height: u32 = 0,
+
+    pub fn init(allocator: std.mem.Allocator) ScreenBuffer {
+        return .{
+            .allocator = allocator,
+            .lines = .empty,
+        };
+    }
+
+    pub fn deinit(self: *ScreenBuffer) void {
+        for (self.lines.items) |line| {
+            self.allocator.free(line);
+        }
+        self.lines.deinit(self.allocator);
+    }
+
+    /// Resize the buffer to match screen dimensions
+    pub fn resize(self: *ScreenBuffer, width: u32, height: u32) !void {
+        // Clear existing lines
+        for (self.lines.items) |line| {
+            self.allocator.free(line);
+        }
+        self.lines.clearRetainingCapacity();
+
+        // Create empty lines
+        self.width = width;
+        self.height = height;
+        try self.lines.ensureTotalCapacity(self.allocator, height);
+
+        const empty_line = try self.allocator.alloc(u8, width);
+        @memset(empty_line, ' ');
+
+        var i: u32 = 0;
+        while (i < height) : (i += 1) {
+            try self.lines.append(self.allocator, empty_line);
+        }
+    }
+
+    /// Get a line at the given row
+    pub fn getLine(self: *const ScreenBuffer, row: u32) ?[]const u8 {
+        if (row >= self.lines.items.len) return null;
+        return self.lines.items[row];
+    }
+
+    /// Set a line at the given row
+    pub fn setLine(self: *ScreenBuffer, row: u32, content: []const u8) !void {
+        // Expand if needed
+        while (row >= self.lines.items.len) {
+            const empty_line = try self.allocator.alloc(u8, self.width);
+            @memset(empty_line, ' ');
+            try self.lines.append(self.allocator, empty_line);
+        }
+
+        // Free old line
+        self.allocator.free(self.lines.items[row]);
+
+        // Copy new line
+        const new_line = try self.allocator.dupe(u8, content);
+        self.lines.items[row] = new_line;
+    }
+
+    /// Clear all lines (mark all as needing update)
+    pub fn clear(self: *ScreenBuffer) void {
+        for (self.lines.items) |line| {
+            @memset(line[0..], ' ');
+        }
+    }
+};
+
 /// ANSI escape code constants
 pub const Ansi = struct {
     /// Escape character
@@ -201,4 +279,57 @@ pub fn writeStyled(text: []const u8, style: []const u8) void {
 pub fn flush() void {
     // In Zig 0.15, stdout is line-buffered by default
     // Explicit flush is not strictly necessary
+}
+
+/// Render only the changed lines using differential rendering
+/// This is more efficient than clearing the entire screen
+pub fn renderDifferential(buffer: *ScreenBuffer, new_lines: []const []const u8) !void {
+    const stdout = std.fs.File.stdout();
+    var last_row: i32 = -1;
+
+    for (new_lines, 0..) |content, row| {
+        const prev_line = buffer.getLine(@truncate(row));
+
+        // Only update if line changed
+        const needs_update = if (prev_line) |prev|
+            !std.mem.eql(u8, prev, content)
+        else
+            true;
+
+        if (needs_update) {
+            // Move cursor to the line
+            try stdout.writeAll(&Ansi.moveTo(@truncate(row), 0));
+            // Clear the line first
+            try stdout.writeAll(Ansi.clear_line);
+            // Write new content
+            if (content.len > 0) {
+                try stdout.writeAll(content);
+            }
+            // Update buffer
+            try buffer.setLine(@truncate(row), content);
+            last_row = @truncate(row);
+        }
+    }
+
+    // Move cursor to last updated position
+    if (last_row >= 0) {
+        try stdout.writeAll(&Ansi.moveTo(@truncate(last_row), 0));
+    }
+}
+
+/// Force full redraw (clears screen and redraws everything)
+pub fn renderFull(buffer: *ScreenBuffer, new_lines: []const []const u8) !void {
+    // Clear entire screen
+    clearScreen();
+    moveCursor(0, 0);
+
+    // Write all lines
+    const stdout = std.fs.File.stdout();
+    for (new_lines, 0..) |content, row| {
+        if (content.len > 0) {
+            try stdout.writeAll(content);
+        }
+        try stdout.writeAll("\n");
+        try buffer.setLine(@truncate(row), content);
+    }
 }

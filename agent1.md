@@ -50,8 +50,27 @@
 
 **已完成**:
 - Phase 2.4: CLI集成（--tui flag）✅ **已实现**: flag解析和欢迎界面显示
-- Phase 3: 高级功能（命令补全、快捷键、会话树）
+- Phase 3: 高级功能 ✅ **已实现**:
+  - Tab键触发命令补全 (src/tui/components/autocomplete.zig)
+  - Ctrl+L打开模型选择器 (src/tui/components/model_selector.zig)
+  - Ctrl+T切换会话树视图 (src/tui/components/treeview.zig)
+  - ESC+ESC打开历史导航 (src/tui/components/history.zig)
 - Phase 4: 优化增强
+
+**已完成**:
+- Phase 2.4: CLI集成（--tui flag）✅ **已实现**: flag解析和欢迎界面显示
+- Phase 3: 高级功能 ✅ **已实现**:
+  - Tab键触发命令补全 (src/tui/components/autocomplete.zig)
+  - Ctrl+L打开模型选择器 (src/tui/components/model_selector.zig)
+  - Ctrl+T切换会话树视图 (src/tui/components/treeview.zig)
+  - ESC+ESC打开历史导航 (src/tui/components/history.zig)
+
+**Phase 4: 优化增强 (待实现)**:
+- ✅ 差异渲染优化 - 添加ScreenBuffer和needs_full_redraw标志，首次渲染后跳过全屏清除
+- ✅ 滚动缓冲区 - 已实现scroll_buffer、visible_start、pageUp/pageDown、scrollToTop/scrollToBottom
+- ❌ 图片支持（Kitty协议）- 未实现
+- ✅ 自定义主题（dark/light）- 已在theme.zig实现
+- ❌ 配置持久化 - 未实现
 
 ---
 
@@ -816,10 +835,10 @@ class TUI extends Container {
    ```
 
 **验收标准**:
-- [ ] Tab键触发命令补全
-- [ ] Ctrl+L打开模型选择器
-- [ ] Ctrl+T切换会话树
-- [ ] ESC+ESC打开历史导航
+- [x] Tab键触发命令补全
+- [x] Ctrl+L打开模型选择器
+- [x] Ctrl+T切换会话树
+- [x] ESC+ESC打开历史导航
 
 ### 5.4 Phase 4: 优化和增强（持续）
 

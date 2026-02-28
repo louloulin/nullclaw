@@ -23,6 +23,7 @@ pub const SpecialKey = enum {
     escape,
     backspace,
     tab,
+    shift_tab,
     up,
     down,
     left,
@@ -136,6 +137,7 @@ pub fn parseEscapeSequence(bytes: []const u8) ?Key {
             'D' => return Key{ .special = .left },
             'H' => return Key{ .special = .home },
             'F' => return Key{ .special = .end },
+            'Z' => return Key{ .special = .shift_tab }, // Shift+Tab
             '1' => {
                 if (bytes.len >= 4) {
                     switch (bytes[3]) {

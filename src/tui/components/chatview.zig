@@ -26,6 +26,10 @@ pub const ChatView = struct {
     messages: std.ArrayList(Message),
     max_lines: u32 = 0,
     scroll_offset: u32 = 0,
+    /// Scroll buffer - maintains all rendered lines for scrolling
+    scroll_buffer: std.ArrayList([]const u8),
+    /// Visible viewport start line
+    visible_start: u32 = 0,
     /// Current streaming message (being built)
     streaming_message: ?struct {
         role: MessageRole,
@@ -35,11 +39,14 @@ pub const ChatView = struct {
     /// Create a new chat view
     pub fn init(allocator: std.mem.Allocator) ChatView {
         const messages: std.ArrayList(Message) = .empty;
+        const scroll_buffer: std.ArrayList([]const u8) = .empty;
         return .{
             .allocator = allocator,
             .messages = messages,
+            .scroll_buffer = scroll_buffer,
             .max_lines = 0,
             .scroll_offset = 0,
+            .visible_start = 0,
         };
     }
 
@@ -49,6 +56,11 @@ pub const ChatView = struct {
             self.allocator.free(msg.content);
         }
         self.messages.deinit(self.allocator);
+        // Free scroll buffer
+        for (self.scroll_buffer.items) |line| {
+            self.allocator.free(line);
+        }
+        self.scroll_buffer.deinit(self.allocator);
         if (self.streaming_message) |*sm| {
             sm.content.deinit(self.allocator);
         }
@@ -115,22 +127,65 @@ pub const ChatView = struct {
             self.allocator.free(msg.content);
         }
         self.messages.clearRetainingCapacity();
+        // Clear scroll buffer
+        for (self.scroll_buffer.items) |line| {
+            self.allocator.free(line);
+        }
+        self.scroll_buffer.clearRetainingCapacity();
+        self.scroll_offset = 0;
+        self.visible_start = 0;
+    }
+
+    /// Scroll up (one line)
+    pub fn scrollUp(self: *ChatView) void {
+        if (self.visible_start > 0) {
+            self.visible_start -= 1;
+            self.scroll_offset = self.visible_start;
+        }
+    }
+
+    /// Scroll down (one line)
+    pub fn scrollDown(self: *ChatView) void {
+        const max_offset = self.getMaxScrollOffset();
+        if (self.visible_start < max_offset) {
+            self.visible_start += 1;
+            self.scroll_offset = self.visible_start;
+        }
+    }
+
+    /// Scroll up by one page
+    pub fn pageUp(self: *ChatView) void {
+        const page_size = if (self.max_lines > 5) self.max_lines - 5 else 1;
+        if (self.visible_start > page_size) {
+            self.visible_start -= page_size;
+        } else {
+            self.visible_start = 0;
+        }
+        self.scroll_offset = self.visible_start;
+    }
+
+    /// Scroll down by one page
+    pub fn pageDown(self: *ChatView) void {
+        const page_size = if (self.max_lines > 5) self.max_lines - 5 else 1;
+        const max_offset = self.getMaxScrollOffset();
+        if (self.visible_start + page_size < max_offset) {
+            self.visible_start += page_size;
+        } else {
+            self.visible_start = max_offset;
+        }
+        self.scroll_offset = self.visible_start;
+    }
+
+    /// Scroll to top
+    pub fn scrollToTop(self: *ChatView) void {
+        self.visible_start = 0;
         self.scroll_offset = 0;
     }
 
-    /// Scroll up
-    pub fn scrollUp(self: *ChatView) void {
-        if (self.scroll_offset > 0) {
-            self.scroll_offset -= 1;
-        }
-    }
-
-    /// Scroll down
-    pub fn scrollDown(self: *ChatView) void {
-        const max_offset = self.getMaxScrollOffset();
-        if (self.scroll_offset < max_offset) {
-            self.scroll_offset += 1;
-        }
+    /// Scroll to bottom
+    pub fn scrollToBottom(self: *ChatView) void {
+        self.visible_start = self.getMaxScrollOffset();
+        self.scroll_offset = self.visible_start;
     }
 
     /// Get maximum scroll offset
@@ -151,14 +206,15 @@ pub const ChatView = struct {
         return count;
     }
 
-    /// Render the chat view
+    /// Render the chat view with scroll buffer support
     pub fn render(self: *const ChatView) void {
         const theme_current = theme.getTheme();
         const fg_style = theme.Style.fgColorScheme(theme_current.fg);
 
         var row: u32 = 0;
+        var line_index: u32 = 0;
 
-        // Render each message
+        // Render each message, respecting scroll offset
         for (self.messages.items) |msg| {
             const style = self.getStyleForRole(msg.role, theme_current);
 
@@ -170,6 +226,12 @@ pub const ChatView = struct {
             // Content (with word wrapping)
             const lines = self.wrapContent(msg.content, 78);
             for (lines, 0..) |line, i| {
+                // Skip lines before visible viewport
+                if (line_index < self.visible_start) {
+                    line_index += 1;
+                    continue;
+                }
+
                 if (i == 0) {
                     // First line after role label
                     screen.writeStyled(line, &fg_style);
@@ -179,14 +241,58 @@ pub const ChatView = struct {
                     screen.writeStyled(line, &fg_style);
                 }
                 row += 1;
+                line_index += 1;
 
                 // Skip if would exceed max lines
                 if (row >= self.max_lines) return;
             }
 
             // Blank line between messages
-            row += 1;
+            if (row < self.max_lines) {
+                row += 1;
+                line_index += 1;
+            }
         }
+    }
+
+    /// Build scroll buffer from messages (for external use)
+    pub fn buildScrollBuffer(self: *ChatView) !void {
+        // Clear existing buffer
+        for (self.scroll_buffer.items) |line| {
+            self.allocator.free(line);
+        }
+        self.scroll_buffer.clearRetainingCapacity();
+
+        // Build all rendered lines
+        for (self.messages.items) |msg| {
+            const role_label = self.getRoleLabel(msg.role);
+
+            // Add role label line
+            const label_line = try std.fmt.allocPrint(self.allocator, "{s}: ", .{role_label});
+            errdefer self.allocator.free(label_line);
+            try self.scroll_buffer.append(self.allocator, label_line);
+
+            // Add content lines
+            const lines = self.wrapContent(msg.content, 78);
+            for (lines) |line| {
+                const content_line = try self.allocator.dupe(u8, line);
+                errdefer self.allocator.free(content_line);
+                try self.scroll_buffer.append(self.allocator, content_line);
+            }
+
+            // Add blank line
+            try self.scroll_buffer.append(self.allocator, "");
+        }
+    }
+
+    /// Get total line count in scroll buffer
+    pub fn getTotalLines(self: *const ChatView) u32 {
+        return @truncate(self.scroll_buffer.items.len);
+    }
+
+    /// Check if content is scrollable
+    pub fn isScrollable(self: *const ChatView) bool {
+        return self.scroll_buffer.items.len > self.max_lines;
     }
 
     /// Get ANSI style for message role
