@@ -29,6 +29,7 @@ pub const memory_loader = @import("memory_loader.zig");
 pub const registry = @import("registry.zig");
 pub const binding = @import("binding.zig");
 pub const messaging = @import("messaging.zig");
+pub const lifecycle = @import("lifecycle.zig");
 const ParsedToolCall = dispatcher.ParsedToolCall;
 const ToolExecutionResult = dispatcher.ToolExecutionResult;
 
@@ -1052,12 +1053,17 @@ test "memory_loader module reexport" {
     _ = memory_loader.enrichMessage;
 }
 
+test "lifecycle module reexport" {
+    _ = lifecycle.LifecycleManager;
+}
+
 test {
     _ = dispatcher;
     _ = compaction;
     _ = cli;
     _ = prompt;
     _ = memory_loader;
+    _ = lifecycle;
 }
 
 // ── Additional agent tests ──────────────────────────────────────
