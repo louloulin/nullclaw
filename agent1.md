@@ -1499,6 +1499,1037 @@ if (parsed.value.path.len == 0) {
 
 ---
 
+## 10. Zig TUI库深度调研与最佳实践
+
+### 10.1 完整TUI库对比表
+
+| 库名 | 类型 | 成熟度 | 性能 | 功能丰富度 | 易用性 | 推荐度 |
+|------|------|--------|------|-----------|--------|--------|
+| **libvaxis** | 纯Zig | ⭐⭐⭐⭐⭐ | 极高 | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ✅ **强烈推荐** |
+| **Tuile** | 纯Zig | ⭐⭐⭐ | 高 | ⭐⭐⭐ | ⭐⭐⭐ | ⚠️ 备选方案 |
+| **Mibu** | 纯Zig（低级） | ⭐⭐ | 极高 | ⭐⭐ | ⭐ | ❌ 需大量开发 |
+| **Notcurses** | C（Zig绑定） | ⭐⭐⭐⭐⭐ | 极高 | ⭐⭐⭐⭐⭐ | ⭐⭐⭐ | ⚠️ 非纯Zig |
+| **OpenTUI** | Zig+TS+Go | ⭐⭐⭐⭐ | 极高 | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ❌ 架构复杂 |
+| **NCurses** | C（Zig绑定） | ⭐⭐⭐⭐⭐ | 高 | ⭐⭐⭐ | ⭐⭐⭐ | ❌ 设计陈旧 |
+
+### 10.2 libvaxis详细分析
+
+#### GitHub信息
+- **仓库**: [rockorager/libvaxis](https://github.com/rockorager/libvaxis)
+- **Star数**: 活跃维护，社区支持良好
+- **Zig版本**: 0.15.1
+- **中文指南**: [CSDN博客](https://m.blog.csdn.net/gitblog_00856/article/details/142130006)
+
+#### 核心特性
+
+##### 1. 现代终端能力检测
+**不使用terminfo**，通过运行时查询检测终端能力：
+
+```zig
+// libvaxis会自动检测终端支持的功能
+// 无需配置terminfo数据库
+const vx = try Vaxis.init(allocator, .{});
+```
+
+优势：
+- ✅ 避免terminfo数据库的不一致性问题
+- ✅ 自动适配新终端特性
+- ✅ 跨平台统一接口
+
+##### 2. 支持的现代终端特性
+
+| 特性 | 说明 | 应用场景 |
+|------|------|----------|
+| **RGB真彩色** | 24位颜色 | 美观的UI设计 |
+| **超链接（OSC 8）** | 可点击链接 | 文档浏览、代码跳转 |
+| **括号粘贴** | 粘贴检测 | 安全的命令粘贴 |
+| **Kitty键盘协议** | 精确输入 | 快捷键、IME支持 |
+| **Kitty图形协议** | 内嵌图片 | 代码截图、图表显示 |
+| **花式下划线** | 下划线/波浪线 | 语法高亮、错误标记 |
+| **鼠标形状（OSC 22）** | 鼠标指针 | 交互式UI |
+| **系统剪贴板（OSC 52）** | 剪贴板操作 | 复制粘贴功能 |
+| **系统通知（OSC 9/777）** | 桌面通知 | 后台任务提醒 |
+| **同步输出（Mode 2026）** | 无闪烁渲染 | 流畅动画 |
+| **Unicode Core（Mode 2027）** | Unicode支持 | 国际化文本 |
+| **颜色模式更新（Mode 2031）** | 动态颜色切换 | 主题切换 |
+| **带内缩放报告（Mode 2048）** | 终端缩放检测 | 响应式布局 |
+
+##### 3. 双层API设计
+
+**低级API** - Cell级控制：
+```zig
+const vx = try Vaxis.init(allocator, .{});
+try vx.init(.{});
+defer vx.deinit();
+
+// 精确控制每个cell
+var screen = vx.screen();
+try screen.write(0, 0, "Hello", .{
+    .style = .{
+        .fg = .{ .rgb = .{ .r = 255, .g = 100, .b = 0 } },
+        .bold = true,
+    }
+});
+try vx.render(screen);
+```
+
+**高级API (vxfw)** - Flutter风格框架：
+```zig
+const vxfw = @import("vxfw");
+
+// 声明式组件
+const text_widget = vxfw.Text.create(.{
+    .text = "Hello World",
+    .style = .{ .fg = .{ .rgb = .{ .r = 255, .g = 255, .b = 255 } } }
+});
+
+const flex_widget = vxfw.Flex.create(.{
+    .direction = .vertical,
+    .children = &[_]vxfw.Widget{
+        text_widget,
+        button_widget,
+    }
+});
+
+try vxfw.run(allocator, flex_widget);
+```
+
+##### 4. 安装与集成
+
+**添加依赖**（build.zig）：
+```zig
+const vaxis = b.dependency("vaxis", .{
+    .target = target,
+    .optimize = optimize
+});
+
+exe.root_module.addImport("vaxis", vaxis.module("vaxis"));
+```
+
+**获取依赖**：
+```bash
+zig fetch --save git+"https://github.com/rockorager/libvaxis"
+```
+
+**代码示例**（最小TUI）：
+```zig
+const std = @import("std");
+const vaxis = @import("vaxis");
+
+pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var vx = try vaxis.init(allocator, .{});
+    try vx.init(.{});
+    defer vx.deinit();
+
+    // 主循环
+    while (true) {
+        const event = vx.next_event();
+        switch (event) {
+            .key_press => |key| {
+                if (key.matches('q', .{})) {
+                    break;
+                }
+            },
+            .resize => => {
+                try vx.resize();
+            },
+            else => {},
+        }
+    }
+}
+```
+
+### 10.3 Tuile库备选方案
+
+**特点**：
+- 轻量级纯Zig实现
+- 块级布局系统
+- 使用crossterm作为后端
+
+**代码示例**：
+```zig
+const tuile = @import("tuile");
+
+var tui = try tuile.Tuile.init(.{});
+try tui.add(
+    tuile.block(.{ .border = tuile.Border.all() },
+        tuile.label(.{ .text = "示例" })
+    )
+);
+try tui.run();
+```
+
+**适用场景**：
+- ✅ 简单TUI需求（<10个组件）
+- ✅ 不需要高级终端特性
+- ❌ 复杂布局（需手动实现）
+- ❌ 动画效果（无同步输出支持）
+
+### 10.4 OpenTUI混合架构
+
+**架构设计**：
+```
+┌─────────────────────────────────────┐
+│  TypeScript前端（声明式UI）          │
+│  - 组件定义                          │
+│  - 状态管理                          │
+│  - Flexbox布局（Yoga引擎）           │
+├─────────────────────────────────────┤
+│  Zig渲染引擎（性能核心）             │
+│  - 光栅化                            │
+│  - 层合成                            │
+│  - 终端输出                          │
+├─────────────────────────────────────┤
+│  Go事件处理（并发）                  │
+│  - 输入分发                          │
+│  - 异步事件                          │
+│  - 跨平台抽象                        │
+└─────────────────────────────────────┘
+```
+
+**优势**：
+- ✅ 最佳性能（Zig渲染）
+- ✅ 最佳开发体验（TS声明式）
+- ✅ 强大的布局引擎（Flexbox）
+
+**劣势**：
+- ❌ 架构复杂度高
+- ❌ 非纯Zig方案
+- ❌ 调试困难（多语言边界）
+
+### 10.5 最佳实践建议
+
+#### 选择决策树
+
+```
+是否需要纯Zig实现？
+├─ 是 → 选择libvaxis
+│     ├─ 需要组件框架？ → 使用vxfw高级API
+│     └─ 需要精细控制？ → 使用低级cell API
+│
+└─ 否 → 可以接受混合架构？
+      ├─ 是 → OpenTUI（Zig+TS+Go）
+      └─ 否 → Notcurses绑定（C库+Zig）
+```
+
+#### 集成步骤清单
+
+**Phase 1: 环境准备**
+- [ ] 添加libvaxis依赖到build.zig
+- [ ] 创建src/tui模块目录结构
+- [ ] 编写最小TUI示例验证环境
+
+**Phase 2: 核心组件**
+- [ ] 实现TUI主循环
+- [ ] 实现屏幕管理
+- [ ] 实现基础组件
+- [ ] 实现输入处理
+
+**Phase 3: Agent集成**
+- [ ] 改造cliStreamCallback支持TUI渲染
+- [ ] 实现工具执行进度显示
+- [ ] 添加流式token实时输出
+- [ ] 实现错误提示增强
+
+**Phase 4: 高级功能**
+- [ ] 实现布局系统
+- [ ] 添加主题支持
+- [ ] 实现快捷键绑定
+- [ ] 添加会话树可视化
+
+#### 性能优化技巧
+
+1. **差分渲染**（学习pi-mono）：
+```zig
+// 只更新变化的区域
+if (!std.mem.eql(u8, prev_line, current_line)) {
+    try screen.write(row, 0, current_line, .{});
+}
+```
+
+2. **批量刷新**：
+```zig
+// 收集多个更新后统一渲染
+try vx.drawBatch();
+```
+
+3. **同步输出模式**（Mode 2026）：
+```zig
+// 启用后消除闪烁
+try vx.enableSynchronizedOutput();
+```
+
+---
+
+## 11. pi-mono架构深度对比
+
+### 11.1 四层架构详解
+
+```
+┌────────────────────────────────────────────────────────┐
+│  pi-coding-agent (CLI Layer)                          │
+│  - 命令行参数解析                                       │
+│  - 会话文件管理（.jsonl格式）                          │
+│  - 主题加载                                            │
+│  - 上下文文件注入（.prompt files）                     │
+├────────────────────────────────────────────────────────┤
+│  pi-tui (TUI Layer)                                   │
+│  - Component接口系统                                   │
+│  - 差分渲染引擎                                        │
+│  - Overlay定位系统                                     │
+│  - 硬件光标支持（IME兼容）                             │
+│  - 组件: Editor, SelectList, Markdown, Loader         │
+├────────────────────────────────────────────────────────┤
+│  pi-agent-core (Agent Logic Layer)                    │
+│  - AgentLoop: 工具调用循环                             │
+│  - AgentSession: 会话状态管理                          │
+│  - AgentTool: 工具执行抽象                             │
+│  - EventStream: 事件流（异步）                         │
+│  - ExtensionSystem: 扩展加载                           │
+├────────────────────────────────────────────────────────┤
+│  pi-ai (LLM Abstraction Layer)                        │
+│  - 20+提供商支持（OpenAI/Anthropic/Google/xAI等）     │
+│  - 统一消息格式（Message接口）                         │
+│  - 流式响应处理（streamSimple）                        │
+│  - 成本跟踪                                            │
+│  - 重试逻辑                                            │
+└────────────────────────────────────────────────────────┘
+```
+
+### 11.2 关键源文件分析
+
+#### pi-tui核心：packages/tui/src/tui.ts
+
+**Component接口定义**：
+```typescript
+export interface Component {
+    // 渲染到指定宽度
+    render(width: number): string[];
+
+    // 输入处理（可选）
+    handleInput?(data: string): void;
+
+    // Kitty键盘协议：是否需要按键释放事件
+    wantsKeyRelease?: boolean;
+
+    // 失效缓存状态
+    invalidate(): void;
+}
+```
+
+**Focusable接口**（IME支持）：
+```typescript
+export interface Focusable {
+    focused: boolean;
+}
+
+// 零宽度光标标记
+export const CURSOR_MARKER = "\x1b_pi:c\x07";
+```
+
+**设计亮点**：
+- ✅ 硬件光标定位：通过特殊标记`CURSOR_MARKER`在render输出中标记光标位置
+- ✅ TUI自动定位：查找并移除标记，然后使用终端ANSI cursor positioning
+- ✅ IME友好：输入法窗口跟随硬件光标
+
+#### Agent核心：packages/agent/src/agent.ts
+
+**Agent类架构**：
+```typescript
+export class Agent {
+    private _state: AgentState;
+    private steeringQueue: AgentMessage[] = [];
+    private followUpQueue: AgentMessage[] = [];
+    private steeringMode: "all" | "one-at-a-time";
+    private followUpMode: "all" | "one-at-a-time";
+
+    // 核心方法
+    prompt(userMessage: AgentMessage): Promise<AgentEvent>;
+    steer(message: AgentMessage): void;
+    turn(context?: AgentMessage[]): Promise<AgentEvent>;
+}
+```
+
+**对比NullClaw**（src/agent/root.zig）：
+| 特性 | pi-mono | NullClaw |
+|------|---------|----------|
+| **状态管理** | AgentState对象 | 分散字段 |
+| **队列实现** | 简单数组 | 专用SteeringQueue结构体 |
+| **模式控制** | 字符串（"all"/"one-at-a-time"） | 枚举（QueueMode） |
+| **异步处理** | Promise/async-await | 阻塞同步 |
+
+#### Editor组件：packages/tui/src/components/editor.ts
+
+**自动换行算法**：
+```typescript
+export function wordWrapLine(line: string, maxWidth: number): TextChunk[] {
+    // 1. 按字形（grapheme）分割
+    const segments = [...segmenter.segment(line)];
+
+    // 2. 寻找换行机会（whitespace后）
+    let wrapOppIndex = -1;
+
+    // 3. 回溯到上次换行机会
+    if (currentWidth + gWidth > maxWidth) {
+        if (wrapOppIndex >= 0) {
+            chunks.push({
+                text: line.slice(chunkStart, wrapOppIndex),
+                startIndex: chunkStart,
+                endIndex: wrapOppIndex
+            });
+        }
+    }
+}
+```
+
+**关键特性**：
+- ✅ Unicode字形分割（Intl.Segmenter API）
+- ✅ 词边界优先换行
+- ✅ 可见宽度计算（东亚字符=2宽度）
+- ✅ 回退到字符级强制换行
+
+**NullClaw需要实现**：
+- 目前简单字符串分割，无法正确处理多字节字符
+- 建议集成Unicode库或依赖libvaxis的内置支持
+
+### 11.3 深度架构差异
+
+#### 消息类型系统
+
+**pi-mono**（packages/agent/src/types.ts）：
+```typescript
+// 分离应用状态和模型上下文
+export type AgentMessage =
+    | UserMessage
+    | AssistantMessage
+    | ToolCallMessage
+    | ToolResultMessage
+    | ContextFileMessage
+    | ExtensionMessage; // 可扩展
+
+// 仅在LLM调用时转换
+function convertToLlm(messages: AgentMessage[]): Message[] {
+    return messages.filter(m =>
+        m.role === "user" ||
+        m.role === "assistant" ||
+        m.role === "toolResult"
+    );
+}
+```
+
+**NullClaw**（src/agent/root.zig）：
+```zig
+// 单一OwnedMessage枚举
+pub const OwnedMessage = union(enum) {
+    user: UserMessage,
+    assistant: AssistantMessage,
+    tool_result: ToolResultMessage,
+    // 无自定义消息类型扩展
+};
+```
+
+**差距分析**：
+- ❌ NullClaw缺少ContextFileMessage（上下文文件注入）
+- ❌ 无ExtensionMessage（自定义消息类型）
+- ⚠️ 转换逻辑内嵌在turn()中，未分离
+
+#### 执行模型对比
+
+**pi-mono**（异步流式）：
+```typescript
+async function agentLoop(
+    signal: AbortSignal,
+    context: AgentMessage[]
+): AsyncIterable<AgentEvent> {
+    while (iteration < maxIterations && !signal.aborted) {
+        // 流式LLM响应
+        for await (const event of streamSimple(model, messages, signal)) {
+            yield event; // 实时发送事件
+        }
+
+        // 异步执行工具
+        const results = await Promise.all(
+            toolCalls.map(call => executeToolAsync(call))
+        );
+    }
+}
+```
+
+**NullClaw**（同步阻塞）：
+```zig
+fn turn(self: *Self, user_input: []const u8) ![]const u8 {
+    while (iteration < max_tool_iterations) {
+        // 同步LLM调用（阻塞）
+        const response = try self.provider.stream(...);
+
+        // 同步工具执行（阻塞）
+        for (parsed_calls) |call| {
+            const result = self.executeTool(call); // 直接调用
+            results_buf.append(result);
+        }
+    }
+}
+```
+
+**性能影响**：
+| 指标 | pi-mono | NullClaw |
+|------|---------|----------|
+| **并发能力** | 高（可并行执行多个工具） | 低（串行执行） |
+| **响应延迟** | 低（流式实时反馈） | 高（等待完整响应） |
+| **内存占用** | 高（Promise开销） | 低（无堆分配） |
+| **实现复杂度** | 高（异步状态管理） | 低（简单同步） |
+
+### 11.4 TUI渲染引擎对比
+
+**pi-mono差分渲染**：
+```typescript
+// packages/tui/src/tui.ts
+class TUI {
+    private prevScreen: string[][] = [];
+
+    render(components: Component[]) {
+        const newScreen = components.map(c => c.render(this.width));
+
+        // 只更新变化的行
+        for (let row = 0; row < newScreen.length; row++) {
+            if (prevScreen[row] !== newScreen[row]) {
+                this.writeToTerminal(row, 0, newScreen[row]);
+            }
+        }
+
+        this.prevScreen = newScreen;
+    }
+}
+```
+
+**优势**：
+- ✅ 减少终端输出量（仅更新变化）
+- ✅ 消除闪烁（同步输出模式+差分）
+- ✅ 提升性能（少写数据=更快）
+
+**NullClaw当前状态**：
+- ❌ 无TUI支持
+- ❌ 无差分渲染逻辑
+- ❌ 每次完整重绘（假设实现）
+
+**迁移到libvaxis**：
+```zig
+// libvaxis内置差分渲染
+var vx = try Vaxis.init(allocator, .{});
+try vx.render(screen); // 自动差分
+```
+
+### 11.5 最小工具集哲学
+
+**pi-mono核心工具**（仅4个）：
+```typescript
+const coreTools = [
+    read,   // 读取文件
+    write,  // 创建文件
+    edit,   // 精确编辑
+    bash    // 执行命令
+];
+```
+
+**设计理念**：
+> **"工具越少，可控性越高"**
+> - 减少LLM选择错误
+> - 降低测试复杂度
+> - 提高可预测性
+
+**NullClaw工具数量**：
+- 当前：20+内置工具（read, write, edit, search, git, etc.）
+- MCP工具桥：动态加载更多工具
+
+**对比分析**：
+| 维度 | pi-mono（4工具） | NullClaw（20+工具） |
+|------|------------------|---------------------|
+| **LLM准确率** | 高（选择少） | 中（选择多） |
+| **测试成本** | 低（4×N场景） | 高（20×N场景） |
+| **用户需求覆盖** | 足够（组合使用） | 更好（专用工具） |
+| **维护成本** | 低 | 高 |
+
+**建议**：
+- 保持20+工具（已实现）
+- 在提示词中强调"组合使用基础工具"
+- 添加工具使用优先级指导
+
+---
+
+## 12. 完善的libvaxis集成实施计划
+
+### 12.1 Phase 1: 环境搭建（第1周）
+
+#### 1.1 添加依赖
+**build.zig修改**：
+```zig
+const vaxis_dep = b.dependency("vaxis", .{
+    .target = target,
+    .optimize = optimize,
+});
+
+const vaxis_module = vaxis_dep.module("vaxis");
+exe.root_module.addImport("vaxis", vaxis_module);
+```
+
+**获取依赖**：
+```bash
+zig fetch --save=build.zig.zon git+"https://github.com/rockorager/libvaxis"
+```
+
+#### 1.2 创建TUI模块结构
+```
+src/tui/
+├── root.zig           # TUI主入口
+├── screen.zig         # 屏幕封装
+├── widgets.zig        # 基础组件
+├── input.zig          # 输入处理
+├── theme.zig          # 主题系统
+├── layout.zig         # 布局引擎
+└── components/        # 高级组件
+    ├── chatview.zig   # 聊天视图
+    ├── editor.zig     # 文本编辑器
+    ├── statusbar.zig  # 状态栏
+    └── sidebar.zig    # 侧边栏
+```
+
+#### 1.3 最小TUI示例
+**src/tui/root.zig**：
+```zig
+const std = @import("std");
+const vaxis = @import("vaxis");
+
+pub const TUI = struct {
+    allocator: std.mem.Allocator,
+    vx: *vaxis.Vaxis,
+
+    pub fn init(allocator: std.mem.Allocator) !TUI {
+        var vx = try vaxis.init(allocator, .{});
+        try vx.init(.{});
+        return .{
+            .allocator = allocator,
+            .vx = vx,
+        };
+    }
+
+    pub fn deinit(self: *TUI) void {
+        self.vx.deinit();
+    }
+
+    pub fn run(self: *TUI) !void {
+        while (true) {
+            const event = self.vx.next_event();
+            switch (event) {
+                .key_press => |key| {
+                    if (key.matches('q', .{})) break;
+                },
+                .resize => => {
+                    try self.vx.resize();
+                },
+                else => {},
+            }
+        }
+    }
+};
+```
+
+**测试验证**：
+```bash
+zig build run-tui
+# 应显示空白屏幕，按q退出
+```
+
+### 12.2 Phase 2: 核心组件实现（第2周）
+
+#### 2.1 屏幕管理
+**src/tui/screen.zig**：
+```zig
+pub const Screen = struct {
+    vx: *vaxis.Vaxis,
+    width: usize,
+    height: usize,
+
+    pub fn init(vx: *vaxis.Vaxis) Screen {
+        const size = vx.window_size();
+        return .{
+            .vx = vx,
+            .width = size.width,
+            .height = size.height,
+        };
+    }
+
+    pub fn write(self: *Screen, row: usize, col: usize, text: []const u8, style: vaxis.Cell.Style) !void {
+        var screen = self.vx.screen();
+        try screen.write(col, row, text, .{ .style = style });
+    }
+
+    pub fn clear(self: *Screen) !void {
+        var screen = self.vx.screen();
+        screen.clear();
+    }
+
+    pub fn render(self: *Screen) !void {
+        try self.vx.render();
+    }
+};
+```
+
+#### 2.2 基础组件
+**src/tui/widgets.zig**：
+```zig
+pub const Label = struct {
+    text: []const u8,
+    style: vaxis.Cell.Style,
+
+    pub fn render(self: *Label, width: usize) ![]const u8 {
+        _ = width;
+        return self.text;
+    }
+};
+
+pub const Button = struct {
+    label: []const u8,
+    focused: bool,
+    callback: *const fn () anyerror!void,
+
+    pub fn render(self: *Button, width: usize) ![]const u8 {
+        const prefix = if (self.focused) "[" else " ";
+        const suffix = if (self.focused) "]" else " ";
+        return try std.fmt.allocPrint(
+            allocator,
+            "{s}{s}{s}",
+            .{prefix, self.label, suffix}
+        );
+    }
+};
+```
+
+#### 2.3 输入处理
+**src/tui/input.zig**：
+```zig
+pub const InputHandler = struct {
+    vx: *vaxis.Vaxis,
+    buffer: std.ArrayList(u8),
+
+    pub fn init(vx: *vaxis.Vaxis, allocator: std.mem.Allocator) InputHandler {
+        return .{
+            .vx = vx,
+            .buffer = std.ArrayList(u8).init(allocator),
+        };
+    }
+
+    pub fn handleEvent(self: *InputHandler, event: vaxis.Event) !?[]const u8 {
+        switch (event) {
+            .key_press => |key| {
+                if (key.matches('c', .{ .ctrl = true })) {
+                    return null; // Ctrl+C取消
+                }
+                if (key.matches(.enter, .{})) {
+                    return self.buffer.toOwnedSlice();
+                }
+                if (key.matches(.backspace, .{})) {
+                    _ = self.buffer.pop();
+                }
+            },
+            .unicode => |codepoint| {
+                var buf: [4]u8 = undefined;
+                const len = std.unicode.utf8Encode(codepoint, &buf) catch continue;
+                try self.buffer.appendSlice(buf[0..len]);
+            },
+            else => {},
+        }
+        return null;
+    }
+};
+```
+
+### 12.3 Phase 3: Agent集成（第3周）
+
+#### 3.1 改造流式回调
+**src/agent/cli.zig修改**：
+```zig
+// 当前：直接输出到stdout
+fn cliStreamCallback(
+    token: []const u8,
+    is_thinking: bool
+) anyerror!void {
+    _ = is_thinking;
+    try stdout.writeAll(token);
+}
+
+// 改造后：渲染到TUI
+fn tuiStreamCallback(
+    tui: *tui.TUI,
+    token: []const u8,
+    is_thinking: bool
+) anyerror!void {
+    if (is_thinking) {
+        try tui.statusbar.setThinking(token);
+    } else {
+        try tui.chatview.appendToken(token);
+    }
+    try tui.render(); // 实时更新
+}
+```
+
+#### 3.2 工具执行进度
+**src/agent/root.zig增强**：
+```zig
+// 在executeTool()中添加事件发送
+fn executeTool(self: *Self, call: ToolCall) !ToolResult {
+    // 发送工具开始事件
+    try self.emit(.{
+        .tool_execution_start = .{
+            .tool_name = call.tool_name,
+            .tool_call_id = call.id,
+        }
+    });
+
+    const result = self.tools.get(call.tool_name).?.execute(call.args);
+
+    // 发送工具结束事件
+    try self.emit(.{
+        .tool_execution_end = .{
+            .tool_name = call.tool_name,
+            .tool_call_id = call.id,
+            .is_error = false,
+        }
+    });
+
+    return result;
+}
+```
+
+**TUI中监听事件**：
+```zig
+// src/tui/components/statusbar.zig
+pub fn update(self: *StatusBar, event: AgentEvent) !void {
+    switch (event) {
+        .tool_execution_start => |start| {
+            try self.setMessage("Running: {s}...", .{start.tool_name});
+            try self.showProgress(true);
+        },
+        .tool_execution_end => |end| {
+            try self.setMessage("Finished: {s}", .{end.tool_name});
+            try self.showProgress(false);
+        },
+        else => {},
+    }
+}
+```
+
+#### 3.3 错误提示增强
+**src/tui/root.zig**：
+```zig
+pub fn showError(self: *TUI, err: anyerror) !void {
+    const err_msg = try std.fmt.allocPrint(
+        self.allocator,
+        "Error: {s}",
+        .{@errorName(err)}
+    );
+
+    // 显示错误overlay
+    try self.overlay.show(.{
+        .title = "Error",
+        .message = err_msg,
+        .anchor = .center,
+        .width = "50%",
+        .height = "auto",
+    });
+
+    try self.render();
+}
+```
+
+### 12.4 Phase 4: 高级功能（第4周）
+
+#### 4.1 布局系统
+**src/tui/layout.zig**：
+```zig
+pub const FlexLayout = struct {
+    direction: enum { horizontal, vertical },
+    children: []Widget,
+    spacing: usize = 1,
+
+    pub fn render(self: *FlexLayout, width: usize, height: usize) !void {
+        const child_size = switch (self.direction) {
+            .horizontal => width / self.children.len,
+            .vertical => height / self.children.len,
+        };
+
+        for (self.children, 0..) |child, i| {
+            const pos = switch (self.direction) {
+                .horizontal => .{ .col = i * child_size, .row = 0 },
+                .vertical => .{ .col = 0, .row = i * child_size },
+            };
+            try child.render(pos.col, pos.row, child_size);
+        }
+    }
+};
+```
+
+#### 4.2 主题系统
+**src/tui/theme.zig**：
+```zig
+pub const Theme = struct {
+    bg: vaxis.Color,
+    fg: vaxis.Color,
+    primary: vaxis.Color,
+    secondary: vaxis.Color,
+    error: vaxis.Color,
+
+    pub fn dark() Theme {
+        return .{
+            .bg = .{ .rgb = .{ .r = 30, .g = 30, .b = 35 } },
+            .fg = .{ .rgb = .{ .r = 220, .g = 220, .b = 220 } },
+            .primary = .{ .rgb = .{ .r = 97, .g = 175, .b = 239 } },
+            .secondary = .{ .rgb = .{ .r = 59, .g = 130, .b = 246 } },
+            .error = .{ .rgb = .{ .r = 224, .g = 108, .b = 117 } },
+        };
+    }
+};
+```
+
+#### 4.3 快捷键绑定
+**src/tui/keybindings.zig**：
+```zig
+pub const KeyBindings = struct {
+    const bindings = std.ComptimeStringMap(
+        fn (*TUI) anyerror!void,
+        .{
+            .{ "Ctrl+Q", quit },
+            .{ "Ctrl+S", saveSession },
+            .{ "Ctrl+O", openSession },
+            .{ "Ctrl+R", redraw },
+        }
+    );
+
+    pub fn handle(self: *KeyBindings, key: vaxis.Key, tui: *TUI) !bool {
+        const key_str = try keyToString(key);
+        if (bindings.get(key_str)) |handler| {
+            try handler(tui);
+            return true;
+        }
+        return false;
+    }
+};
+```
+
+### 12.5 测试策略
+
+#### 单元测试
+```zig
+// src/tui/test_widgets.zig
+test "Label.render" {
+    var label = Label{ .text = "Hello", .style = .{} };
+    const result = try label.render(80);
+    try std.testing.expectEqualStrings("Hello", result);
+}
+
+test "InputHandler.enter" {
+    var vx = try vaxis.init(std.testing.allocator, .{});
+    defer vx.deinit();
+    var handler = InputHandler.init(vx, std.testing.allocator);
+
+    _ = try handler.handleEvent(.{ .unicode = 't' });
+    _ = try handler.handleEvent(.{ .unicode = 'e' });
+    _ = try handler.handleEvent(.{ .unicode = 's' });
+    _ = try handler.handleEvent(.{ .key_press = .{ .key = .enter } });
+
+    const result = (try handler.handleEvent(.{ .key_press = .{ .key = .enter } })).?;
+    try std.testing.expectEqualStrings("tes", result);
+}
+```
+
+#### 集成测试
+```bash
+# 测试基础TUI
+zig build test-tui-basic
+
+# 测试Agent集成
+zig build test-tui-agent-integration
+
+# 测试并发安全性
+zig build test-tui-concurrency
+```
+
+### 12.6 性能基准
+
+**测试指标**：
+- 渲染延迟：<16ms（60fps）
+- 内存占用：<5MB（基础TUI）
+- 启动时间：<100ms
+
+**性能优化清单**：
+- [ ] 使用差分渲染（libvaxis内置）
+- [ ] 批量屏幕更新（减少系统调用）
+- [ ] 池分配器（减少堆碎片）
+- [ ] 延迟加载组件（按需初始化）
+
+---
+
+## 13. 实施路线图与时间表
+
+### 13.1 四阶段里程碑
+
+| 阶段 | 周期 | 交付物 | 验收标准 |
+|------|------|--------|----------|
+| **Phase 1: 基础TUI** | 1周 | 最小可运行TUI | 能显示文本、响应按键 |
+| **Phase 2: 组件系统** | 1周 | 基础组件库 | Label/Button/Editor可用 |
+| **Phase 3: Agent集成** | 1周 | TUI+Agent集成 | 显示Agent响应、工具进度 |
+| **Phase 4: 高级功能** | 2周 | 完整TUI系统 | 布局/主题/快捷键 |
+
+**总计**: 5周（35天）
+
+### 13.2 关键决策点
+
+#### 决策1: API层级选择
+**选项**：
+- A. 低级cell API（完全控制）
+- B. 高级vxfw框架（快速开发）
+
+**建议**：
+- 初期使用低级API（理解原理）
+- 后期迁移到vxfw（提升开发效率）
+
+#### 决策2: 异步模型
+**问题**: 是否引入异步执行？
+
+**分析**：
+- pi-mono使用async/await（TypeScript）
+- Zig无原生异步（需手动状态机）
+- libvaxis事件循环是同步的
+
+**建议**：
+- 保持同步模型（简单可靠）
+- 使用线程池处理耗时工具
+- 主线程专注UI渲染
+
+#### 决策3: 组件库选择
+**选项**：
+- A. 自研（学习pi-mono）
+- B. 使用vxfw（libvaxis内置）
+
+**建议**：
+- 混合方案
+  - 简单组件：自研（Label, Button）
+  - 复杂组件：vxfw（Editor, Markdown）
+
+### 13.3 风险与缓解
+
+| 风险 | 影响 | 概率 | 缓解措施 |
+|------|------|------|----------|
+| **libvaxis API变更** | 高 | 中 | 锁定版本，监控上游 |
+| **性能不达标** | 中 | 低 | 提前性能测试，预留优化时间 |
+| **Unicode支持复杂** | 高 | 中 | 依赖libvaxis内置处理 |
+| **Agent集成困难** | 中 | 中 | 保留REPL模式回退 |
+
+---
+
 **报告结束**
 
 *最后更新: 2026-02-28*
