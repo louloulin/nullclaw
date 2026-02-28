@@ -494,6 +494,7 @@ pub fn runQuickSetup(allocator: std.mem.Allocator, api_key: ?[]const u8, provide
         try stdout.writeAll("    3. Status:   nullclaw status\n");
     }
     try stdout.writeAll("\n");
+    try stdout.flush();
 }
 
 /// Main entry point — called from main.zig as `onboard.run(allocator)`.
