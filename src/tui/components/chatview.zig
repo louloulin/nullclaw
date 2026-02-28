@@ -2,8 +2,8 @@
 //! Displays chat messages in a scrollable view
 
 const std = @import("std");
-const screen = @import("screen.zig");
-const theme = @import("theme.zig");
+const screen = @import("../screen.zig");
+const theme = @import("../theme.zig");
 
 /// Message role
 pub const MessageRole = enum {
@@ -34,9 +34,10 @@ pub const ChatView = struct {
 
     /// Create a new chat view
     pub fn init(allocator: std.mem.Allocator) ChatView {
+        const messages: std.ArrayList(Message) = .empty;
         return .{
             .allocator = allocator,
-            .messages = std.ArrayList(Message).init(allocator),
+            .messages = messages,
             .max_lines = 0,
             .scroll_offset = 0,
         };
@@ -56,7 +57,7 @@ pub const ChatView = struct {
     /// Start streaming a new message
     pub fn startStreaming(self: *ChatView, role: MessageRole) !void {
         // Finish any existing streaming message first
-        if (self.streaming_message) |*sm| {
+        if (self.streaming_message != null) {
             try self.finalizeStreaming();
         }
 
@@ -101,7 +102,7 @@ pub const ChatView = struct {
     /// Add a message to the chat
     pub fn addMessage(self: *ChatView, role: MessageRole, content: []const u8) !void {
         const content_copy = try self.allocator.dupe(u8, content);
-        try self.messages.append(.{
+        try self.messages.append(self.allocator, .{
             .role = role,
             .content = content_copy,
             .timestamp = std.time.timestamp(),
@@ -157,7 +158,6 @@ pub const ChatView = struct {
         var row: u32 = 0;
 
         // Render each message
-        var msg_idx: u32 = 0;
         for (self.messages.items) |msg| {
             const style = self.getStyleForRole(msg.role, theme_current);
 
@@ -212,7 +212,6 @@ pub const ChatView = struct {
 
     /// Wrap content to fit width
     fn wrapContent(self: *const ChatView, content: []const u8, width: u32) [][]const u8 {
-        _ = self;
         var lines = std.ArrayList([]const u8).init(self.allocator);
         var current_line = std.ArrayList(u8).init(self.allocator);
         var current_width: u32 = 0;
@@ -251,7 +250,7 @@ pub const ChatView = struct {
 
     /// Update max lines based on terminal size
     pub fn updateSize(self: *ChatView) void {
-        const size = screen.getScreenSize() catch ScreenSize{ .width = 80, .height = 24 };
+        const size = screen.getScreenSize() catch screen.ScreenSize{ .width = 80, .height = 24 };
         // Reserve some lines for status bar and input
         self.max_lines = size.height -| 3;
     }

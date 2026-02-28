@@ -437,7 +437,7 @@ fn tuiStreamCallback(ctx: *anyopaque, chunk: providers.StreamChunk) void {
 }
 
 /// Run the agent in full TUI mode
-fn runTuiMode(allocator: std.mem.Allocator, session_id: ?[]const u8) !void {
+pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void {
     var out_buf: [4096]u8 = undefined;
     var bw = std.fs.File.stdout().writer(&out_buf);
     const w = &bw.interface;
@@ -449,30 +449,55 @@ fn runTuiMode(allocator: std.mem.Allocator, session_id: ?[]const u8) !void {
     };
     defer cfg.deinit();
 
-    // Get provider info
-    const provider_i = cfg.getProvider(cfg.default_provider) orelse {
-        log.err("Default provider '{s}' not found in config", .{cfg.default_provider});
-        return error.ProviderNotFound;
+    // Resolve API key
+    const resolved_api_key = cfg.defaultProviderKey() orelse {
+        log.err("No API key found for default provider '{s}'", .{cfg.default_provider});
+        return error.MissingApiKey;
     };
 
-    // Load all available tools
-    const all_tools = tools_mod.allTools;
-    var tools = try std.ArrayList(*const Tool).initCapacity(allocator, all_tools.len);
-    defer {
-        for (tools.items) |tool| tool.deinitTool(tool.ctx);
-        tools.deinit();
-    }
+    // Create provider via centralized ProviderHolder (concrete struct lives on the stack)
+    var provider_holder = providers.ProviderHolder.fromConfig(allocator, cfg.default_provider, resolved_api_key);
+    const provider_i: providers.Provider = provider_holder.provider();
 
-    // Load tools that are enabled in config
-    for (all_tools) |tool| {
-        const tool_enabled = cfg.getToolEnabled(tool.name);
-        if (tool_enabled) {
-            tools.appendAssumeCapacity(tool);
-            tool.initTool(allocator, cfg) catch |err| {
-                log.warn("Failed to initialize tool {s}: {}", .{ tool.name, err });
-            };
+    // Build security policy from config
+    var tracker = security.RateTracker.init(allocator, cfg.autonomy.max_actions_per_hour);
+    defer tracker.deinit();
+
+    var policy = security.SecurityPolicy{
+        .autonomy = cfg.autonomy.level,
+        .workspace_dir = cfg.workspace_dir,
+        .workspace_only = cfg.autonomy.workspace_only,
+        .allowed_commands = if (cfg.autonomy.allowed_commands.len > 0) cfg.autonomy.allowed_commands else &security.default_allowed_commands,
+        .max_actions_per_hour = cfg.autonomy.max_actions_per_hour,
+        .require_approval_for_medium_risk = cfg.autonomy.require_approval_for_medium_risk,
+        .block_high_risk_commands = cfg.autonomy.block_high_risk_commands,
+        .tracker = &tracker,
+    };
+
+    // Initialize MCP tools from config
+    const mcp_mod = @import("../mcp.zig");
+    const mcp_tools = if (cfg.mcp_servers.len > 0)
+        mcp_mod.initMcpTools(allocator, cfg.mcp_servers) catch |err| blk: {
+            log.warn("MCP: init failed: {}", .{err});
+            break :blk null;
         }
-    }
+    else
+        null;
+
+    // Create tools (with agents config for delegate depth enforcement)
+    const tools = try tools_mod.allTools(allocator, cfg.workspace_dir, .{
+        .http_enabled = cfg.http_request.enabled,
+        .browser_enabled = cfg.browser.enabled,
+        .tailscale_enabled = true,
+        .location_enabled = true,
+        .mcp_tools = mcp_tools,
+        .agents = cfg.agents,
+        .fallback_api_key = resolved_api_key,
+        .tools_config = cfg.tools,
+        .allowed_paths = cfg.autonomy.allowed_paths,
+        .policy = &policy,
+    });
+    defer allocator.free(tools);
 
     // Initialize memory (optional)
     const memory_path: ?[]const u8 = null;
@@ -490,12 +515,8 @@ fn runTuiMode(allocator: std.mem.Allocator, session_id: ?[]const u8) !void {
     var noop = observability.NoopObserver{};
     const obs = noop.observer();
 
-    // Create security policy
-    var policy = security.Policy.init(allocator, &cfg);
-    defer policy.deinit();
-
     // Initialize Agent
-    var agent = try Agent.fromConfig(allocator, &cfg, provider_i, tools.items, mem_opt, obs);
+    var agent = try Agent.fromConfig(allocator, &cfg, provider_i, tools, mem_opt, obs);
     agent.policy = &policy;
     defer agent.deinit();
 
@@ -505,7 +526,7 @@ fn runTuiMode(allocator: std.mem.Allocator, session_id: ?[]const u8) !void {
     };
 
     // Check if provider supports streaming
-    const supports_streaming = provider_i.provider.capabilities.stream;
+    const supports_streaming = provider_i.supportsStreaming();
 
     // Initialize terminal for TUI mode
     try tui_mod.initTty();
@@ -541,7 +562,7 @@ fn runTuiMode(allocator: std.mem.Allocator, session_id: ?[]const u8) !void {
             \\Commands:
             \\  /clear - Clear chat
             \\  /theme - Toggle dark/light theme
-        , .{ sid, cfg.default_model orelse "(default)", tools.items.len })
+        , .{ sid, cfg.default_model orelse "(default)", tools.len })
     else
         \\Welcome to NullClaw TUI Mode!
         \\
@@ -661,7 +682,6 @@ fn handleSlashCommand(
         app.chat_view.clear();
     } else if (std.mem.eql(u8, command, "/theme")) {
         // Toggle theme (TODO: implement)
-        _ = agent;
         try app.chat_view.addMessage(.assistant, "Theme toggle coming soon!");
     } else if (std.mem.eql(u8, command, "/help")) {
         try app.chat_view.addMessage(.assistant,

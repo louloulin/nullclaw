@@ -92,78 +92,89 @@ pub const ScreenSize = struct {
     height: u32,
 };
 
-var original_termios: ?std.os.termios = null;
+var original_termios: ?std.c.termios = null;
 
 /// Enable raw mode for TUI
 pub fn enableRawMode() !void {
-    const tty = std.io.getStdIn();
-    original_termios = try std.os.tcgetattr(tty.handle);
+    const tty = std.fs.File.stdin();
+    original_termios = try std.posix.tcgetattr(tty.handle);
 
     var raw = original_termios.?;
     // Disable canonical mode (line buffering) and echo
-    raw.lflag &= ~(std.os.lflag.ICANON | std.os.lflag.ECHO | std.os.lflag.ECHONL);
-    // Disable signal chars (Ctrl-C, Ctrl-Z, etc.)
-    raw.cc[std.os.linux.V.INTR] = 0;
-    raw.cc[std.os.linux.V.QUIT] = 0;
-    raw.cc[std.os.linux.V.SUSP] = 0;
+    // ICANON = 0x0002, ECHO = 0x0008, ECHONL = 0x0100
+    // On macOS, lflag is a packed struct with boolean fields
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ECHONL = false;
+    // Disable signal chars (Ctrl-C, Ctrl-Z)
+    // VINTR = 2 (VINTR), VQUIT = 3 (VQUIT)
+    if (raw.cc.len > 3) {
+        raw.cc[2] = 0;
+        raw.cc[3] = 0;
+    }
 
-    try std.os.tcsetattr(tty.handle, .NOW, raw);
+    try std.posix.tcsetattr(tty.handle, .NOW, raw);
 }
 
 /// Disable raw mode and restore original settings
 pub fn disableRawMode() void {
     if (original_termios) |orig| {
-        const tty = std.io.getStdIn();
-        std.os.tcsetattr(tty.handle, .NOW, orig) catch {};
+        const tty = std.fs.File.stdin();
+        std.posix.tcsetattr(tty.handle, .NOW, orig) catch {};
         original_termios = null;
     }
 }
 
 /// Enable bracketed paste mode
 pub fn enableBracketedPaste() void {
-    std.io.getStdOut().writeAll(Ansi.bracketed_paste_on) catch {};
+    std.fs.File.stdout().writeAll(Ansi.bracketed_paste_on) catch {};
 }
 
 /// Disable bracketed paste mode
 pub fn disableBracketedPaste() void {
-    std.io.getStdOut().writeAll(Ansi.bracketed_paste_off) catch {};
+    std.fs.File.stdout().writeAll(Ansi.bracketed_paste_off) catch {};
 }
 
 /// Clear the entire screen
 pub fn clearScreen() void {
-    std.io.getStdOut().writeAll(Ansi.clear_screen) catch {};
-    std.io.getStdOut().writeAll(Ansi.moveTo(0, 0)) catch {};
+    std.fs.File.stdout().writeAll(Ansi.clear_screen) catch {};
+    std.fs.File.stdout().writeAll(Ansi.moveTo(0, 0)) catch {};
 }
 
 /// Clear current line
 pub fn clearLine() void {
-    std.io.getStdOut().writeAll(Ansi.clear_line) catch {};
+    std.fs.File.stdout().writeAll(Ansi.clear_line) catch {};
 }
 
 /// Move cursor to position
 pub fn moveCursor(row: u32, col: u32) void {
-    std.io.getStdOut().writeAll(&Ansi.moveTo(row, col)) catch {};
+    std.fs.File.stdout().writeAll(&Ansi.moveTo(row, col)) catch {};
 }
 
 /// Show cursor
 pub fn showCursor() void {
-    std.io.getStdOut().writeAll(Ansi.cursor_show) catch {};
+    std.fs.File.stdout().writeAll(Ansi.cursor_show) catch {};
 }
 
 /// Hide cursor
 pub fn hideCursor() void {
-    std.io.getStdOut().writeAll(Ansi.cursor_hide) catch {};
+    std.fs.File.stdout().writeAll(Ansi.cursor_hide) catch {};
 }
 
 /// Get terminal size
 pub fn getScreenSize() !ScreenSize {
-    const winsize = std.os.linux.winsize{};
-    const result = std.os.ioctl(std.io.getStdOut().handle, std.os.linux.TIOCGWINSZ, @ptrCast(&winsize));
+    var winsize = std.posix.winsize{
+        .row = 0,
+        .col = 0,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    const result = std.posix.system.ioctl(std.fs.File.stdout().handle, std.posix.T.IOCGWINSZ, @intFromPtr(&winsize));
 
     if (result == 0) {
         return ScreenSize{
-            .width = winsize.ws_col,
-            .height = winsize.ws_row,
+            .width = winsize.col,
+            .height = winsize.row,
         };
     }
 
@@ -173,12 +184,12 @@ pub fn getScreenSize() !ScreenSize {
 
 /// Write styled text to terminal
 pub fn writeStyled(text: []const u8, style: []const u8) void {
-    std.io.getStdOut().writeAll(style) catch {};
-    std.io.getStdOut().writeAll(text) catch {};
-    std.io.getStdOut().writeAll(Ansi.reset) catch {};
+    std.fs.File.stdout().writeAll(style) catch {};
+    std.fs.File.stdout().writeAll(text) catch {};
+    std.fs.File.stdout().writeAll(Ansi.reset) catch {};
 }
 
 /// Flush output
 pub fn flush() void {
-    std.io.getStdOut().flush() catch {};
+    std.fs.File.stdout().flush() catch {};
 }
