@@ -86,6 +86,35 @@
    - 修复: 更新测试期望值以匹配实际输出格式
    - 结果: Plan write测试现在通过
 
+5. **Shell工具输出显示修复** (src/agent/root.zig:1107-1114)
+   - 问题: 工具执行结果被添加到历史记录但不显示给用户，导致curl等命令看起来"返回空白"
+   - 原因: 非流式模式下只打印LLM文本，不打印工具结果
+   - 修复: 在工具执行后立即打印格式化的工具结果到终端（8KB缓冲区）
+   - 结果: 用户现在可以看到所有工具的实时输出，包括shell、browser等
+   - 文档: .ralph/agent/shell-output-issue-analysis.md, .ralph/agent/shell-output-fix-verification.md
+
+6. **TUI模式工具输出显示修复** (src/agent/root.zig:296-298, 1120-1126, 417-420; src/agent/cli.zig:633-636)
+   - 问题: TUI模式下工具执行结果不可见（zhipu provider支持流式，使用tuiStreamCallback，但不处理工具结果）
+   - 原因: tuiStreamCallback只处理LLM文本流，工具结果被添加到历史记录但未显示到ChatView
+   - 分析: 三层问题链 - zhipu流式支持 → TUI使用流回调 → 工具结果未显示
+   - 修复方案: 在Agent中添加last_tool_results字段保存工具结果，TUI主循环读取并显示
+   - 代码修改: 4处修改（字段定义、保存结果、清理资源、TUI显示）
+   - 结果: TUI模式下用户现在可以看到所有工具执行结果，包括curl、shell等命令的完整输出
+   - 影响范围: 仅TUI交互模式，非TUI模式和流式/非流式模式不受影响
+   - 文档: .ralph/agent/tui-tool-output-analysis.md, .ralph/agent/tui-fix-complete-report.md
+   - 阶段: Phase 3.6.3
+
+7. **流式模式工具输出显示最终修复** (src/agent/root.zig:1115-1117)
+   - 问题: 普通交互模式下（zhipu provider支持流式），工具结果仍然不显示
+   - 原因: 之前修复的条件 `if (!is_streaming)` 永远为false（因为zhipu支持流式，设置了cliStreamCallback）
+   - 根本原因: 用户的交互模式显示 "Streaming: enabled"，`is_streaming = true`
+   - 修复方案: 使用 `std.debug.print` 无条件打印工具结果到 stderr
+   - 优势: 适用于所有模式（流式/非流式/TUI），不干扰stdout的流式响应，简洁高效
+   - 结果: 所有交互模式下用户都能看到工具执行结果（curl、shell等命令的完整输出）
+   - 影响范围: 所有交互模式（流式、非流式、TUI），工具结果输出到stderr
+   - 文档: .ralph/agent/final-fix-report-2026-02-28.md
+   - 阶段: Phase 3.6.3 最终修复
+
 ### 测试状态
 
 - **测试通过率**: 3186/3191 (99.8%)

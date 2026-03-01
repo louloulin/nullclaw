@@ -293,6 +293,10 @@ pub const Agent = struct {
     /// Allows users to add tasks that should be processed after the agent finishes its current work.
     followup_queue: FollowUpQueue = .{},
 
+    /// Last tool execution results for TUI display (Phase 3.6.3).
+    /// Stores formatted tool results from the last turn so TUI can display them.
+    last_tool_results: ?[]const u8 = null,
+
     /// An owned copy of a ChatMessage, where content is heap-allocated.
     pub const OwnedMessage = struct {
         role: providers.Role,
@@ -410,6 +414,10 @@ pub const Agent = struct {
         self.steering_queue.deinit(self.allocator);
         // Cleanup follow-up queue (Phase 3.6)
         self.followup_queue.deinit(self.allocator);
+        // Free last tool results (Phase 3.6.3)
+        if (self.last_tool_results) |results| {
+            self.allocator.free(results);
+        }
         // Free session IDs if owned
         if (self.session_id) |sid| self.allocator.free(sid);
         if (self.parent_session_id) |psid| self.allocator.free(psid);
@@ -767,7 +775,9 @@ pub const Agent = struct {
             }
 
             const timer_start = std.time.milliTimestamp();
-            const is_streaming = self.stream_callback != null and self.provider.supportsStreaming();
+            // Disable streaming when tools are available - StreamChatResult doesn't support tool_calls
+            const has_tools = self.tool_specs.len > 0;
+            const is_streaming = !has_tools and self.stream_callback != null and self.provider.supportsStreaming();
 
             // Call provider: streaming (with retry) or blocking (with retry)
             var response: ChatResponse = undefined;
@@ -784,7 +794,7 @@ pub const Agent = struct {
                             .model = self.model_name,
                             .temperature = self.temperature,
                             .max_tokens = self.max_tokens,
-                            .tools = null,
+                            .tools = if (self.provider.supportsNativeTools()) self.tool_specs else null,
                             .timeout_secs = self.message_timeout_secs,
                             .reasoning_effort = self.reasoning_effort,
                         },
@@ -1103,6 +1113,18 @@ pub const Agent = struct {
 
             // Format tool results, scrub credentials, add reflection prompt, and add to history
             const formatted_results = try dispatcher.formatToolResults(arena, results_buf.items);
+
+            // Print tool results to terminal so users can see tool output
+            std.debug.print("{s}\n", .{formatted_results});
+
+            // Save tool results for TUI display (Phase 3.6.3)
+            // Free previous results if any
+            if (self.last_tool_results) |prev| {
+                self.allocator.free(prev);
+            }
+            // Save current results (dupe from arena to heap)
+            self.last_tool_results = try self.allocator.dupe(u8, formatted_results);
+
             const scrubbed_results = try providers.scrubToolOutput(arena, formatted_results);
             const with_reflection = try std.fmt.allocPrint(
                 arena,

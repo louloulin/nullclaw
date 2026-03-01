@@ -159,10 +159,14 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         const response = try agent.turn(message);
         defer allocator.free(response);
 
-        if (supports_streaming) {
-            try w.print("\n", .{});
-        } else {
+        // Check response content to handle both streaming and blocking modes
+        // Agent may use blocking mode even when streaming is supported (e.g., when tools are available)
+        if (response.len > 0) {
+            // Blocking mode: response contains full text
             try w.print("{s}\n", .{response});
+        } else if (supports_streaming) {
+            // Streaming mode: content already printed via callback, just add newline
+            try w.print("\n", .{});
         }
         try w.flush();
         return;
@@ -367,10 +371,14 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         };
         defer allocator.free(response);
 
-        if (supports_streaming) {
-            try w.print("\n\n", .{});
-        } else {
+        // Check response content to handle both streaming and blocking modes
+        // Agent may use blocking mode even when streaming is supported (e.g., when tools are available)
+        if (response.len > 0) {
+            // Blocking mode: response contains full text
             try w.print("\n{s}\n\n", .{response});
+        } else if (supports_streaming) {
+            // Streaming mode: content already printed via callback, just add newlines
+            try w.print("\n\n", .{});
         }
         try w.flush();
     }
@@ -630,10 +638,18 @@ pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void 
                     app.setStreaming(false);
                     app.updateTool(null);
 
-                    // If not streaming, add the complete response
-                    if (!supports_streaming) {
+                    // Display tool results if any (Phase 3.6.3)
+                    if (agent.last_tool_results) |tool_results| {
+                        try app.chat_view.addMessage(.assistant, tool_results);
+                    }
+
+                    // Check response content to handle both streaming and blocking modes
+                    // Agent may use blocking mode even when streaming is supported (e.g., when tools are available)
+                    if (response.len > 0) {
+                        // Blocking mode: response contains full text
                         try app.chat_view.addMessage(.assistant, response);
                     }
+                    // If response is empty and streaming is supported, content was already added via tuiStreamCallback
                 }
                 app.editor.clear();
             }

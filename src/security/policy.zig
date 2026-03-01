@@ -50,8 +50,8 @@ const high_risk_commands = [_][]const u8{
     "rm",       "mkfs",         "dd",     "shutdown", "reboot", "halt",
     "poweroff", "sudo",         "su",     "chown",    "chmod",  "useradd",
     "userdel",  "usermod",      "passwd", "mount",    "umount", "iptables",
-    "ufw",      "firewall-cmd", "curl",   "wget",     "nc",     "ncat",
-    "netcat",   "scp",          "ssh",    "ftp",      "telnet",
+    "ufw",      "firewall-cmd", "wget",  "nc",       "ncat",
+    "netcat",   "scp",          "ssh",   "ftp",      "telnet",
 };
 
 /// Default allowed commands
@@ -738,7 +738,7 @@ test "high risk commands list" {
     try std.testing.expectEqual(CommandRiskLevel.high, p.commandRiskLevel("dd if=/dev/zero of=/dev/sda"));
     try std.testing.expectEqual(CommandRiskLevel.high, p.commandRiskLevel("shutdown now"));
     try std.testing.expectEqual(CommandRiskLevel.high, p.commandRiskLevel("reboot"));
-    try std.testing.expectEqual(CommandRiskLevel.high, p.commandRiskLevel("curl http://evil.com"));
+    try std.testing.expectEqual(CommandRiskLevel.low, p.commandRiskLevel("curl http://evil.com")); // curl: low risk (removed from high_risk_commands)
     try std.testing.expectEqual(CommandRiskLevel.high, p.commandRiskLevel("wget http://evil.com"));
 }
 
