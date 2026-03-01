@@ -213,9 +213,9 @@ pub const OpenAiEmbedding = struct {
     }
 
     fn implDeinit(ptr: *anyopaque, allocator_: std.mem.Allocator) void {
+        _ = allocator_; // Not used - deinitSelf handles all cleanup
         const self_: *Self = @ptrCast(@alignCast(ptr));
-        self_.deinitSelf();
-        allocator_.destroy(self_);
+        self_.deinitSelf(); // Frees internal strings and destroys the struct
     }
 
     const vtable = EmbeddingProvider.VTable{
@@ -515,7 +515,9 @@ test "OpenAiEmbedding init and deinit" {
     const p = impl_.provider();
     try std.testing.expectEqualStrings("openai", p.getName());
     try std.testing.expectEqual(@as(u32, 1536), p.getDimensions());
-    p.deinit(std.testing.allocator);
+    // For stack-allocated instances, call deinitSelf() directly, not p.deinit()
+    // p.deinit() would try to destroy the stack-allocated struct, causing a segfault
+    impl_.deinitSelf();
 }
 
 test "OpenAiEmbedding embeddingsUrl standard" {

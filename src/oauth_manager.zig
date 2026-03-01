@@ -43,12 +43,15 @@ pub const OAuthToken = struct {
 
     /// Parse from JSON string.
     pub fn parse(allocator: std.mem.Allocator, json_str: []const u8) !OAuthToken {
-        const parsed = try json.parseFromSliceLeaky(json.Value, allocator, json_str, .{
+        var parsed = try json.parseFromSlice(json.Value, allocator, json_str, .{
             .ignore_unknown_fields = true,
         });
+        defer parsed.deinit();
 
-        if (parsed != .object) return error.InvalidTokenFormat;
-        const obj = parsed.object;
+        const value = parsed.value;
+
+        if (value != .object) return error.InvalidTokenFormat;
+        const obj = value.object;
 
         const access_token = obj.get("access_token") orelse return error.MissingAccessToken;
         const refresh_token = obj.get("refresh_token") orelse return error.MissingRefreshToken;
@@ -57,11 +60,16 @@ pub const OAuthToken = struct {
             .string => |s| try allocator.dupe(u8, s),
             else => return error.InvalidAccessToken,
         };
+        errdefer allocator.free(access_str);
 
         const refresh_str = switch (refresh_token) {
             .string => |s| try allocator.dupe(u8, s),
-            else => return error.InvalidRefreshToken,
+            else => {
+                allocator.free(access_str);
+                return error.InvalidRefreshToken;
+            },
         };
+        errdefer allocator.free(refresh_str);
 
         // Support both expires_in (relative seconds) and expires_at (absolute timestamp)
         const expires_at: i64 = if (obj.get("expires_at")) |ea| switch (ea) {
@@ -80,6 +88,7 @@ pub const OAuthToken = struct {
             .string => |s| try allocator.dupe(u8, s),
             else => try allocator.dupe(u8, "Bearer"),
         } else try allocator.dupe(u8, "Bearer");
+        errdefer allocator.free(token_type);
 
         const scope = if (obj.get("scope")) |sc| switch (sc) {
             .string => |s| try allocator.dupe(u8, s),
