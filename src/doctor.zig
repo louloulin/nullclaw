@@ -32,6 +32,7 @@ pub const DiagItem = struct {
     severity: Severity,
     category: []const u8,
     message: []const u8,
+    owned: bool = false, // True if message was allocated and needs freeing
 
     pub fn ok(cat: []const u8, msg: []const u8) DiagItem {
         return .{ .severity = .ok, .category = cat, .message = msg };
@@ -41,6 +42,16 @@ pub const DiagItem = struct {
     }
     pub fn err(cat: []const u8, msg: []const u8) DiagItem {
         return .{ .severity = .err, .category = cat, .message = msg };
+    }
+
+    pub fn okOwned(cat: []const u8, msg: []const u8) DiagItem {
+        return .{ .severity = .ok, .category = cat, .message = msg, .owned = true };
+    }
+    pub fn warnOwned(cat: []const u8, msg: []const u8) DiagItem {
+        return .{ .severity = .warn, .category = cat, .message = msg, .owned = true };
+    }
+    pub fn errOwned(cat: []const u8, msg: []const u8) DiagItem {
+        return .{ .severity = .err, .category = cat, .message = msg, .owned = true };
     }
 
     pub fn icon(self: DiagItem) []const u8 {
@@ -68,7 +79,15 @@ pub fn runDoctor(
     writer: anytype,
 ) !void {
     var items: std.ArrayList(DiagItem) = .empty;
-    defer items.deinit(allocator);
+    defer {
+        // Free all owned message strings before deinit
+        for (items.items) |item| {
+            if (item.owned) {
+                allocator.free(item.message);
+            }
+        }
+        items.deinit(allocator);
+    }
 
     // Core checks (matching ZeroClaw)
     try checkConfigSemantics(allocator, config, &items);
@@ -137,7 +156,7 @@ pub fn checkConfigSemantics(
     if (config.default_provider.len == 0) {
         try items.append(allocator, DiagItem.err(cat, "no default_provider configured"));
     } else {
-        try items.append(allocator, DiagItem.ok(cat, try std.fmt.allocPrint(allocator, "provider: {s}", .{config.default_provider})));
+        try items.append(allocator, DiagItem.okOwned(cat, try std.fmt.allocPrint(allocator, "provider: {s}", .{config.default_provider})));
     }
 
     // API key
@@ -150,7 +169,7 @@ pub fn checkConfigSemantics(
     // Default model
     if (config.default_model) |model| {
         if (model.len > 0) {
-            try items.append(allocator, DiagItem.ok(cat, try std.fmt.allocPrint(allocator, "default model: {s}", .{model})));
+            try items.append(allocator, DiagItem.okOwned(cat, try std.fmt.allocPrint(allocator, "default model: {s}", .{model})));
         } else {
             try items.append(allocator, DiagItem.warn(cat, "default_model is empty"));
         }
@@ -160,14 +179,14 @@ pub fn checkConfigSemantics(
 
     // Temperature range
     if (config.default_temperature >= 0.0 and config.default_temperature <= 2.0) {
-        try items.append(allocator, DiagItem.ok(cat, try std.fmt.allocPrint(allocator, "temperature {d:.1} (valid range 0.0-2.0)", .{config.default_temperature})));
+        try items.append(allocator, DiagItem.okOwned(cat, try std.fmt.allocPrint(allocator, "temperature {d:.1} (valid range 0.0-2.0)", .{config.default_temperature})));
     } else {
-        try items.append(allocator, DiagItem.err(cat, try std.fmt.allocPrint(allocator, "temperature {d:.1} is out of range (expected 0.0-2.0)", .{config.default_temperature})));
+        try items.append(allocator, DiagItem.errOwned(cat, try std.fmt.allocPrint(allocator, "temperature {d:.1} is out of range (expected 0.0-2.0)", .{config.default_temperature})));
     }
 
     // Gateway port
     if (config.gateway.port > 0) {
-        try items.append(allocator, DiagItem.ok(cat, try std.fmt.allocPrint(allocator, "gateway port: {d}", .{config.gateway.port})));
+        try items.append(allocator, DiagItem.okOwned(cat, try std.fmt.allocPrint(allocator, "gateway port: {d}", .{config.gateway.port})));
     } else {
         try items.append(allocator, DiagItem.err(cat, "gateway port is 0 (invalid)"));
     }
@@ -185,14 +204,14 @@ pub fn checkConfigSemantics(
             try items.append(allocator, DiagItem.warn(cat, "model route with empty hint"));
         }
         if (route.provider.len == 0) {
-            try items.append(allocator, DiagItem.warn(cat, try std.fmt.allocPrint(
+            try items.append(allocator, DiagItem.warnOwned(cat, try std.fmt.allocPrint(
                 allocator,
                 "model route \"{s}\" has empty provider",
                 .{route.hint},
             )));
         }
         if (route.model.len == 0) {
-            try items.append(allocator, DiagItem.warn(cat, try std.fmt.allocPrint(
+            try items.append(allocator, DiagItem.warnOwned(cat, try std.fmt.allocPrint(
                 allocator,
                 "model route \"{s}\" has empty model",
                 .{route.hint},
@@ -234,9 +253,9 @@ pub fn checkWorkspace(
     if (std.fs.openDirAbsolute(ws, .{})) |dir| {
         var d = dir;
         d.close();
-        try items.append(allocator, DiagItem.ok(cat, try std.fmt.allocPrint(allocator, "directory exists: {s}", .{ws})));
+        try items.append(allocator, DiagItem.okOwned(cat, try std.fmt.allocPrint(allocator, "directory exists: {s}", .{ws})));
     } else |_| {
-        try items.append(allocator, DiagItem.err(cat, try std.fmt.allocPrint(allocator, "directory missing: {s}", .{ws})));
+        try items.append(allocator, DiagItem.errOwned(cat, try std.fmt.allocPrint(allocator, "directory missing: {s}", .{ws})));
         return;
     }
 
@@ -262,9 +281,9 @@ pub fn checkWorkspace(
     // Disk space via df -m
     if (try getDiskAvailableMb(allocator, ws)) |avail_mb| {
         if (avail_mb >= 100) {
-            try items.append(allocator, DiagItem.ok(cat, try std.fmt.allocPrint(allocator, "disk space: {d} MB available", .{avail_mb})));
+            try items.append(allocator, DiagItem.okOwned(cat, try std.fmt.allocPrint(allocator, "disk space: {d} MB available", .{avail_mb})));
         } else {
-            try items.append(allocator, DiagItem.warn(cat, try std.fmt.allocPrint(allocator, "low disk space: only {d} MB available", .{avail_mb})));
+            try items.append(allocator, DiagItem.warnOwned(cat, try std.fmt.allocPrint(allocator, "low disk space: only {d} MB available", .{avail_mb})));
         }
     }
 
@@ -357,7 +376,7 @@ pub fn checkDaemonState(
     defer allocator.free(state_path);
 
     const content = std.fs.cwd().readFileAlloc(allocator, state_path, 1024 * 1024) catch {
-        try items.append(allocator, DiagItem.err(cat, try std.fmt.allocPrint(
+        try items.append(allocator, DiagItem.errOwned(cat, try std.fmt.allocPrint(
             allocator,
             "state file not found: {s} -- is the daemon running?",
             .{state_path},
@@ -366,7 +385,7 @@ pub fn checkDaemonState(
     };
     defer allocator.free(content);
 
-    try items.append(allocator, DiagItem.ok(cat, try std.fmt.allocPrint(allocator, "state file: {s}", .{state_path})));
+    try items.append(allocator, DiagItem.okOwned(cat, try std.fmt.allocPrint(allocator, "state file: {s}", .{state_path})));
 
     // Parse JSON
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch {
@@ -383,7 +402,7 @@ pub fn checkDaemonState(
             if (std.mem.eql(u8, status_val.string, "running")) {
                 try items.append(allocator, DiagItem.ok(cat, "daemon reports running"));
             } else {
-                try items.append(allocator, DiagItem.err(cat, try std.fmt.allocPrint(
+                try items.append(allocator, DiagItem.errOwned(cat, try std.fmt.allocPrint(
                     allocator,
                     "daemon status: {s} (expected running)",
                     .{status_val.string},
@@ -399,13 +418,13 @@ pub fn checkDaemonState(
             const now: i64 = @intCast(std.time.timestamp());
             const age = now - updated_at;
             if (age <= DAEMON_STALE_SECONDS) {
-                try items.append(allocator, DiagItem.ok(cat, try std.fmt.allocPrint(
+                try items.append(allocator, DiagItem.okOwned(cat, try std.fmt.allocPrint(
                     allocator,
                     "heartbeat fresh ({d}s ago)",
                     .{age},
                 )));
             } else {
-                try items.append(allocator, DiagItem.err(cat, try std.fmt.allocPrint(
+                try items.append(allocator, DiagItem.errOwned(cat, try std.fmt.allocPrint(
                     allocator,
                     "heartbeat stale ({d}s ago)",
                     .{age},
@@ -458,13 +477,13 @@ pub fn checkDaemonState(
             if (channel_count == 0) {
                 try items.append(allocator, DiagItem.warn(cat, "no channel components tracked yet"));
             } else if (stale_count > 0) {
-                try items.append(allocator, DiagItem.warn(cat, try std.fmt.allocPrint(
+                try items.append(allocator, DiagItem.warnOwned(cat, try std.fmt.allocPrint(
                     allocator,
                     "{d} channels, {d} stale",
                     .{ channel_count, stale_count },
                 )));
             } else {
-                try items.append(allocator, DiagItem.ok(cat, try std.fmt.allocPrint(
+                try items.append(allocator, DiagItem.okOwned(cat, try std.fmt.allocPrint(
                     allocator,
                     "{d} channels, all healthy",
                     .{channel_count},
@@ -485,7 +504,7 @@ pub fn checkEnvironment(
     // git
     if (try checkCommandAvailable(allocator, "git")) |ver| {
         defer allocator.free(ver);
-        try items.append(allocator, DiagItem.ok(cat, try std.fmt.allocPrint(allocator, "git: {s}", .{ver})));
+        try items.append(allocator, DiagItem.okOwned(cat, try std.fmt.allocPrint(allocator, "git: {s}", .{ver})));
     } else {
         try items.append(allocator, DiagItem.warn(cat, "git not found"));
     }
@@ -493,7 +512,7 @@ pub fn checkEnvironment(
     // curl
     if (try checkCommandAvailable(allocator, "curl")) |ver| {
         defer allocator.free(ver);
-        try items.append(allocator, DiagItem.ok(cat, try std.fmt.allocPrint(allocator, "curl: {s}", .{ver})));
+        try items.append(allocator, DiagItem.okOwned(cat, try std.fmt.allocPrint(allocator, "curl: {s}", .{ver})));
     } else {
         try items.append(allocator, DiagItem.warn(cat, "curl not found"));
     }
@@ -502,7 +521,7 @@ pub fn checkEnvironment(
     if (std.process.getEnvVarOwned(allocator, "SHELL")) |shell| {
         defer allocator.free(shell);
         if (shell.len > 0) {
-            try items.append(allocator, DiagItem.ok(cat, try std.fmt.allocPrint(allocator, "shell: {s}", .{shell})));
+            try items.append(allocator, DiagItem.okOwned(cat, try std.fmt.allocPrint(allocator, "shell: {s}", .{shell})));
         } else {
             try items.append(allocator, DiagItem.warn(cat, "$SHELL not set"));
         }
@@ -586,7 +605,7 @@ fn checkCronStatus(allocator: std.mem.Allocator, items: *std.ArrayList(DiagItem)
                 active += 1;
             }
         }
-        try items.append(allocator, DiagItem.ok(cat, try std.fmt.allocPrint(
+        try items.append(allocator, DiagItem.okOwned(cat, try std.fmt.allocPrint(
             allocator,
             "cron: {d} jobs ({d} active, {d} paused)",
             .{ jobs.len, active, paused },
