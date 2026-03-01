@@ -230,6 +230,7 @@ test "PermissionPolicy - combine rules" {
     var ctx = Context.init(testing.allocator);
     defer ctx.deinit();
     const user = try testing.allocator.dupe(u8, "guest");
+    // Note: user will be freed by ctx.deinit()
     ctx.user_id = user;
 
     // Hide is more restrictive than allow

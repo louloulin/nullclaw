@@ -179,7 +179,7 @@ pub const AgentStateMachine = struct {
 
         // Check if transition is valid
         if (!isValidTransition(from, to)) {
-            log.err("Invalid state transition: {s} -> {s}", .{ from.name(), to.name() });
+            log.debug("Invalid state transition rejected: {s} -> {s}", .{ from.name(), to.name() });
             return error.InvalidStateTransition;
         }
 
