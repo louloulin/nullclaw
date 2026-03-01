@@ -171,11 +171,13 @@ pub const LifecycleManager = struct {
         try ctx.setEventData(buildAgentEventData(agent_id, state_ptr.config));
         try ctx.setMeta("agent_id", agent_id);
         try ctx.setMeta("action", "end");
-        try ctx.setMeta("duration", try std.fmt.allocPrint(
+        const duration_str = try std.fmt.allocPrint(
             self.allocator,
             "{d}",
             .{std.time.timestamp() - state_ptr.started_at},
-        ));
+        );
+        defer self.allocator.free(duration_str);
+        try ctx.setMeta("duration", duration_str);
 
         // Trigger agent_end hook - disabled for now
         // TODO: Re-enable once hook system is stable
@@ -295,11 +297,13 @@ pub const LifecycleManager = struct {
         try ctx.setMeta("session_id", session_id);
         try ctx.setMeta("agent_id", state_ptr.agent_id);
         try ctx.setMeta("action", "end");
-        try ctx.setMeta("duration", try std.fmt.allocPrint(
+        const duration_str = try std.fmt.allocPrint(
             self.allocator,
             "{d}",
             .{std.time.timestamp() - state_ptr.started_at},
-        ));
+        );
+        defer self.allocator.free(duration_str);
+        try ctx.setMeta("duration", duration_str);
 
         // Trigger session_end hook - disabled for now
         // TODO: Re-enable once hook system is stable
