@@ -91,12 +91,12 @@ pub const HardwareBoardInfoTool = struct {
                     try output.appendSlice(allocator, mem);
                 }
 
-                return ToolResult{ .success = true, .output = try output.toOwnedSlice(allocator) };
+                return ToolResult{ .success = true, .output = try output.toOwnedSlice(allocator), .owned = true };
             }
         }
 
         const msg = try std.fmt.allocPrint(allocator, "Board '{s}' configured. No static info available.", .{board});
-        return ToolResult{ .success = true, .output = msg };
+        return ToolResult{ .success = true, .output = msg, .owned = true };
     }
 };
 

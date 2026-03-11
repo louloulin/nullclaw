@@ -35,20 +35,20 @@ pub const CronRunsTool = struct {
 
         var scheduler = loadScheduler(allocator) catch {
             const msg = try std.fmt.allocPrint(allocator, "Job '{s}' not found", .{job_id});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer scheduler.deinit();
 
         const job = scheduler.getJob(job_id) orelse {
             const msg = try std.fmt.allocPrint(allocator, "Job '{s}' not found", .{job_id});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         const runs = scheduler.listRuns(job_id, limit);
 
         if (runs.len == 0) {
             const msg = try std.fmt.allocPrint(allocator, "No run history for job {s}. Use 'cron run {s}' to execute manually.", .{ job_id, job_id });
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         }
 
         // Format output
@@ -81,7 +81,7 @@ pub const CronRunsTool = struct {
             });
         }
 
-        return ToolResult{ .success = true, .output = try buf.toOwnedSlice(allocator) };
+        return ToolResult{ .success = true, .output = try buf.toOwnedSlice(allocator), .owned = true };
     }
 };
 

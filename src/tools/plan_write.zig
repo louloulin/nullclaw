@@ -86,24 +86,24 @@ pub const PlanWriterTool = struct {
         if (std.fs.path.dirname(full_path)) |parent| {
             std.fs.cwd().makePath(parent) catch |e| {
                 const msg = try std.fmt.allocPrint(allocator, "Failed to create directory: {}", .{e});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             };
         }
 
         // Write plan file
         const file = std.fs.createFileAbsolute(full_path, .{}) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to create plan file: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer file.close();
 
         file.writeAll(buf.items) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to write plan: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         const msg = try std.fmt.allocPrint(allocator, "Plan written to {s} ({d} steps, status: {s})", .{ path, steps_arr.items.len, status });
-        return ToolResult{ .success = true, .output = msg };
+        return ToolResult{ .success = true, .output = msg, .owned = true };
     }
 };
 

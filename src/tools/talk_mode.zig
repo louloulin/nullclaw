@@ -86,7 +86,7 @@ pub const TalkModeTool = struct {
             return self.checkStatus(allocator);
         } else {
             const msg = try std.fmt.allocPrint(allocator, "Unknown action: {s}. Use start/stop/status.", .{action});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
     }
 
@@ -164,18 +164,18 @@ pub const TalkModeTool = struct {
         // Write daemon script
         const file = std.fs.cwd().createFile(script_path, .{ .truncate = true }) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to create daemon script: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer file.close();
         file.writeAll(script_content) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to write daemon script: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         // In test mode, return success without starting daemon
         if (comptime builtin.is_test) {
             const msg = try std.fmt.allocPrint(allocator, "Talk mode started (test mode). Wake words: {s}, Voice: {s}, Continuous: {s}", .{ wake_words, voice, if (continuous) "true" else "false" });
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         }
 
         // Start daemon in background
@@ -184,7 +184,7 @@ pub const TalkModeTool = struct {
             .argv = &.{ "python3", script_path, "--daemon" },
         }) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to start talk mode daemon: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer {
             allocator.free(result.stdout);
@@ -193,11 +193,11 @@ pub const TalkModeTool = struct {
 
         if (result.term.Exited != 0) {
             const msg = try std.fmt.allocPrint(allocator, "Talk mode start failed: {s}", .{result.stderr});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         const msg = try std.fmt.allocPrint(allocator, "Talk mode started. Wake words: {s}, Voice: {s}, Continuous: {s}, Silence timeout: {d}s", .{ wake_words, voice, if (continuous) "true" else "false", silence_timeout });
-        return ToolResult{ .success = true, .output = msg };
+        return ToolResult{ .success = true, .output = msg, .owned = true };
     }
 
     /// Stop talk mode daemon
@@ -215,7 +215,7 @@ pub const TalkModeTool = struct {
                 return ToolResult.fail("Talk mode is not running (no PID file).");
             }
             const msg = try std.fmt.allocPrint(allocator, "Failed to read PID file: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer allocator.free(pid_data);
 
@@ -226,7 +226,7 @@ pub const TalkModeTool = struct {
         // Send SIGTERM to daemon
         _ = std.posix.kill(pid, std.posix.SIG.TERM) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to stop talk mode daemon (PID {d}): {}", .{ pid, err });
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         // Clean up PID file
@@ -250,15 +250,15 @@ pub const TalkModeTool = struct {
         const state_data = std.fs.cwd().readFileAlloc(allocator, state_path, 8192) catch |err| {
             if (err == error.FileNotFound) {
                 const msg = try std.fmt.allocPrint(allocator, "{{\"running\": {s}, \"state\": \"not_started\"}}", .{if (running) "true" else "false"});
-                return ToolResult{ .success = true, .output = msg };
+                return ToolResult{ .success = true, .output = msg, .owned = true };
             }
             const msg = try std.fmt.allocPrint(allocator, "Failed to read state file: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer allocator.free(state_data);
 
         const msg = try std.fmt.allocPrint(allocator, "{{\"running\": {s}, \"state\": {s}}}", .{ if (running) "true" else "false", state_data });
-        return ToolResult{ .success = true, .output = msg };
+        return ToolResult{ .success = true, .output = msg, .owned = true };
     }
 
     /// Check if talk mode daemon is running

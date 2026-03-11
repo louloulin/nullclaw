@@ -31,7 +31,7 @@ pub const MemoryForgetTool = struct {
 
         const m = self.memory orelse {
             const msg = try std.fmt.allocPrint(allocator, "Memory backend not configured. Cannot forget: {s}", .{key});
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         };
 
         const forgotten = m.forget(key) catch |err| {
@@ -41,10 +41,10 @@ pub const MemoryForgetTool = struct {
 
         if (forgotten) {
             const msg = try std.fmt.allocPrint(allocator, "Forgot memory: {s}", .{key});
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         } else {
             const msg = try std.fmt.allocPrint(allocator, "No memory found with key: {s}", .{key});
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         }
     }
 };

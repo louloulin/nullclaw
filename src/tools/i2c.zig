@@ -131,7 +131,7 @@ pub const I2cTool = struct {
         try output.appendSlice(allocator, count_str);
         try output.appendSlice(allocator, "}");
 
-        return ToolResult{ .success = true, .output = try output.toOwnedSlice(allocator) };
+        return ToolResult{ .success = true, .output = try output.toOwnedSlice(allocator), .owned = true };
     }
 
     fn scanLinux(allocator: std.mem.Allocator, bus: u32) !ToolResult {
@@ -177,7 +177,7 @@ pub const I2cTool = struct {
         try output.appendSlice(allocator, count_str);
         try output.appendSlice(allocator, "}");
 
-        return ToolResult{ .success = true, .output = try output.toOwnedSlice(allocator) };
+        return ToolResult{ .success = true, .output = try output.toOwnedSlice(allocator), .owned = true };
     }
 
     fn readLinux(allocator: std.mem.Allocator, bus: u32, addr: u7, register: u8, length: u8) !ToolResult {
@@ -232,7 +232,7 @@ pub const I2cTool = struct {
         }
         try output.appendSlice(allocator, "\"}");
 
-        return ToolResult{ .success = true, .output = try output.toOwnedSlice(allocator) };
+        return ToolResult{ .success = true, .output = try output.toOwnedSlice(allocator), .owned = true };
     }
 
     fn writeLinux(allocator: std.mem.Allocator, bus: u32, addr: u7, register: u8, value: u8) !ToolResult {
@@ -266,7 +266,7 @@ pub const I2cTool = struct {
 
     fn platformError(allocator: std.mem.Allocator) !ToolResult {
         const msg = try allocator.dupe(u8, "{\"error\":\"I2C not supported on this platform\"}");
-        return ToolResult{ .success = false, .output = "", .error_msg = msg };
+        return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
     }
 };
 

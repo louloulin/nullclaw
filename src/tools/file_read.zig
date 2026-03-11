@@ -51,7 +51,7 @@ pub const FileReadTool = struct {
         // Resolve to catch symlink escapes
         const resolved = std.fs.cwd().realpathAlloc(allocator, full_path) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to resolve file path: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer allocator.free(resolved);
 
@@ -66,7 +66,7 @@ pub const FileReadTool = struct {
         // Check file size
         const file = std.fs.openFileAbsolute(resolved, .{}) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to open file: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer file.close();
 
@@ -77,13 +77,13 @@ pub const FileReadTool = struct {
                 "File too large: {} bytes (limit: {} bytes)",
                 .{ stat.size, self.max_file_size },
             );
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         // Read contents
         const contents = file.readToEndAlloc(allocator, self.max_file_size) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to read file: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         return ToolResult{ .success = true, .output = contents };

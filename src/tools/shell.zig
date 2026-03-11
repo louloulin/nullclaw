@@ -65,7 +65,7 @@ pub const ShellTool = struct {
             // Resolve and validate
             const resolved_cwd = std.fs.cwd().realpathAlloc(allocator, cwd) catch |err| {
                 const msg = try std.fmt.allocPrint(allocator, "Failed to resolve cwd: {}", .{err});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             };
             defer allocator.free(resolved_cwd);
 

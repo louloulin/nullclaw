@@ -110,26 +110,51 @@ pub const policy = @import("policy.zig");
 
 /// Result of a tool execution.
 ///
-/// Ownership: both `output` and `error_msg` are owned by the tool that produced them.
-/// The caller (agent/dispatcher) must free them with `allocator.free()` after use.
-/// Exception: static string literals (e.g. `""`, compile-time constants) must NOT be freed —
-/// use `ToolResult.ok("")` or `ToolResult.fail("literal")` for those.
+/// Ownership: `output` may be heap-allocated or a static literal.
+/// Use `owned` field to determine if memory should be freed.
+/// When `owned` is true, caller MUST free `output` with `allocator.free()`.
+/// When `owned` is false, `output` is a static/literal and must NOT be freed.
+/// Exception: `error_msg` follows the same rules (always owned if non-null).
 pub const ToolResult = struct {
     success: bool,
-    /// Heap-allocated output string owned by caller. Free with allocator.free().
-    /// May be an empty literal "" for void results — do NOT free in that case.
+    /// Output string. May be heap-allocated (owned=true) or static literal (owned=false).
+    /// Caller MUST free with allocator.free() when owned=true.
     output: []const u8,
+    /// Whether output is heap-allocated and owned by caller.
+    /// When true, caller MUST free output. When false, output is a static literal.
+    owned: bool = false,
     /// Heap-allocated error message owned by caller if non-null. Free with allocator.free().
     error_msg: ?[]const u8 = null,
 
     /// Create a success result with a static/literal output (do NOT free).
     pub fn ok(output: []const u8) ToolResult {
-        return .{ .success = true, .output = output };
+        return .{ .success = true, .output = output, .owned = false };
+    }
+
+    /// Create a success result with an owned/allocated output (MUST free).
+    pub fn okOwned(output: []const u8) ToolResult {
+        return .{ .success = true, .output = output, .owned = true };
     }
 
     /// Create a failure result with a static/literal error message (do NOT free).
     pub fn fail(err: []const u8) ToolResult {
-        return .{ .success = false, .output = "", .error_msg = err };
+        return .{ .success = false, .output = "", .error_msg = err, .owned = false };
+    }
+
+    /// Create a failure result with an owned/allocated error message (MUST free).
+    pub fn failOwned(err: []const u8) ToolResult {
+        return .{ .success = false, .output = "", .error_msg = err, .owned = true };
+    }
+
+    /// Free owned memory (output and error_msg).
+    /// Should be called by the caller after processing the result.
+    pub fn deinit(self: *const ToolResult, allocator: std.mem.Allocator) void {
+        if (self.owned and self.output.len > 0) {
+            allocator.free(@constCast(self.output));
+        }
+        if (self.error_msg) |msg| {
+            allocator.free(@constCast(msg));
+        }
     }
 };
 

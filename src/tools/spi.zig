@@ -59,7 +59,7 @@ pub const SpiTool = struct {
         var count: usize = 0;
         var dir = std.fs.openDirAbsolute("/dev", .{ .iterate = true }) catch {
             try devices.appendSlice(allocator, "]}");
-            return ToolResult{ .success = true, .output = try devices.toOwnedSlice(allocator) };
+            return ToolResult{ .success = true, .output = try devices.toOwnedSlice(allocator), .owned = true };
         };
         defer dir.close();
 
@@ -75,7 +75,7 @@ pub const SpiTool = struct {
         }
 
         try devices.appendSlice(allocator, "]}");
-        return ToolResult{ .success = true, .output = try devices.toOwnedSlice(allocator) };
+        return ToolResult{ .success = true, .output = try devices.toOwnedSlice(allocator), .owned = true };
     }
 
     fn executeTransfer(allocator: std.mem.Allocator, args: JsonObjectMap, read_only: bool) !ToolResult {
@@ -147,7 +147,7 @@ pub const SpiTool = struct {
         // Open SPI device
         const fd = std.posix.open(device, .{ .ACCMODE = .RDWR }, 0) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to open SPI device '{s}': {}", .{ device, err });
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer std.posix.close(fd);
 
@@ -227,7 +227,7 @@ pub const SpiTool = struct {
         try output.appendSlice(allocator, len_str);
         try output.appendSlice(allocator, "}");
 
-        return ToolResult{ .success = true, .output = try output.toOwnedSlice(allocator) };
+        return ToolResult{ .success = true, .output = try output.toOwnedSlice(allocator), .owned = true };
     }
 };
 

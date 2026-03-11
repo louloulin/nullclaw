@@ -369,7 +369,7 @@ test "loadHistory enforces max entries limit" {
         // Write more than MAX_HISTORY_LINES (500) entries
         for (0..600) |i| {
             var buf: [32]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "cmd-{d}\n", .{i}) catch unreachable;
+            const line = std.fmt.bufPrint(&buf, "cmd-{d}\n", .{i}) catch break;
             f.writeAll(line) catch break;
         }
     }

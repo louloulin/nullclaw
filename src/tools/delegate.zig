@@ -100,7 +100,7 @@ pub const DelegateTool = struct {
                     "Delegation to agent '{s}' failed: {s}",
                     .{ trimmed_agent, @errorName(err) },
                 ) catch return ToolResult.fail("Delegation failed");
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             };
 
             return ToolResult{ .success = true, .output = response };
@@ -125,7 +125,7 @@ pub const DelegateTool = struct {
                 "Delegation to agent '{s}' failed: {s}",
                 .{ trimmed_agent, @errorName(err) },
             ) catch return ToolResult.fail("Delegation failed");
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         return ToolResult{ .success = true, .output = response };

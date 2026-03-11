@@ -208,7 +208,7 @@ pub fn acceptConnection(
             \\Connection: Upgrade\r\n
             \\Sec-WebSocket-Accept: {s}\r\n
             \\\r\n
-        , .{accept_key}) catch unreachable;
+        , .{accept_key}) catch return error.BufferTooSmall;
 
         stream.writeAll(resp) catch |err| {
             return err;

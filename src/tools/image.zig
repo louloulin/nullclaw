@@ -32,12 +32,12 @@ pub const ImageInfoTool = struct {
         const file = if (std.fs.path.isAbsolute(path))
             std.fs.openFileAbsolute(path, .{}) catch |err| {
                 const msg = try std.fmt.allocPrint(allocator, "File not found: {s} ({s})", .{ path, @errorName(err) });
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             }
         else
             std.fs.cwd().openFile(path, .{}) catch |err| {
                 const msg = try std.fmt.allocPrint(allocator, "File not found: {s} ({s})", .{ path, @errorName(err) });
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             };
         return executeWithFile(file, allocator, path);
     }
@@ -52,7 +52,7 @@ pub const ImageInfoTool = struct {
                 "Image too large: {d} bytes (max {d} bytes)",
                 .{ stat.size, MAX_IMAGE_BYTES },
             );
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         // Read enough for format detection and dimensions

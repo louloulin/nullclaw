@@ -98,7 +98,7 @@ pub const TtsTool = struct {
             const output_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.workspace_dir, filename });
             defer allocator.free(output_path);
             const msg = try std.fmt.allocPrint(allocator, "[AUDIO:{s}]", .{output_path});
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         }
 
         // Get API key (only in non-test mode)
@@ -149,7 +149,7 @@ pub const TtsTool = struct {
         // Make HTTP request
         const result = self.makeHttpRequest(allocator, url, api_key.?, request_body) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "HTTP request failed: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer allocator.free(result.body);
 
@@ -164,17 +164,17 @@ pub const TtsTool = struct {
 
         const file = std.fs.cwd().createFile(output_path, .{ .truncate = true }) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to create audio file: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer file.close();
 
         file.writeAll(result.body) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to write audio data: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         const msg = try std.fmt.allocPrint(allocator, "[AUDIO:{s}/{s}]", .{ self.workspace_dir, filename });
-        return ToolResult{ .success = true, .output = msg };
+        return ToolResult{ .success = true, .output = msg, .owned = true };
     }
 
     const HttpResponse = struct {

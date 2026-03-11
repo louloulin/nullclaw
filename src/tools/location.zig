@@ -141,13 +141,13 @@ pub const LocationTool = struct {
 
         if (!result.success) {
             const msg = try std.fmt.allocPrint(allocator, "Location lookup failed: {s}", .{result.stderr});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         // Parse JSON response
         const parsed = std.json.parseFromSlice(std.json.Value, allocator, result.stdout, .{}) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to parse location data: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer parsed.deinit();
 
@@ -250,7 +250,7 @@ pub const DeviceLocationTool = struct {
                 return ToolResult.fail("Location authorization denied. Enable in System Settings > Privacy & Security > Location Services");
             }
             const msg = try std.fmt.allocPrint(allocator, "Device location failed: {s}", .{result.stderr});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         // Parse whereami output
@@ -272,7 +272,7 @@ pub const DeviceLocationTool = struct {
 
         if (!result.success) {
             const msg = try std.fmt.allocPrint(allocator, "Device location failed: {s}", .{result.stderr});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         const result_dup = if (result.stdout.len > 0) try allocator.dupe(u8, result.stdout) else "Location detected";

@@ -19,7 +19,7 @@ pub fn appendJsonString(buf: *std.ArrayListUnmanaged(u8), allocator: Allocator, 
             else => {
                 if (c < 0x20) {
                     var escape_buf: [6]u8 = undefined;
-                    const escape = std.fmt.bufPrint(&escape_buf, "\\u{x:0>4}", .{c}) catch unreachable;
+                    const escape = std.fmt.bufPrint(&escape_buf, "\\u{x:0>4}", .{c}) catch return error.BufferTooSmall;
                     try buf.appendSlice(allocator, escape);
                 } else {
                     try buf.append(allocator, c);
@@ -46,7 +46,7 @@ pub fn appendJsonKeyValue(buf: *std.ArrayListUnmanaged(u8), allocator: Allocator
 pub fn appendJsonInt(buf: *std.ArrayListUnmanaged(u8), allocator: Allocator, key: []const u8, value: i64) !void {
     try appendJsonKey(buf, allocator, key);
     var int_buf: [24]u8 = undefined;
-    const int_str = std.fmt.bufPrint(&int_buf, "{d}", .{value}) catch unreachable;
+    const int_str = std.fmt.bufPrint(&int_buf, "{d}", .{value}) catch return error.BufferTooSmall;
     try buf.appendSlice(allocator, int_str);
 }
 

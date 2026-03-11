@@ -75,25 +75,25 @@ pub const WebSearchTool = struct {
             },
         }) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Search request failed: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer req.deinit();
 
         req.sendBodiless() catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to send search request: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         var redirect_buf: [4096]u8 = undefined;
         var response = req.receiveHead(&redirect_buf) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to receive response: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         const status_code = @intFromEnum(response.head.status);
         if (status_code != 200) {
             const msg = try std.fmt.allocPrint(allocator, "Brave Search API returned HTTP {d}", .{status_code});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         // Read response body
@@ -101,7 +101,7 @@ pub const WebSearchTool = struct {
         const reader = response.reader(&transfer_buf);
         const body = reader.readAlloc(allocator, 512 * 1024) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to read response: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer allocator.free(body);
 

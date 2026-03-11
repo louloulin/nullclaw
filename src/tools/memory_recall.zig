@@ -35,7 +35,7 @@ pub const MemoryRecallTool = struct {
 
         const m = self.memory orelse {
             const msg = try std.fmt.allocPrint(allocator, "Memory backend not configured. Cannot search for: {s}", .{query});
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         };
 
         const entries = m.recall(allocator, query, limit, null) catch |err| {
@@ -46,7 +46,7 @@ pub const MemoryRecallTool = struct {
 
         if (entries.len == 0) {
             const msg = try std.fmt.allocPrint(allocator, "No memories found matching: {s}", .{query});
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         }
 
         // Format results as a readable list
@@ -78,7 +78,7 @@ pub const MemoryRecallTool = struct {
             try buf.append(allocator, '\n');
         }
 
-        return ToolResult{ .success = true, .output = try buf.toOwnedSlice(allocator) };
+        return ToolResult{ .success = true, .output = try buf.toOwnedSlice(allocator), .owned = true };
     }
 };
 

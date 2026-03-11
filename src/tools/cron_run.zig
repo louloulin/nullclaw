@@ -37,7 +37,7 @@ pub const CronRunTool = struct {
         // Check that the job exists
         if (scheduler.getJob(job_id) == null) {
             const msg = try std.fmt.allocPrint(allocator, "Job '{s}' not found", .{job_id});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         // Get the command from the job
@@ -60,7 +60,7 @@ pub const CronRunTool = struct {
             cron.saveJobs(&scheduler) catch {};
 
             const msg = try std.fmt.allocPrint(allocator, "Job '{s}' execution failed: {s}", .{ job_id, @errorName(err) });
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer allocator.free(result.stdout);
         defer allocator.free(result.stderr);
@@ -87,7 +87,7 @@ pub const CronRunTool = struct {
             exit_code,
             output,
         });
-        return ToolResult{ .success = true, .output = msg };
+        return ToolResult{ .success = true, .output = msg, .owned = true };
     }
 };
 

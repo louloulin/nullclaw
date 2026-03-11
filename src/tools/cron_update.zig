@@ -55,7 +55,7 @@ pub const CronUpdateTool = struct {
 
         if (!scheduler.updateJob(allocator, job_id, patch)) {
             const msg = try std.fmt.allocPrint(allocator, "Job '{s}' not found", .{job_id});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         cron.saveJobs(&scheduler) catch {};
@@ -69,7 +69,7 @@ pub const CronUpdateTool = struct {
         if (command) |cmd| try w.print(" | command={s}", .{cmd});
         if (enabled) |ena| try w.print(" | enabled={s}", .{if (ena) "true" else "false"});
 
-        return ToolResult{ .success = true, .output = try buf.toOwnedSlice(allocator) };
+        return ToolResult{ .success = true, .output = try buf.toOwnedSlice(allocator), .owned = true };
     }
 };
 

@@ -177,20 +177,20 @@ pub const RedisMemory = struct {
 
     // ── Key helpers ────────────────────────────────────────────────
 
-    fn entryKey(self: *Self, key: []const u8) []u8 {
-        return std.fmt.allocPrint(self.allocator, "{s}entry:{s}", .{ self.config.key_prefix, key }) catch unreachable;
+    fn entryKey(self: *Self, key: []const u8) error{OutOfMemory}![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}entry:{s}", .{ self.config.key_prefix, key });
     }
 
-    fn categorySet(self: *Self, cat: []const u8) []u8 {
-        return std.fmt.allocPrint(self.allocator, "{s}category:{s}", .{ self.config.key_prefix, cat }) catch unreachable;
+    fn categorySet(self: *Self, cat: []const u8) error{OutOfMemory}![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}category:{s}", .{ self.config.key_prefix, cat });
     }
 
-    fn sessionSet(self: *Self, sid: []const u8) []u8 {
-        return std.fmt.allocPrint(self.allocator, "{s}session:{s}", .{ self.config.key_prefix, sid }) catch unreachable;
+    fn sessionSet(self: *Self, sid: []const u8) error{OutOfMemory}![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}session:{s}", .{ self.config.key_prefix, sid });
     }
 
-    fn allSet(self: *Self) []u8 {
-        return std.fmt.allocPrint(self.allocator, "{s}all", .{self.config.key_prefix}) catch unreachable;
+    fn allSet(self: *Self) error{OutOfMemory}![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}all", .{self.config.key_prefix});
     }
 
     // ── Memory VTable implementation ───────────────────────────────
@@ -210,13 +210,13 @@ pub const RedisMemory = struct {
 
         const cat_str = category.toString();
 
-        const ekey = self_.entryKey(key);
+        const ekey = try self_.entryKey(key);
         defer self_.allocator.free(ekey);
 
-        const catset = self_.categorySet(cat_str);
+        const catset = try self_.categorySet(cat_str);
         defer self_.allocator.free(catset);
 
-        const allset = self_.allSet();
+        const allset = try self_.allSet();
         defer self_.allocator.free(allset);
 
         // Delete old entry's category/session membership if updating
@@ -226,7 +226,7 @@ pub const RedisMemory = struct {
                 defer self_.allocator.free(old_cat);
                 const trimmed = std.mem.trim(u8, old_cat, " \t\n\r");
                 if (trimmed.len > 0 and !std.mem.eql(u8, trimmed, cat_str)) {
-                    const old_catset = self_.categorySet(trimmed);
+                    const old_catset = try self_.categorySet(trimmed);
                     defer self_.allocator.free(old_catset);
                     _ = self_.execRedisOk(&.{ "SREM", old_catset, key });
                 }
@@ -244,7 +244,7 @@ pub const RedisMemory = struct {
                 return error.StoreFailed;
             }
             // Add to session set
-            const sesset = self_.sessionSet(sid);
+            const sesset = try self_.sessionSet(sid);
             defer self_.allocator.free(sesset);
             _ = self_.execRedisOk(&.{ "SADD", sesset, key });
         } else {
@@ -274,7 +274,7 @@ pub const RedisMemory = struct {
         }
 
         if (session_id) |sid| {
-            const sesset = self_.sessionSet(sid);
+            const sesset = try self_.sessionSet(sid);
             defer self_.allocator.free(sesset);
 
             const result = self_.execRedis(&.{ "SMEMBERS", sesset }) catch return allocator.alloc(MemoryEntry, 0);
@@ -389,7 +389,7 @@ pub const RedisMemory = struct {
     }
 
     fn getEntry(self_: *Self, allocator: std.mem.Allocator, key: []const u8) anyerror!?MemoryEntry {
-        const ekey = self_.entryKey(key);
+        const ekey = try self_.entryKey(key);
         defer self_.allocator.free(ekey);
 
         const result = self_.execRedis(&.{ "HGETALL", ekey }) catch return null;
@@ -484,7 +484,7 @@ pub const RedisMemory = struct {
         }
 
         if (session_id) |sid| {
-            const sesset = self_.sessionSet(sid);
+            const sesset = try self_.sessionSet(sid);
             defer self_.allocator.free(sesset);
 
             const result = self_.execRedis(&.{ "SMEMBERS", sesset }) catch return allocator.alloc(MemoryEntry, 0);
@@ -498,7 +498,7 @@ pub const RedisMemory = struct {
                 }
             }
         } else if (category) |cat| {
-            const catset = self_.categorySet(cat.toString());
+            const catset = try self_.categorySet(cat.toString());
             defer self_.allocator.free(catset);
 
             const result = self_.execRedis(&.{ "SMEMBERS", catset }) catch return allocator.alloc(MemoryEntry, 0);
@@ -512,7 +512,7 @@ pub const RedisMemory = struct {
                 }
             }
         } else {
-            const allset = self_.allSet();
+            const allset = try self_.allSet();
             defer self_.allocator.free(allset);
 
             const result = self_.execRedis(&.{ "SMEMBERS", allset }) catch return allocator.alloc(MemoryEntry, 0);
@@ -555,7 +555,7 @@ pub const RedisMemory = struct {
     fn implForget(ptr: *anyopaque, key: []const u8) anyerror!bool {
         const self_: *Self = @ptrCast(@alignCast(ptr));
 
-        const ekey = self_.entryKey(key);
+        const ekey = try self_.entryKey(key);
         defer self_.allocator.free(ekey);
 
         // Get category and session_id before deleting
@@ -593,20 +593,20 @@ pub const RedisMemory = struct {
 
         // Remove from category set
         if (cat_str) |c| {
-            const catset = self_.categorySet(c);
+            const catset = try self_.categorySet(c);
             defer self_.allocator.free(catset);
             _ = self_.execRedisOk(&.{ "SREM", catset, key });
         }
 
         // Remove from session set
         if (sid_str) |s| {
-            const sesset = self_.sessionSet(s);
+            const sesset = try self_.sessionSet(s);
             defer self_.allocator.free(sesset);
             _ = self_.execRedisOk(&.{ "SREM", sesset, key });
         }
 
         // Remove from all set
-        const allset = self_.allSet();
+        const allset = try self_.allSet();
         defer self_.allocator.free(allset);
         _ = self_.execRedisOk(&.{ "SREM", allset, key });
 
@@ -616,7 +616,7 @@ pub const RedisMemory = struct {
     fn implCount(ptr: *anyopaque) anyerror!usize {
         const self_: *Self = @ptrCast(@alignCast(ptr));
 
-        const allset = self_.allSet();
+        const allset = try self_.allSet();
         defer self_.allocator.free(allset);
 
         const result = self_.execRedis(&.{ "SCARD", allset }) catch return 0;

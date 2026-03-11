@@ -42,12 +42,12 @@ pub const WebChatConfig = struct {
 pub const SESSION_ID_LEN = 24; // "sess_" + 10 digits + "_" + 8 hex chars
 
 /// Generate a new session ID.
-pub fn generateSessionId(buf: *[SESSION_ID_LEN]u8) []const u8 {
+pub fn generateSessionId(buf: *[SESSION_ID_LEN]u8) ![]const u8 {
     const timestamp = std.time.timestamp();
     var rand_bytes: [4]u8 = undefined;
     std.crypto.random.bytes(&rand_bytes);
     const rand_val = std.mem.readInt(u32, &rand_bytes, .big);
-    return std.fmt.bufPrint(buf, "sess_{d}_{x:0>8}", .{ timestamp, rand_val }) catch unreachable;
+    return std.fmt.bufPrint(buf, "sess_{d}_{x:0>8}", .{ timestamp, rand_val }) catch error.BufferTooSmall;
 }
 
 /// A connected WebSocket client with session state.
@@ -60,14 +60,14 @@ pub const WebClient = struct {
     on_message_ctx: ?*anyopaque = null,
     on_message_fn: ?*const fn (*anyopaque, []const u8, []const u8) void = null,
 
-    pub fn init(allocator: std.mem.Allocator, conn: ws_server.WsConn) WebClient {
+    pub fn init(allocator: std.mem.Allocator, conn: ws_server.WsConn) !WebClient {
         var self: WebClient = .{
             .conn = conn,
             .session_id = undefined,
             .session_id_len = 0,
         };
         // Generate session ID
-        const sid = generateSessionId(&self.session_id);
+        const sid = try generateSessionId(&self.session_id);
         self.session_id_len = sid.len;
         _ = allocator; // unused for now
         return self;
@@ -335,7 +335,7 @@ pub const WebChatChannel = struct {
 
     /// Handle a WebSocket connection.
     fn handleWebSocket(self: *WebChatChannel, conn: ws_server.WsConn) !void {
-        var client = WebClient.init(self.allocator, conn);
+        var client = try WebClient.init(self.allocator, conn);
         const session_id = try self.allocator.dupe(u8, client.sessionId());
 
         // Register client in the map
@@ -648,7 +648,7 @@ fn escapeJsonString(input: []const u8, buf: []u8) []const u8 {
 
 test "generateSessionId format" {
     var buf: [SESSION_ID_LEN]u8 = undefined;
-    const sid = generateSessionId(&buf);
+    const sid = try generateSessionId(&buf);
 
     try std.testing.expect(sid.len > 10);
     try std.testing.expect(std.mem.startsWith(u8, sid, "sess_"));

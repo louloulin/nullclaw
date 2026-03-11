@@ -25,6 +25,9 @@ pub const ToolExecutionResult = struct {
     name: []const u8,
     output: []const u8,
     success: bool,
+    /// Whether output is heap-allocated and owned by the caller.
+    /// When true, caller MUST free output with allocator.free().
+    owned: bool = false,
     tool_call_id: ?[]const u8 = null,
 };
 

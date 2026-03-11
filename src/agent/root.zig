@@ -1114,6 +1114,14 @@ pub const Agent = struct {
             // Format tool results, scrub credentials, add reflection prompt, and add to history
             const formatted_results = try dispatcher.formatToolResults(arena, results_buf.items);
 
+            // Free tool result outputs that are owned (heap-allocated)
+            // The `owned` field indicates whether the output string needs to be freed
+            for (results_buf.items) |*res| {
+                if (res.owned and res.output.len > 0) {
+                    self.allocator.free(@constCast(res.output));
+                }
+            }
+
             // Print tool results to terminal so users can see tool output
             std.debug.print("{s}\n", .{formatted_results});
 
@@ -1349,13 +1357,18 @@ pub const Agent = struct {
                         .name = call.name,
                         .output = @errorName(err),
                         .success = false,
+                        .owned = false, // @errorName returns static string
                         .tool_call_id = call.tool_call_id,
                     };
                 };
+                // When result fails, we use error_msg if available.
+                // The owned flag tracks whether the selected output needs to be freed.
+                const output_to_use = if (result.success) result.output else (result.error_msg orelse result.output);
                 return .{
                     .name = call.name,
-                    .output = if (result.success) result.output else (result.error_msg orelse result.output),
+                    .output = output_to_use,
                     .success = result.success,
+                    .owned = result.owned, // Preserve ownership from ToolResult
                     .tool_call_id = call.tool_call_id,
                 };
             }

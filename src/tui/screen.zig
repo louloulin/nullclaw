@@ -128,23 +128,23 @@ pub const Ansi = struct {
     }
 
     /// RGB color (24-bit)
-    pub fn fgRGB(r: u8, g: u8, b: u8) [15]u8 {
-        var buf: [15]u8 = undefined;
-        _ = std.fmt.bufPrint(&buf, "\x1b[38;2;{};{};{}m", .{ r, g, b }) catch unreachable;
+    pub fn fgRGB(r: u8, g: u8, b: u8) [19]u8 {
+        var buf: [19]u8 = undefined;
+        _ = std.fmt.bufPrint(&buf, "\x1b[38;2;{d};{d};{d}m", .{ r, g, b }) catch unreachable;
         return buf;
     }
 
     /// RGB background (24-bit)
-    pub fn bgRGB(r: u8, g: u8, b: u8) [15]u8 {
-        var buf: [15]u8 = undefined;
-        _ = std.fmt.bufPrint(&buf, "\x1b[48;2;{};{};{}m", .{ r, g, b }) catch unreachable;
+    pub fn bgRGB(r: u8, g: u8, b: u8) [19]u8 {
+        var buf: [19]u8 = undefined;
+        _ = std.fmt.bufPrint(&buf, "\x1b[48;2;{d};{d};{d}m", .{ r, g, b }) catch unreachable;
         return buf;
     }
 
     /// Cursor movement
-    pub fn moveTo(row: u32, col: u32) [16]u8 {
-        var buf: [16]u8 = undefined;
-        _ = std.fmt.bufPrint(&buf, "\x1b[{};{}H", .{ row + 1, col + 1 }) catch unreachable;
+    pub fn moveTo(row: u32, col: u32) [20]u8 {
+        var buf: [20]u8 = undefined;
+        _ = std.fmt.bufPrint(&buf, "\x1b[{d};{d}H", .{ row + 1, col + 1 }) catch unreachable;
         return buf;
     }
 
@@ -158,9 +158,9 @@ pub const Ansi = struct {
     pub const cursor_hide = "\x1b[?25l";
 
     /// Scroll region
-    pub fn scrollRegion(top: u32, bottom: u32) [16]u8 {
-        var buf: [16]u8 = undefined;
-        _ = std.fmt.bufPrint(&buf, "\x1b[{};{}r", .{ top + 1, bottom + 1 }) catch unreachable;
+    pub fn scrollRegion(top: u32, bottom: u32) [20]u8 {
+        var buf: [20]u8 = undefined;
+        _ = std.fmt.bufPrint(&buf, "\x1b[{d};{d}r", .{ top + 1, bottom + 1 }) catch unreachable;
         return buf;
     }
     pub const scroll_reset = "\x1b[r";

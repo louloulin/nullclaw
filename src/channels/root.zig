@@ -263,7 +263,7 @@ pub fn appendJsonStringW(writer: anytype, text: []const u8) !void {
             else => {
                 if (c < 0x20) {
                     var esc: [6]u8 = undefined;
-                    const escape = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch unreachable;
+                    const escape = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch return error.BufferTooSmall;
                     try writer.writeAll(escape);
                 } else {
                     try writer.writeByte(c);

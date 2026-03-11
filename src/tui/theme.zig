@@ -80,22 +80,22 @@ pub const TerminalColors = struct {
 /// Style functions
 pub const Style = struct {
     /// Create foreground color style from RGB
-    pub fn fg(r: u8, g: u8, b: u8) [15]u8 {
+    pub fn fg(r: u8, g: u8, b: u8) [19]u8 {
         return screen.Ansi.fgRGB(r, g, b);
     }
 
     /// Create background color style from RGB
-    pub fn bg(r: u8, g: u8, b: u8) [15]u8 {
+    pub fn bg(r: u8, g: u8, b: u8) [19]u8 {
         return screen.Ansi.bgRGB(r, g, b);
     }
 
     /// Create foreground color style from scheme
-    pub fn fgColorScheme(color: [3]u8) [15]u8 {
+    pub fn fgColorScheme(color: [3]u8) [19]u8 {
         return fg(color[0], color[1], color[2]);
     }
 
     /// Create background color style from scheme
-    pub fn bgColorScheme(color: [3]u8) [15]u8 {
+    pub fn bgColorScheme(color: [3]u8) [19]u8 {
         return bg(color[0], color[1], color[2]);
     }
 

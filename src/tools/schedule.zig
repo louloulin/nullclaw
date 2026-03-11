@@ -61,7 +61,7 @@ pub const ScheduleTool = struct {
                     job.command,
                 });
             }
-            return ToolResult{ .success = true, .output = try buf.toOwnedSlice(allocator) };
+            return ToolResult{ .success = true, .output = try buf.toOwnedSlice(allocator), .owned = true };
         }
 
         if (std.mem.eql(u8, action, "get")) {
@@ -70,7 +70,7 @@ pub const ScheduleTool = struct {
 
             var scheduler = loadScheduler(allocator) catch {
                 const msg = try std.fmt.allocPrint(allocator, "Job '{s}' not found", .{id});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             };
             defer scheduler.deinit();
 
@@ -90,10 +90,10 @@ pub const ScheduleTool = struct {
                     flags,
                     job.command,
                 });
-                return ToolResult{ .success = true, .output = msg };
+                return ToolResult{ .success = true, .output = msg, .owned = true };
             }
             const msg = try std.fmt.allocPrint(allocator, "Job '{s}' not found", .{id});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         if (std.mem.eql(u8, action, "create") or std.mem.eql(u8, action, "add")) {
@@ -109,7 +109,7 @@ pub const ScheduleTool = struct {
 
             const job = scheduler.addJob(expression, command) catch |err| {
                 const msg = try std.fmt.allocPrint(allocator, "Failed to create job: {s}", .{@errorName(err)});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             };
 
             cron.saveJobs(&scheduler) catch {};
@@ -119,7 +119,7 @@ pub const ScheduleTool = struct {
                 job.expression,
                 job.command,
             });
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         }
 
         if (std.mem.eql(u8, action, "once")) {
@@ -135,7 +135,7 @@ pub const ScheduleTool = struct {
 
             const job = scheduler.addOnce(delay, command) catch |err| {
                 const msg = try std.fmt.allocPrint(allocator, "Failed to create one-shot task: {s}", .{@errorName(err)});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             };
 
             cron.saveJobs(&scheduler) catch {};
@@ -145,7 +145,7 @@ pub const ScheduleTool = struct {
                 job.next_run_secs,
                 job.command,
             });
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         }
 
         if (std.mem.eql(u8, action, "cancel") or std.mem.eql(u8, action, "remove")) {
@@ -160,10 +160,10 @@ pub const ScheduleTool = struct {
             if (scheduler.removeJob(id)) {
                 cron.saveJobs(&scheduler) catch {};
                 const msg = try std.fmt.allocPrint(allocator, "Cancelled job {s}", .{id});
-                return ToolResult{ .success = true, .output = msg };
+                return ToolResult{ .success = true, .output = msg, .owned = true };
             }
             const msg = try std.fmt.allocPrint(allocator, "Job '{s}' not found", .{id});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         if (std.mem.eql(u8, action, "pause") or std.mem.eql(u8, action, "resume")) {
@@ -182,14 +182,14 @@ pub const ScheduleTool = struct {
                 cron.saveJobs(&scheduler) catch {};
                 const verb: []const u8 = if (is_pause) "Paused" else "Resumed";
                 const msg = try std.fmt.allocPrint(allocator, "{s} job {s}", .{ verb, id });
-                return ToolResult{ .success = true, .output = msg };
+                return ToolResult{ .success = true, .output = msg, .owned = true };
             }
             const msg = try std.fmt.allocPrint(allocator, "Job '{s}' not found", .{id});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         const msg = try std.fmt.allocPrint(allocator, "Unknown action '{s}'", .{action});
-        return ToolResult{ .success = false, .output = "", .error_msg = msg };
+        return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
     }
 };
 

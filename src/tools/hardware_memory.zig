@@ -46,7 +46,7 @@ pub const HardwareMemoryTool = struct {
         // Validate board is a supported type
         const chip = chipForBoard(board) orelse {
             const msg = try std.fmt.allocPrint(allocator, "Memory operations only support nucleo-f401re, nucleo-f411re. Got: {s}", .{board});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         const address_str = root.getString(args, "address") orelse "0x20000000";
@@ -62,7 +62,7 @@ pub const HardwareMemoryTool = struct {
             return probeWrite(allocator, chip, address, value);
         } else {
             const msg = try std.fmt.allocPrint(allocator, "Unknown action '{s}'. Use 'read' or 'write'.", .{action});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
     }
 };

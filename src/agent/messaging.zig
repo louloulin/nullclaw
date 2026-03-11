@@ -90,7 +90,7 @@ pub const Value = union(enum) {
             .boolean => |b| Value{ .boolean = b },
             .null => Value.null,
             .array => |arr| blk: {
-                var new_arr = std.ArrayList(Value).initCapacity(allocator, 0) catch unreachable;
+                var new_arr = try std.ArrayList(Value).initCapacity(allocator, 0);
                 for (arr.items) |item| {
                     try new_arr.append(allocator, try clone(&item, allocator));
                 }
@@ -249,9 +249,9 @@ pub const AgentMessenger = struct {
         allocator: std.mem.Allocator,
         max_size: usize = 100,
 
-        pub fn init(allocator: std.mem.Allocator, max_size: usize) MessageQueue {
+        pub fn init(allocator: std.mem.Allocator, max_size: usize) error{OutOfMemory}!MessageQueue {
             return .{
-                .messages = std.ArrayList(AgentMessage).initCapacity(allocator, 0) catch unreachable,
+                .messages = try std.ArrayList(AgentMessage).initCapacity(allocator, 0),
                 .allocator = allocator,
                 .max_size = max_size,
             };
@@ -341,7 +341,7 @@ pub const AgentMessenger = struct {
         errdefer messenger.allocator.free(inbox_key);
 
         // Create inbox for this agent
-        var queue = MessageQueue.init(messenger.allocator, 100);
+        var queue = try MessageQueue.init(messenger.allocator, 100);
         errdefer queue.deinit();
 
         try messenger.registered_agents.put(registry_key, {});
@@ -448,7 +448,7 @@ pub const AgentMessenger = struct {
     ) !usize {
 
         // Get list of recipients based on mode
-        var recipients = std.ArrayList([]const u8).initCapacity(messenger.allocator, 0) catch unreachable;
+        var recipients = try std.ArrayList([]const u8).initCapacity(messenger.allocator, 0);
         defer {
             for (recipients.items) |r| {
                 messenger.allocator.free(r);

@@ -56,7 +56,7 @@ pub const HttpRequestTool = struct {
         // Validate method
         const method = validateMethod(method_str) orelse {
             const msg = try std.fmt.allocPrint(allocator, "Unsupported HTTP method: {s}", .{method_str});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         // Build URI
@@ -116,7 +116,7 @@ pub const HttpRequestTool = struct {
             .extra_headers = extra_headers_buf[0..extra_count],
         }) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "HTTP request failed: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer req.deinit();
 
@@ -126,12 +126,12 @@ pub const HttpRequestTool = struct {
             defer allocator.free(body_dup);
             req.sendBodyComplete(body_dup) catch |err| {
                 const msg = try std.fmt.allocPrint(allocator, "Failed to send body: {}", .{err});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             };
         } else {
             req.sendBodiless() catch |err| {
                 const msg = try std.fmt.allocPrint(allocator, "Failed to send request: {}", .{err});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             };
         }
 
@@ -139,7 +139,7 @@ pub const HttpRequestTool = struct {
         var redirect_buf: [4096]u8 = undefined;
         var response = req.receiveHead(&redirect_buf) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to receive response: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         const status_code = @intFromEnum(response.head.status);
@@ -150,7 +150,7 @@ pub const HttpRequestTool = struct {
         const reader = response.reader(&transfer_buf);
         const response_body = reader.readAlloc(allocator, 1_048_576) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to read response body: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer allocator.free(response_body);
 

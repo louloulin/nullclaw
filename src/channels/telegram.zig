@@ -381,7 +381,7 @@ pub const TelegramChannel = struct {
         try html_body.appendSlice(self.allocator, ",\"parse_mode\":\"HTML\"");
         if (reply_to) |rid| {
             var rid_buf: [32]u8 = undefined;
-            const rid_str = std.fmt.bufPrint(&rid_buf, "{d}", .{rid}) catch unreachable;
+            const rid_str = std.fmt.bufPrint(&rid_buf, "{d}", .{rid}) catch return error.BufferTooSmall;
             try html_body.appendSlice(self.allocator, ",\"reply_parameters\":{\"message_id\":");
             try html_body.appendSlice(self.allocator, rid_str);
             try html_body.appendSlice(self.allocator, "}");
@@ -416,7 +416,7 @@ pub const TelegramChannel = struct {
         try root.json_util.appendJsonString(&body_list, self.allocator, text);
         if (reply_to) |rid| {
             var rid_buf: [32]u8 = undefined;
-            const rid_str = std.fmt.bufPrint(&rid_buf, "{d}", .{rid}) catch unreachable;
+            const rid_str = std.fmt.bufPrint(&rid_buf, "{d}", .{rid}) catch return error.BufferTooSmall;
             try body_list.appendSlice(self.allocator, ",\"reply_parameters\":{\"message_id\":");
             try body_list.appendSlice(self.allocator, rid_str);
             try body_list.appendSlice(self.allocator, "}");

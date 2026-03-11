@@ -54,7 +54,7 @@ pub const CronAddTool = struct {
         if (expression) |expr| {
             const job = scheduler.addJob(expr, command) catch |err| {
                 const msg = try std.fmt.allocPrint(allocator, "Failed to create job: {s}", .{@errorName(err)});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             };
 
             cron.saveJobs(&scheduler) catch {};
@@ -64,13 +64,13 @@ pub const CronAddTool = struct {
                 job.expression,
                 job.command,
             });
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         }
 
         if (delay) |d| {
             const job = scheduler.addOnce(d, command) catch |err| {
                 const msg = try std.fmt.allocPrint(allocator, "Failed to create one-shot task: {s}", .{@errorName(err)});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             };
 
             cron.saveJobs(&scheduler) catch {};
@@ -80,7 +80,7 @@ pub const CronAddTool = struct {
                 job.expression,
                 job.command,
             });
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         }
 
         return ToolResult.fail("Unexpected state: no expression or delay");

@@ -303,13 +303,13 @@ const TestContext = struct {
 };
 
 /// Create a test SessionManager with mock registry.
-fn testSessionManager(allocator: Allocator, mock: *MockProvider, cfg: *const Config) TestContext {
+fn testSessionManager(allocator: Allocator, mock: *MockProvider, cfg: *const Config) error{OutOfMemory}!TestContext {
     var noop = observability.NoopObserver{};
 
     // Create a minimal AgentFactory for the mock - use the simple MockProvider
     const model_name_dup = "mock_model"; // Use a static string to simplify
 
-    const mock_factory = allocator.create(AgentFactory) catch unreachable;
+    const mock_factory = try allocator.create(AgentFactory);
     mock_factory.* = AgentFactory{
         .alloc = allocator,
         .id = "mock_agent",
@@ -322,7 +322,7 @@ fn testSessionManager(allocator: Allocator, mock: *MockProvider, cfg: *const Con
     };
 
     // Create a real AgentRegistry with one factory
-    const registry = allocator.create(AgentRegistry) catch unreachable;
+    const registry = try allocator.create(AgentRegistry);
     registry.* = .{
         .alloc = allocator,
         .factories = .{},
@@ -362,14 +362,14 @@ fn testConfig() Config {
 test "SessionManager init/deinit — no leaks" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 }
 
 test "getOrCreate creates new session for unknown key" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const session = try ctx.sm.getOrCreate("telegram", "telegram:chat1");
@@ -381,7 +381,7 @@ test "getOrCreate creates new session for unknown key" {
 test "getOrCreate returns same session for same key" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const s1 = try ctx.sm.getOrCreate("telegram", "key1");
@@ -392,7 +392,7 @@ test "getOrCreate returns same session for same key" {
 test "getOrCreate creates separate sessions for different keys" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const s1 = try ctx.sm.getOrCreate("telegram", "telegram:a");
@@ -403,7 +403,7 @@ test "getOrCreate creates separate sessions for different keys" {
 test "sessionCount reflects active sessions" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 0), ctx.sm.sessionCount());
@@ -418,7 +418,7 @@ test "sessionCount reflects active sessions" {
 test "session has correct initial state" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const s = try ctx.sm.getOrCreate("telegram", "test:init");
@@ -435,7 +435,7 @@ test "session has correct initial state" {
 test "processMessage returns mock response" {
     var mock = MockProvider{ .response = "Hello from mock" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const resp = try ctx.sm.processMessage("telegram", "user:1", "hi");
@@ -446,7 +446,7 @@ test "processMessage returns mock response" {
 test "processMessage updates last_active" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const session = try ctx.sm.getOrCreate("telegram", "user:2");
@@ -464,7 +464,7 @@ test "processMessage updates last_active" {
 test "processMessage increments turn_count" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const resp1 = try ctx.sm.processMessage("telegram", "user:3", "msg1");
@@ -481,7 +481,7 @@ test "processMessage increments turn_count" {
 test "processMessage preserves session across calls" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const resp1 = try ctx.sm.processMessage("telegram", "persist:1", "first");
@@ -503,7 +503,7 @@ test "processMessage preserves session across calls" {
 test "processMessage different keys — independent sessions" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const resp_a = try ctx.sm.processMessage("telegram", "user:a", "hello a");
@@ -526,7 +526,7 @@ test "processMessage different keys — independent sessions" {
 test "evictIdle removes old sessions" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const session = try ctx.sm.getOrCreate("telegram", "old:1");
@@ -541,7 +541,7 @@ test "evictIdle removes old sessions" {
 test "evictIdle preserves recent sessions" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     _ = try ctx.sm.getOrCreate("telegram", "recent:1");
@@ -555,7 +555,7 @@ test "evictIdle preserves recent sessions" {
 test "evictIdle returns correct count" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     // Create 3 sessions, make 2 old
@@ -575,7 +575,7 @@ test "evictIdle returns correct count" {
 test "evictIdle with no sessions returns 0" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 0), ctx.sm.evictIdle(60));
@@ -588,7 +588,7 @@ test "evictIdle with no sessions returns 0" {
 test "concurrent getOrCreate same key — single Session created" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const num_threads = 8;
@@ -598,7 +598,7 @@ test "concurrent getOrCreate same key — single Session created" {
     for (0..num_threads) |t| {
         handles[t] = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, struct {
             fn run(mgr: *SessionManager, out: **Session) void {
-                out.* = mgr.getOrCreate("telegram", "shared:key") catch unreachable;
+                out.* = mgr.getOrCreate("telegram", "shared:key") catch @panic("getOrCreate failed");
             }
         }.run, .{ &ctx.sm, &sessions[t] });
     }
@@ -615,7 +615,7 @@ test "concurrent getOrCreate same key — single Session created" {
 test "concurrent getOrCreate different keys — separate Sessions" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const num_threads = 8;
@@ -628,7 +628,7 @@ test "concurrent getOrCreate different keys — separate Sessions" {
         keys[t] = std.fmt.bufPrint(&key_bufs[t], "key:{d}", .{t}) catch "?";
         handles[t] = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, struct {
             fn run(mgr: *SessionManager, key: []const u8, out: **Session) void {
-                out.* = mgr.getOrCreate("telegram", key) catch unreachable;
+                out.* = mgr.getOrCreate("telegram", key) catch @panic("getOrCreate failed");
             }
         }.run, .{ &ctx.sm, keys[t], &sessions[t] });
     }
@@ -647,7 +647,7 @@ test "concurrent getOrCreate different keys — separate Sessions" {
 test "concurrent processMessage different keys — no crash" {
     var mock = MockProvider{ .response = "concurrent ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const num_threads = 4;
@@ -678,7 +678,7 @@ test "concurrent processMessage different keys — no crash" {
 test "session last_consolidated defaults to zero" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const s = try ctx.sm.getOrCreate("telegram", "test:consolidation");
@@ -688,7 +688,7 @@ test "session last_consolidated defaults to zero" {
 test "session initial state includes last_consolidated" {
     var mock = MockProvider{ .response = "ok" };
     const cfg = testConfig();
-    var ctx = testSessionManager(testing.allocator, &mock, &cfg);
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
     defer ctx.deinit(testing.allocator);
 
     const s = try ctx.sm.getOrCreate("telegram", "test:fields");

@@ -260,21 +260,144 @@ pub const OpenAIOAuthProvider = struct {
         });
     }
 
+    /// URL-encode a string for form data.
+    fn urlEncodeAlloc(self: Self, input: []const u8) ![]const u8 {
+        var buf: std.ArrayList(u8) = .{};
+        errdefer buf.deinit(self.allocator);
+        for (input) |c| {
+            if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~') {
+                try buf.append(self.allocator, c);
+            } else {
+                try buf.writer(self.allocator).print("%{X:0>2}", .{c});
+            }
+        }
+        return buf.toOwnedSlice(self.allocator);
+    }
+
     /// Exchange authorization code for tokens.
     pub fn exchangeCode(self: *Self, code: []const u8, pkce: PKCE) !void {
-        _ = self;
-        _ = code;
-        _ = pkce;
-        // TODO: Implement HTTP POST to TOKEN_URL
-        // This requires HTTP client which we need to implement or use existing
-        return error.NotImplemented;
+        // Build form-encoded body
+        const code_enc = try self.urlEncodeAlloc(code);
+        defer self.allocator.free(code_enc);
+        const verifier_enc = try self.urlEncodeAlloc(pkce.verifierSlice());
+        defer self.allocator.free(verifier_enc);
+        const redirect_enc = try self.urlEncodeAlloc(REDIRECT_URI);
+        defer self.allocator.free(redirect_enc);
+
+        const body = try std.fmt.allocPrint(self.allocator,
+            "grant_type=authorization_code&code={s}&redirect_uri={s}&code_verifier={s}&client_id={s}",
+            .{ code_enc, redirect_enc, verifier_enc, CLIENT_ID },
+        );
+        defer self.allocator.free(body);
+
+        // Parse TOKEN_URL
+        const uri = try std.Uri.parse(TOKEN_URL);
+
+        // Create HTTP client
+        var client: std.http.Client = .{ .allocator = self.allocator };
+        defer client.deinit();
+
+        // Build headers
+        const headers = [_]std.http.Header{
+            .{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" },
+        };
+
+        // Make POST request
+        var req = try client.request(.POST, uri, .{
+            .extra_headers = &headers,
+        });
+        defer req.deinit();
+
+        try req.sendBodyComplete(body);
+
+        // Receive response
+        var redirect_buf: [4096]u8 = undefined;
+        var response = try req.receiveHead(&redirect_buf);
+
+        // Check status
+        const status = @intFromEnum(response.head.status);
+        if (status < 200 or status >= 300) {
+            log.err("OAuth token exchange failed with status {d}", .{status});
+            return error.TokenExchangeFailed;
+        }
+
+        // Read response body
+        var transfer_buf: [8192]u8 = undefined;
+        const reader = response.reader(&transfer_buf);
+        const response_body = try reader.readAlloc(self.allocator, 4096);
+        defer self.allocator.free(response_body);
+
+        // Parse token from response
+        if (self.token) |*t| {
+            t.deinit(self.allocator);
+        }
+        self.token = try OAuthToken.parse(self.allocator, response_body);
+
+        // Save to disk
+        try self.saveToken();
+        log.info("OAuth token exchange successful", .{});
     }
 
     /// Refresh the access token.
     pub fn refresh(self: *Self) !void {
-        _ = self;
-        // TODO: Implement token refresh
-        return error.NotImplemented;
+        const token = self.token orelse return error.NoToken;
+
+        // Build form-encoded body
+        const refresh_enc = try self.urlEncodeAlloc(token.refresh_token);
+        defer self.allocator.free(refresh_enc);
+
+        const body = try std.fmt.allocPrint(self.allocator,
+            "grant_type=refresh_token&refresh_token={s}&client_id={s}",
+            .{ refresh_enc, CLIENT_ID },
+        );
+        defer self.allocator.free(body);
+
+        // Parse TOKEN_URL
+        const uri = try std.Uri.parse(TOKEN_URL);
+
+        // Create HTTP client
+        var client: std.http.Client = .{ .allocator = self.allocator };
+        defer client.deinit();
+
+        // Build headers
+        const headers = [_]std.http.Header{
+            .{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" },
+        };
+
+        // Make POST request
+        var req = try client.request(.POST, uri, .{
+            .extra_headers = &headers,
+        });
+        defer req.deinit();
+
+        try req.sendBodyComplete(body);
+
+        // Receive response
+        var redirect_buf: [4096]u8 = undefined;
+        var response = try req.receiveHead(&redirect_buf);
+
+        // Check status
+        const status = @intFromEnum(response.head.status);
+        if (status < 200 or status >= 300) {
+            log.err("OAuth token refresh failed with status {d}", .{status});
+            return error.TokenRefreshFailed;
+        }
+
+        // Read response body
+        var transfer_buf: [8192]u8 = undefined;
+        const reader = response.reader(&transfer_buf);
+        const response_body = try reader.readAlloc(self.allocator, 4096);
+        defer self.allocator.free(response_body);
+
+        // Parse new token from response
+        if (self.token) |*t| {
+            t.deinit(self.allocator);
+        }
+        self.token = try OAuthToken.parse(self.allocator, response_body);
+
+        // Save to disk
+        try self.saveToken();
+        log.info("OAuth token refresh successful", .{});
     }
 
     /// Get the current access token, refreshing if necessary.

@@ -178,10 +178,10 @@ pub const HttpResponse = struct {
     body: []const u8,
     allocator: std.mem.Allocator,
 
-    pub fn init(allocator: std.mem.Allocator) HttpResponse {
+    pub fn init(allocator: std.mem.Allocator) error{OutOfMemory}!HttpResponse {
         return .{
             .status = .ok,
-            .headers = std.ArrayList(u8).initCapacity(allocator, 256) catch unreachable,
+            .headers = try std.ArrayList(u8).initCapacity(allocator, 256),
             .body = &.{},
             .allocator = allocator,
         };
@@ -328,7 +328,7 @@ pub const HttpServer = struct {
         defer self.allocator.free(content);
 
         // Build response
-        var resp = HttpResponse.init(self.allocator);
+        var resp = try HttpResponse.init(self.allocator);
         defer resp.deinit();
 
         try resp.addHeader("Content-Type", getMimeType(path));
@@ -351,7 +351,7 @@ pub const HttpServer = struct {
 
     /// Send a status-only response.
     fn sendStatus(self: *HttpServer, status: Status) []u8 {
-        var resp = HttpResponse.init(self.allocator);
+        var resp = HttpResponse.init(self.allocator) catch return &.{};
         defer resp.deinit();
         resp.setStatus(status);
         return resp.build() catch &.{};
@@ -359,7 +359,7 @@ pub const HttpServer = struct {
 
     /// Send an error response.
     pub fn sendError(self: *HttpServer, status: Status, message: []const u8) []u8 {
-        var resp = HttpResponse.init(self.allocator);
+        var resp = HttpResponse.init(self.allocator) catch return &.{};
         defer resp.deinit();
         resp.setStatus(status);
 
@@ -456,7 +456,7 @@ test "HttpRequest returns null for incomplete" {
 }
 
 test "HttpResponse build basic" {
-    var resp = HttpResponse.init(std.testing.allocator);
+    var resp = try HttpResponse.init(std.testing.allocator);
     defer resp.deinit();
 
     resp.setStatus(.ok);

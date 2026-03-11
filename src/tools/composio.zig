@@ -48,7 +48,7 @@ pub const ComposioTool = struct {
             return self.connectAction(allocator, args);
         } else {
             const msg = try std.fmt.allocPrint(allocator, "Unknown action '{s}'. Use 'list', 'execute', or 'connect'.", .{action});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
     }
 

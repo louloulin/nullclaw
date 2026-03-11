@@ -154,7 +154,7 @@ pub const GitTool = struct {
         };
 
         const msg = try std.fmt.allocPrint(allocator, "Unknown operation: {s}", .{operation});
-        return ToolResult{ .success = false, .output = "", .error_msg = msg };
+        return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
     }
 
     fn runGit(_: *GitTool, allocator: std.mem.Allocator, git_cwd: []const u8, args: []const []const u8) !struct { stdout: []u8, stderr: []u8, success: bool } {
@@ -177,7 +177,7 @@ pub const GitTool = struct {
         if (!result.success) {
             defer allocator.free(result.stdout);
             const msg = try allocator.dupe(u8, if (result.stderr.len > 0) result.stderr else "Git operation failed");
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
         return ToolResult{ .success = true, .output = result.stdout };
     }
@@ -206,7 +206,7 @@ pub const GitTool = struct {
         if (!result.success) {
             defer allocator.free(result.stdout);
             const msg = try allocator.dupe(u8, if (result.stderr.len > 0) result.stderr else "Git diff failed");
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
         return ToolResult{ .success = true, .output = result.stdout };
     }
@@ -228,7 +228,7 @@ pub const GitTool = struct {
         if (!result.success) {
             defer allocator.free(result.stdout);
             const msg = try allocator.dupe(u8, if (result.stderr.len > 0) result.stderr else "Git log failed");
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
         return ToolResult{ .success = true, .output = result.stdout };
     }
@@ -246,7 +246,7 @@ pub const GitTool = struct {
         if (!result.success) {
             defer allocator.free(result.stdout);
             const msg = try allocator.dupe(u8, if (result.stderr.len > 0) result.stderr else "Git commit failed");
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
         defer allocator.free(result.stdout);
         const out = try std.fmt.allocPrint(allocator, "Committed: {s}", .{message});
@@ -262,7 +262,7 @@ pub const GitTool = struct {
         defer allocator.free(result.stdout);
         if (!result.success) {
             const msg = try allocator.dupe(u8, if (result.stderr.len > 0) result.stderr else "Git add failed");
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
         const out = try std.fmt.allocPrint(allocator, "Staged: {s}", .{paths});
         return ToolResult{ .success = true, .output = out };
@@ -286,7 +286,7 @@ pub const GitTool = struct {
         defer allocator.free(result.stdout);
         if (!result.success) {
             const msg = try allocator.dupe(u8, if (result.stderr.len > 0) result.stderr else "Git checkout failed");
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
         const out = try std.fmt.allocPrint(allocator, "Switched to branch: {s}", .{branch});
         return ToolResult{ .success = true, .output = out };
@@ -301,7 +301,7 @@ pub const GitTool = struct {
             if (!result.success) {
                 defer allocator.free(result.stdout);
                 const msg = try allocator.dupe(u8, result.stderr);
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             }
             return ToolResult{ .success = true, .output = result.stdout };
         }
@@ -312,7 +312,7 @@ pub const GitTool = struct {
             if (!result.success) {
                 defer allocator.free(result.stdout);
                 const msg = try allocator.dupe(u8, result.stderr);
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             }
             return ToolResult{ .success = true, .output = result.stdout };
         }
@@ -323,13 +323,13 @@ pub const GitTool = struct {
             if (!result.success) {
                 defer allocator.free(result.stdout);
                 const msg = try allocator.dupe(u8, result.stderr);
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             }
             return ToolResult{ .success = true, .output = result.stdout };
         }
 
         const msg = try std.fmt.allocPrint(allocator, "Unknown stash action: {s}", .{action});
-        return ToolResult{ .success = false, .output = "", .error_msg = msg };
+        return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
     }
 };
 

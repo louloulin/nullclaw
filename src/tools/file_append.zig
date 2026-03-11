@@ -74,12 +74,12 @@ pub const FileAppendTool = struct {
 
             const file = std.fs.openFileAbsolute(resolved, .{}) catch |err| {
                 const msg = try std.fmt.allocPrint(allocator, "Failed to open file: {}", .{err});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             };
             const data = file.readToEndAlloc(allocator, self.max_file_size) catch |err| {
                 file.close();
                 const msg = try std.fmt.allocPrint(allocator, "Failed to read file: {}", .{err});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             };
             file.close();
             break :blk @as(?[]const u8, data);
@@ -96,13 +96,13 @@ pub const FileAppendTool = struct {
         // Write back
         const file_w = std.fs.cwd().createFile(full_path, .{ .truncate = true }) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to create/open file: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer file_w.close();
 
         file_w.writeAll(new_contents) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to write file: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         // Verify newly created files are within allowed areas
@@ -119,7 +119,7 @@ pub const FileAppendTool = struct {
         }
 
         const msg = try std.fmt.allocPrint(allocator, "Appended {d} bytes to {s}", .{ content.len, path });
-        return ToolResult{ .success = true, .output = msg };
+        return ToolResult{ .success = true, .output = msg, .owned = true };
     }
 };
 

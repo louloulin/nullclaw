@@ -119,6 +119,19 @@ fn printVersion() void {
 // ── Gateway ──────────────────────────────────────────────────────
 
 fn runGateway(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
+    // Check for --help flag first
+    for (sub_args) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            std.debug.print("Start the HTTP/WebSocket gateway server\n\n", .{});
+            std.debug.print("USAGE:\n  nullclaw gateway [OPTIONS]\n\n", .{});
+            std.debug.print("OPTIONS:\n", .{});
+            std.debug.print("  --port, -p <PORT>  Port to listen on (default: 3000)\n", .{});
+            std.debug.print("  --host <HOST>      Host to bind to (default: 127.0.0.1)\n", .{});
+            std.debug.print("  --help, -h         Show this help message\n", .{});
+            return;
+        }
+    }
+
     var cfg = yc.config.Config.load(allocator) catch {
         std.debug.print("No config found -- run `nullclaw onboard` first\n", .{});
         std.process.exit(1);
@@ -149,6 +162,19 @@ fn runGateway(allocator: std.mem.Allocator, sub_args: []const []const u8) !void 
 // ── Daemon ───────────────────────────────────────────────────────
 
 fn runDaemon(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
+    // Check for --help flag first
+    for (sub_args) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            std.debug.print("Start the daemon (gateway + channels + heartbeat)\n\n", .{});
+            std.debug.print("USAGE:\n  nullclaw daemon [OPTIONS]\n\n", .{});
+            std.debug.print("OPTIONS:\n", .{});
+            std.debug.print("  --port, -p <PORT>  Port to listen on (default: 3000)\n", .{});
+            std.debug.print("  --host <HOST>      Host to bind to (default: 127.0.0.1)\n", .{});
+            std.debug.print("  --help, -h         Show this help message\n", .{});
+            return;
+        }
+    }
+
     var cfg = yc.config.Config.load(allocator) catch {
         std.debug.print("No config found -- run `nullclaw onboard` first\n", .{});
         std.process.exit(1);

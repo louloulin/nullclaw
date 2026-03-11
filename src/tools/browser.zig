@@ -48,10 +48,10 @@ pub const BrowserTool = struct {
                 "Browser action '{s}' requires CDP (Chrome DevTools Protocol) which is not available. Use 'open' to launch in system browser or 'read' to fetch page content.",
                 .{action},
             );
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         } else {
             const msg = try std.fmt.allocPrint(allocator, "Unknown browser action '{s}'", .{action});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
     }
 
@@ -81,7 +81,7 @@ pub const BrowserTool = struct {
         // In test mode, skip actual browser spawn to avoid opening windows during CI/tests.
         if (builtin.is_test) {
             const msg = try std.fmt.allocPrint(allocator, "Opened {s} in system browser", .{url});
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         }
 
         const proc = @import("process_util.zig");
@@ -98,13 +98,13 @@ pub const BrowserTool = struct {
         if (!result.success) {
             if (result.exit_code) |code| {
                 const msg = try std.fmt.allocPrint(allocator, "Browser open command exited with code {d}", .{code});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             }
             return ToolResult{ .success = false, .output = "", .error_msg = "Browser open command terminated by signal" };
         }
 
         const msg = try std.fmt.allocPrint(allocator, "Opened {s} in system browser", .{url});
-        return ToolResult{ .success = true, .output = msg };
+        return ToolResult{ .success = true, .output = msg, .owned = true };
     }
 
     /// "read" — fetch URL content via curl and return body text (truncated to 8 KB).
@@ -129,14 +129,14 @@ pub const BrowserTool = struct {
             if (result.exit_code) |code| {
                 const detail = if (result.stderr.len > 0) result.stderr else "curl request failed";
                 const msg = try std.fmt.allocPrint(allocator, "curl exited with code {d}: {s}", .{ code, detail });
-                return ToolResult{ .success = false, .output = "", .error_msg = msg };
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
             }
             return ToolResult{ .success = false, .output = "", .error_msg = "curl terminated by signal" };
         }
 
         if (result.stdout.len == 0) {
             const msg = try allocator.dupe(u8, "Page returned empty response");
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         }
 
         // Truncate to MAX_READ_BYTES

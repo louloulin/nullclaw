@@ -38,7 +38,7 @@ pub const MemoryStoreTool = struct {
 
         const m = self.memory orelse {
             const msg = try std.fmt.allocPrint(allocator, "Memory backend not configured. Would store: {s} = {s}", .{ key, content });
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         };
 
         m.store(key, content, category, null) catch |err| {
@@ -47,7 +47,7 @@ pub const MemoryStoreTool = struct {
         };
 
         const msg = try std.fmt.allocPrint(allocator, "Stored memory: {s} ({s})", .{ key, category.toString() });
-        return ToolResult{ .success = true, .output = msg };
+        return ToolResult{ .success = true, .output = msg, .owned = true };
     }
 };
 

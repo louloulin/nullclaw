@@ -581,7 +581,7 @@ test "bounded seen set large capacity" {
     var i: usize = 0;
     while (i < 50) : (i += 1) {
         var buf: [20]u8 = undefined;
-        const key = std.fmt.bufPrint(&buf, "key_{d}", .{i}) catch unreachable;
+        const key = std.fmt.bufPrint(&buf, "key_{d}", .{i}) catch return error.BufferTooSmall;
         _ = try set.insert(key);
     }
     try std.testing.expectEqual(@as(usize, 50), set.len());

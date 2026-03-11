@@ -48,7 +48,7 @@ pub const CronListTool = struct {
                 job.command,
             });
         }
-        return ToolResult{ .success = true, .output = try buf.toOwnedSlice(allocator) };
+        return ToolResult{ .success = true, .output = try buf.toOwnedSlice(allocator), .owned = true };
     }
 };
 

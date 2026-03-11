@@ -74,13 +74,13 @@ pub const WhisperTool = struct {
         }
         if (!is_supported) {
             const msg = try std.fmt.allocPrint(allocator, "Unsupported audio format: {s}. Supported: mp3, mp4, mpeg, mpga, m4a, wav, webm", .{ext});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         // Read audio file
         const audio_data = std.fs.cwd().readFileAlloc(allocator, resolved_path, 25 * 1024 * 1024) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to read audio file: {} (max 25MB)", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer allocator.free(audio_data);
 
@@ -123,14 +123,14 @@ pub const WhisperTool = struct {
             },
         ) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to build request: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer allocator.free(multipart_body);
 
         // Make HTTP request
         const result = self.makeHttpRequest(allocator, api_key.?, boundary, multipart_body) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "HTTP request failed: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer allocator.free(result.body);
 

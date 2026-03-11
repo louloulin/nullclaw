@@ -39,11 +39,11 @@ pub const CronRemoveTool = struct {
         if (scheduler.removeJob(job_id)) {
             cron.saveJobs(&scheduler) catch {};
             const msg = try std.fmt.allocPrint(allocator, "Removed cron job {s}", .{job_id});
-            return ToolResult{ .success = true, .output = msg };
+            return ToolResult{ .success = true, .output = msg, .owned = true };
         }
 
         const msg = try std.fmt.allocPrint(allocator, "Job '{s}' not found", .{job_id});
-        return ToolResult{ .success = false, .output = "", .error_msg = msg };
+        return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
     }
 };
 

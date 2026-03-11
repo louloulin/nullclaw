@@ -85,7 +85,7 @@ pub const WakeWordTool = struct {
             return self.singleDetect(allocator, args);
         } else {
             const msg = try std.fmt.allocPrint(allocator, "Unknown action: {s}. Use start/stop/status/detect.", .{action});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
     }
 
@@ -143,12 +143,12 @@ pub const WakeWordTool = struct {
         // Write daemon script
         const file = std.fs.cwd().createFile(script_path, .{ .truncate = true }) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to create daemon script: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer file.close();
         file.writeAll(script_content) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to write daemon script: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         // In test mode, return success without starting daemon
@@ -163,7 +163,7 @@ pub const WakeWordTool = struct {
             .argv = &.{ "python3", script_path, "--daemon" },
         }) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to start daemon: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer {
             allocator.free(result.stdout);
@@ -172,7 +172,7 @@ pub const WakeWordTool = struct {
 
         if (result.term.Exited != 0) {
             const msg = try std.fmt.allocPrint(allocator, "Daemon start failed: {s}", .{result.stderr});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         const msg = try std.fmt.allocPrint(allocator, "Wake word daemon started. Engine: {s}, Wake words: {s}, Sensitivity: {d:.2}", .{ engine, wake_words, sensitivity });
@@ -194,7 +194,7 @@ pub const WakeWordTool = struct {
                 return ToolResult.fail("Wake word daemon is not running (no PID file).");
             }
             const msg = try std.fmt.allocPrint(allocator, "Failed to read PID file: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer allocator.free(pid_data);
 
@@ -206,7 +206,7 @@ pub const WakeWordTool = struct {
         const result = std.posix.kill(pid, std.posix.SIG.TERM);
         _ = result catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to stop daemon (PID {d}): {}", .{ pid, err });
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
 
         // Clean up PID file
@@ -234,7 +234,7 @@ pub const WakeWordTool = struct {
                 return ToolResult{ .success = true, .output = msg };
             }
             const msg = try std.fmt.allocPrint(allocator, "Failed to read status file: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer allocator.free(status_data);
 
@@ -285,7 +285,7 @@ pub const WakeWordTool = struct {
         // Write script
         const file = std.fs.cwd().createFile(script_path, .{ .truncate = true }) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to create detect script: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer file.close();
         file.writeAll(script_content) catch {};
@@ -297,7 +297,7 @@ pub const WakeWordTool = struct {
             .max_output_bytes = 4096,
         }) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Detection failed: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
         defer {
             allocator.free(result.stdout);
@@ -306,7 +306,7 @@ pub const WakeWordTool = struct {
 
         if (result.term.Exited != 0) {
             const msg = try std.fmt.allocPrint(allocator, "Detection error: {s}", .{result.stderr});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg };
+            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         }
 
         const output = try allocator.dupe(u8, std.mem.trim(u8, result.stdout, " \n\r"));
