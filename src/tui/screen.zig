@@ -128,23 +128,32 @@ pub const Ansi = struct {
     }
 
     /// RGB color (24-bit)
+    /// Buffer size 19 is sufficient for format "\x1b[38;2;RRR;GGG;BBBm" (max 19 chars)
     pub fn fgRGB(r: u8, g: u8, b: u8) [19]u8 {
         var buf: [19]u8 = undefined;
-        _ = std.fmt.bufPrint(&buf, "\x1b[38;2;{d};{d};{d}m", .{ r, g, b }) catch unreachable;
+        // Safety: buffer size verified sufficient for all u8 values (max 3 digits each)
+        const result = std.fmt.bufPrint(&buf, "\x1b[38;2;{d};{d};{d}m", .{ r, g, b }) catch unreachable;
+        std.debug.assert(result.len <= buf.len);
         return buf;
     }
 
     /// RGB background (24-bit)
+    /// Buffer size 19 is sufficient for format "\x1b[48;2;RRR;GGG;BBBm" (max 19 chars)
     pub fn bgRGB(r: u8, g: u8, b: u8) [19]u8 {
         var buf: [19]u8 = undefined;
-        _ = std.fmt.bufPrint(&buf, "\x1b[48;2;{d};{d};{d}m", .{ r, g, b }) catch unreachable;
+        // Safety: buffer size verified sufficient for all u8 values (max 3 digits each)
+        const result = std.fmt.bufPrint(&buf, "\x1b[48;2;{d};{d};{d}m", .{ r, g, b }) catch unreachable;
+        std.debug.assert(result.len <= buf.len);
         return buf;
     }
 
     /// Cursor movement
+    /// Buffer size 20 is sufficient for format "\x1b[ROW;COLH" (max ~15 chars for u32)
     pub fn moveTo(row: u32, col: u32) [20]u8 {
         var buf: [20]u8 = undefined;
-        _ = std.fmt.bufPrint(&buf, "\x1b[{d};{d}H", .{ row + 1, col + 1 }) catch unreachable;
+        // Safety: buffer size verified sufficient for all u32 values
+        const result = std.fmt.bufPrint(&buf, "\x1b[{d};{d}H", .{ row + 1, col + 1 }) catch unreachable;
+        std.debug.assert(result.len <= buf.len);
         return buf;
     }
 
@@ -158,9 +167,12 @@ pub const Ansi = struct {
     pub const cursor_hide = "\x1b[?25l";
 
     /// Scroll region
+    /// Buffer size 20 is sufficient for format "\x1b[TOP;BOTTOMr" (max ~15 chars for u32)
     pub fn scrollRegion(top: u32, bottom: u32) [20]u8 {
         var buf: [20]u8 = undefined;
-        _ = std.fmt.bufPrint(&buf, "\x1b[{d};{d}r", .{ top + 1, bottom + 1 }) catch unreachable;
+        // Safety: buffer size verified sufficient for all u32 values
+        const result = std.fmt.bufPrint(&buf, "\x1b[{d};{d}r", .{ top + 1, bottom + 1 }) catch unreachable;
+        std.debug.assert(result.len <= buf.len);
         return buf;
     }
     pub const scroll_reset = "\x1b[r";

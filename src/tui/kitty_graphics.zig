@@ -73,10 +73,12 @@ pub const KittyGraphics = struct {
     }
 
     /// Delete a specific image by ID
+    /// Buffer size 32 is sufficient for format "\x1b_Gd=<u32>\x1b\\" (max 20 chars)
     pub fn deleteImage(id: u32) [32]u8 {
-        // Format: ESC_Gd=<id>ESC_BACKSLASH
         var buf: [32]u8 = undefined;
+        // Safety: buffer size verified sufficient for all u32 values
         const len = std.fmt.bufPrint(&buf, "\x1b_Gd={d}\x1b\\", .{id}) catch unreachable;
+        std.debug.assert(len.len <= buf.len);
         return buf[0..len].*;
     }
 

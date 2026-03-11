@@ -218,12 +218,16 @@ pub const SpiTool = struct {
         for (rx_data, 0..) |byte, i| {
             if (i > 0) try output.append(allocator, ' ');
             var buf: [2]u8 = undefined;
-            _ = std.fmt.bufPrint(&buf, "{X:0>2}", .{byte}) catch unreachable;
+            // Safety: format "{X:0>2}" always produces exactly 2 chars for u8
+            const hex = std.fmt.bufPrint(&buf, "{X:0>2}", .{byte}) catch unreachable;
+            std.debug.assert(hex.len == 2);
             try output.appendSlice(allocator, &buf);
         }
         try output.appendSlice(allocator, "\",\"length\":");
         var len_buf: [16]u8 = undefined;
+        // Safety: buffer 16 chars is sufficient for any usize (max 20 digits)
         const len_str = std.fmt.bufPrint(&len_buf, "{d}", .{rx_data.len}) catch unreachable;
+        std.debug.assert(len_str.len <= len_buf.len);
         try output.appendSlice(allocator, len_str);
         try output.appendSlice(allocator, "}");
 

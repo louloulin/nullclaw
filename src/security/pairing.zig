@@ -172,7 +172,9 @@ fn generateCode() [6]u8 {
         break :blk std.mem.readInt(u32, &retry_bytes, .little) % upper_bound;
     };
     var buf: [6]u8 = undefined;
-    _ = std.fmt.bufPrint(&buf, "{d:0>6}", .{val}) catch unreachable;
+    // Safety: buffer size 6 is sufficient for format "{d:0>6}" (exactly 6 chars)
+    const result = std.fmt.bufPrint(&buf, "{d:0>6}", .{val}) catch unreachable;
+    std.debug.assert(result.len == 6);
     return buf;
 }
 
