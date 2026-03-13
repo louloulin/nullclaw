@@ -254,6 +254,9 @@ pub const Agent = struct {
     /// Null means use default configuration.
     error_recovery: ?error_recovery.ErrorRecovery = null,
 
+    /// Tracks live turn execution states for production agent loops.
+    turn_state_machine: ?state_machine.AgentStateMachine = null,
+
     /// Conversation history — owned, growable list.
     history: std.ArrayListUnmanaged(OwnedMessage) = .empty,
 
@@ -375,6 +378,7 @@ pub const Agent = struct {
             .total_tokens = 0,
             .has_system_prompt = false,
             .last_turn_compacted = false,
+            .turn_state_machine = try state_machine.AgentStateMachine.init(allocator),
             .error_recovery = error_recovery.ErrorRecovery.init(allocator, .{
                 .max_retries = cfg.reliability.provider_retries,
                 .retry_delay_ms = @truncate(cfg.reliability.provider_backoff_ms),
@@ -403,6 +407,9 @@ pub const Agent = struct {
 
         if (self.error_recovery) |*er| {
             er.deinit();
+        }
+        if (self.turn_state_machine) |*machine| {
+            machine.deinit();
         }
         if (self.model_name_owned) self.allocator.free(self.model_name);
         for (self.history.items) |*msg| {
@@ -489,6 +496,10 @@ pub const Agent = struct {
             .stream_ctx = self.stream_ctx,
             .error_recovery = if (self.error_recovery) |er|
                 error_recovery.ErrorRecovery.init(self.allocator, er.config)
+            else
+                null,
+            .turn_state_machine = if (self.turn_state_machine != null)
+                try state_machine.AgentStateMachine.init(self.allocator)
             else
                 null,
             .transform_context = self.transform_context,
@@ -628,6 +639,94 @@ pub const Agent = struct {
         return compaction.tokenEstimate(self.history.items);
     }
 
+    fn ensureTurnStateMachine(self: *Agent) !*state_machine.AgentStateMachine {
+        if (self.turn_state_machine) |*machine| {
+            return machine;
+        }
+
+        self.turn_state_machine = try state_machine.AgentStateMachine.init(self.allocator);
+        return &self.turn_state_machine.?;
+    }
+
+    fn transitionTurnState(self: *Agent, new_state: state_machine.AgentState, reason: []const u8) !void {
+        const machine = try self.ensureTurnStateMachine();
+        if (machine.getState() == new_state) return;
+        try machine.transition(new_state, reason);
+    }
+
+    fn canTrackCompaction(self: *const Agent) bool {
+        const machine = self.turn_state_machine orelse return false;
+        return switch (machine.getState()) {
+            .thinking, .tool_executing => true,
+            else => false,
+        };
+    }
+
+    fn shouldAutoCompactHistory(self: *const Agent) bool {
+        const has_system = self.history.items.len > 0 and self.history.items[0].role == .system;
+        const start: usize = if (has_system) 1 else 0;
+        const non_system_count = self.history.items.len - start;
+        const count_trigger = non_system_count > self.max_history_messages;
+        const token_threshold = (self.token_limit * 3) / 4;
+        const token_trigger = self.token_limit > 0 and compaction.tokenEstimate(self.history.items) > token_threshold;
+        if (!count_trigger and !token_trigger) return false;
+
+        const keep_recent = @min(self.compaction_keep_recent, @as(u32, @intCast(non_system_count)));
+        return non_system_count > keep_recent;
+    }
+
+    fn autoCompactTurnHistory(self: *Agent) !bool {
+        if (!self.shouldAutoCompactHistory()) return false;
+
+        const track_state = self.canTrackCompaction();
+        if (track_state) {
+            try self.transitionTurnState(.compacting, "auto_compacting_history");
+        }
+
+        const compacted = try self.autoCompactHistory();
+
+        if (track_state and compacted) {
+            try self.transitionTurnState(.thinking, "auto_compaction_complete");
+        }
+        return compacted;
+    }
+
+    fn shouldForceCompactHistory(self: *const Agent) bool {
+        const has_system = self.history.items.len > 0 and self.history.items[0].role == .system;
+        const start: usize = if (has_system) 1 else 0;
+        const non_system_count = self.history.items.len - start;
+        return non_system_count > compaction.CONTEXT_RECOVERY_KEEP;
+    }
+
+    fn forceCompactTurnHistory(self: *Agent) !bool {
+        if (!self.shouldForceCompactHistory()) return false;
+
+        const track_state = self.canTrackCompaction();
+        if (track_state) {
+            try self.transitionTurnState(.compacting, "force_compacting_history");
+        }
+
+        const compacted = self.forceCompressHistory();
+
+        if (track_state and compacted) {
+            try self.transitionTurnState(.thinking, "force_compaction_complete");
+        }
+        return compacted;
+    }
+
+    fn recordTurnError(self: *Agent, err: anyerror) void {
+        if (self.turn_state_machine) |*machine| {
+            switch (machine.getState()) {
+                .thinking, .tool_executing, .compacting => {
+                    _ = machine.handleError(err) catch |state_err| {
+                        log.warn("failed to record agent turn error in state machine: {s}", .{@errorName(state_err)});
+                    };
+                },
+                else => {},
+            }
+        }
+    }
+
     /// Auto-compact history when it exceeds thresholds.
     pub fn autoCompactHistory(self: *Agent) !bool {
         return compaction.autoCompactHistory(self.allocator, &self.history, self.provider, self.model_name, .{
@@ -715,6 +814,11 @@ pub const Agent = struct {
             return response;
         }
 
+        try self.transitionTurnState(.thinking, "turn_started");
+        errdefer |turn_err| {
+            self.recordTurnError(turn_err);
+        }
+
         // Inject system prompt on first turn
         if (!self.has_system_prompt) {
             const system_prompt = try prompt.buildSystemPrompt(self.allocator, .{
@@ -756,7 +860,8 @@ pub const Agent = struct {
             try memory_loader.enrichMessage(self.allocator, mem, user_message)
         else
             try self.allocator.dupe(u8, user_message);
-        errdefer self.allocator.free(enriched);
+        var free_enriched_on_error = true;
+        errdefer if (free_enriched_on_error) self.allocator.free(enriched);
 
         // Emit message_start event (pi-mono style)
         const user_msg = observability.AgentMessage{
@@ -770,6 +875,7 @@ pub const Agent = struct {
             .role = .user,
             .content = enriched,
         });
+        free_enriched_on_error = false;
 
         // Emit message_end event (pi-mono style)
         const msg_end_event = ObserverEvent{ .message_end = .{ .message = user_msg } };
@@ -807,10 +913,7 @@ pub const Agent = struct {
 
             // Phase 3.5: Apply transform_context hook if registered
             if (self.transform_context) |hook| {
-                transformed_messages = hook(self.allocator, messages, self) catch |err| {
-                    // Hook failed - no allocation to free
-                    return err;
-                };
+                transformed_messages = try hook(self.allocator, messages, self);
                 messages = transformed_messages;
                 need_free_transformed = true;
             }
@@ -834,6 +937,7 @@ pub const Agent = struct {
                 // Phase 2.8: Streaming with retry and exponential backoff
                 var stream_retry_count: u32 = 0;
                 const max_stream_retries = self.getErrorRecoveryConfig().max_retries;
+                var stream_error: ?anyerror = null;
 
                 while (true) {
                     const stream_result = self.provider.streamChat(
@@ -865,7 +969,8 @@ pub const Agent = struct {
                         // Check if we should retry
                         stream_retry_count += 1;
                         if (stream_retry_count > max_stream_retries) {
-                            return err;
+                            stream_error = err;
+                            break;
                         }
 
                         // Calculate delay with exponential backoff
@@ -883,10 +988,15 @@ pub const Agent = struct {
                     };
                     break;
                 }
+
+                if (stream_error) |err| {
+                    return @as(anyerror![]const u8, err);
+                }
             } else {
                 // Phase 2.7: Blocking with retry and exponential backoff
                 var retry_count: u32 = 0;
                 const max_retries = self.getErrorRecoveryConfig().max_retries;
+                var provider_error: ?anyerror = null;
 
                 while (true) {
                     response = self.provider.chat(
@@ -917,17 +1027,27 @@ pub const Agent = struct {
                         // Check if we should retry
                         retry_count += 1;
                         if (retry_count > max_retries) {
-                            return err;
+                            provider_error = err;
+                            break;
                         }
 
                         // Context exhaustion: compact immediately before retry
                         const err_name = @errorName(err);
+                        var recovered_context = false;
                         if (providers.reliable.isContextExhausted(err_name) and
-                            self.history.items.len > compaction.CONTEXT_RECOVERY_MIN_HISTORY and
-                            self.forceCompressHistory())
+                            self.history.items.len > compaction.CONTEXT_RECOVERY_MIN_HISTORY)
                         {
+                            recovered_context = self.forceCompactTurnHistory() catch {
+                                provider_error = err;
+                                break;
+                            };
+                        }
+                        if (recovered_context) {
                             self.context_was_compacted = true;
-                            const recovery_msgs = self.buildMessageSlice() catch return err;
+                            const recovery_msgs = self.buildMessageSlice() catch {
+                                provider_error = err;
+                                break;
+                            };
                             defer self.allocator.free(recovery_msgs);
                             messages = recovery_msgs;
                             // Retry with compacted context - no delay needed
@@ -942,6 +1062,10 @@ pub const Agent = struct {
                     };
                     // Success - break out of retry loop
                     break;
+                }
+
+                if (provider_error) |err| {
+                    return @as(anyerror![]const u8, err);
                 }
             }
 
@@ -1058,7 +1182,7 @@ pub const Agent = struct {
                 self.event_emitter.emit(&asst_msg_end);
 
                 // Auto-compaction before hard trimming to preserve context
-                self.last_turn_compacted = self.autoCompactHistory() catch false;
+                self.last_turn_compacted = self.autoCompactTurnHistory() catch false;
                 self.trimHistory();
 
                 // Auto-save assistant response
@@ -1071,6 +1195,8 @@ pub const Agent = struct {
                         mem.store(save_key, summary, .daily, null) catch {};
                     }
                 }
+
+                try self.transitionTurnState(.waiting_for_user, "assistant_response_ready");
 
                 const complete_event = ObserverEvent{ .turn_complete = {} };
                 self.observer.recordEvent(&complete_event);
@@ -1118,6 +1244,8 @@ pub const Agent = struct {
             });
 
             // Execute each tool call
+            try self.transitionTurnState(.tool_executing, "executing_tool_calls");
+
             var results_buf: std.ArrayListUnmanaged(ToolExecutionResult) = .empty;
             defer results_buf.deinit(self.allocator);
             try results_buf.ensureTotalCapacity(self.allocator, parsed_calls.len);
@@ -1226,6 +1354,7 @@ pub const Agent = struct {
                 // The LLM will see the steering messages and respond accordingly
             }
 
+            try self.transitionTurnState(.thinking, "tool_results_ready");
             self.trimHistory();
 
             // Free provider response fields now that all borrows are consumed.
@@ -1250,6 +1379,7 @@ pub const Agent = struct {
         // Build messages for the summary call
         const summary_messages = self.buildMessageSlice() catch {
             const fallback = try std.fmt.allocPrint(self.allocator, "[Tool iteration limit: {d}/{d}] Could not produce a summary. Try /new and repeat your request.", .{ self.max_tool_iterations, self.max_tool_iterations });
+            self.transitionTurnState(.waiting_for_user, "tool_iteration_limit_fallback") catch {};
             const complete_event = ObserverEvent{ .turn_complete = {} };
             self.observer.recordEvent(&complete_event);
             return fallback;
@@ -1271,6 +1401,7 @@ pub const Agent = struct {
             self.temperature,
         ) catch {
             const fallback = try std.fmt.allocPrint(self.allocator, "[Tool iteration limit: {d}/{d}] Could not produce a summary. Try /new and repeat your request.", .{ self.max_tool_iterations, self.max_tool_iterations });
+            self.transitionTurnState(.waiting_for_user, "tool_iteration_limit_fallback") catch {};
             const complete_event = ObserverEvent{ .turn_complete = {} };
             self.observer.recordEvent(&complete_event);
             return fallback;
@@ -1288,7 +1419,7 @@ pub const Agent = struct {
         });
 
         // Compact/trim history so the next turn doesn't start with bloated context
-        self.last_turn_compacted = self.autoCompactHistory() catch false;
+        self.last_turn_compacted = self.autoCompactTurnHistory() catch false;
         self.trimHistory();
 
         const complete_event = ObserverEvent{ .turn_complete = {} };
@@ -1326,9 +1457,11 @@ pub const Agent = struct {
 
             // RECURSIVELY call turn() again to process follow-up messages
             // This creates the outer loop effect for follow-up processing
+            try self.transitionTurnState(.waiting_for_user, "follow_up_messages_pending");
             return self.turn(user_message);
         }
 
+        try self.transitionTurnState(.waiting_for_user, "turn_summary_ready");
         return prefixed;
     }
 
@@ -1361,10 +1494,12 @@ pub const Agent = struct {
             if (sandbox.isActive()) {
                 // For file operations, check the path
                 if (std.mem.eql(u8, call.name, "read") or
-                    std.mem.eql(u8, call.name, "read_file")) {
+                    std.mem.eql(u8, call.name, "read_file"))
+                {
                     // Could check the path from arguments
                 } else if (std.mem.eql(u8, call.name, "write") or
-                    std.mem.eql(u8, call.name, "write_file")) {
+                    std.mem.eql(u8, call.name, "write_file"))
+                {
                     // Could check the path from arguments
                 }
                 // More granular checks would require parsing the arguments
@@ -1481,6 +1616,9 @@ pub const Agent = struct {
         }
         self.history.items.len = 0;
         self.has_system_prompt = false;
+        if (self.turn_state_machine) |*machine| {
+            machine.reset();
+        }
     }
 
     /// Get total tokens used.
@@ -2212,6 +2350,247 @@ fn makeTestAgent(allocator: std.mem.Allocator) !Agent {
             .max_errors_before_ask = 5,
         }),
     };
+}
+
+const ScriptedProviderStep = union(enum) {
+    text: []const u8,
+    tool_call: struct {
+        id: []const u8,
+        name: []const u8,
+        arguments_json: []const u8,
+        content: []const u8 = "",
+    },
+    fail: anyerror,
+};
+
+const ScriptedProvider = struct {
+    steps: []const ScriptedProviderStep,
+    index: usize = 0,
+    native_tools: bool = false,
+
+    fn provider(self: *ScriptedProvider) Provider {
+        return .{
+            .ptr = self,
+            .vtable = &vtable,
+        };
+    }
+
+    fn chatWithSystem(_: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, message: []const u8, _: []const u8, _: f64) ![]const u8 {
+        return allocator.dupe(u8, message);
+    }
+
+    fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64) !ChatResponse {
+        const self: *ScriptedProvider = @ptrCast(@alignCast(ptr));
+        if (self.index >= self.steps.len) return error.NoMoreScriptedProviderSteps;
+
+        const step = self.steps[self.index];
+        self.index += 1;
+
+        return switch (step) {
+            .text => |content| .{
+                .content = try allocator.dupe(u8, content),
+                .tool_calls = &.{},
+                .usage = .{ .total_tokens = @intCast((content.len + 3) / 4) },
+                .model = try allocator.dupe(u8, "scripted-model"),
+            },
+            .tool_call => |call| blk: {
+                const tool_calls = try allocator.alloc(providers.ToolCall, 1);
+                errdefer allocator.free(tool_calls);
+
+                tool_calls[0].id = try allocator.dupe(u8, call.id);
+                errdefer allocator.free(tool_calls[0].id);
+
+                tool_calls[0].name = try allocator.dupe(u8, call.name);
+                errdefer allocator.free(tool_calls[0].name);
+
+                tool_calls[0].arguments = try allocator.dupe(u8, call.arguments_json);
+                errdefer allocator.free(tool_calls[0].arguments);
+
+                break :blk .{
+                    .content = if (call.content.len > 0) try allocator.dupe(u8, call.content) else null,
+                    .tool_calls = tool_calls,
+                    .usage = .{ .total_tokens = 1 },
+                    .model = try allocator.dupe(u8, "scripted-model"),
+                };
+            },
+            .fail => |err| err,
+        };
+    }
+
+    fn supportsNativeTools(ptr: *anyopaque) bool {
+        const self: *ScriptedProvider = @ptrCast(@alignCast(ptr));
+        return self.native_tools;
+    }
+
+    fn getName(_: *anyopaque) []const u8 {
+        return "scripted";
+    }
+
+    fn deinit(_: *anyopaque) void {}
+
+    const vtable = Provider.VTable{
+        .chatWithSystem = chatWithSystem,
+        .chat = chat,
+        .supportsNativeTools = supportsNativeTools,
+        .getName = getName,
+        .deinit = deinit,
+    };
+};
+
+const StaticEchoTool = struct {
+    calls: usize = 0,
+
+    fn tool(self: *StaticEchoTool) Tool {
+        return .{
+            .ptr = self,
+            .vtable = &vtable,
+        };
+    }
+
+    fn execute(ptr: *anyopaque, _: std.mem.Allocator, args: tools_mod.JsonObjectMap) !tools_mod.ToolResult {
+        const self: *StaticEchoTool = @ptrCast(@alignCast(ptr));
+        self.calls += 1;
+
+        const value = tools_mod.getString(args, "value") orelse return tools_mod.ToolResult.fail("missing value");
+        if (!std.mem.eql(u8, value, "42")) {
+            return tools_mod.ToolResult.fail("unexpected value");
+        }
+        return tools_mod.ToolResult.ok("tool-result");
+    }
+
+    fn name(_: *anyopaque) []const u8 {
+        return "echo";
+    }
+
+    fn description(_: *anyopaque) []const u8 {
+        return "Test echo tool";
+    }
+
+    fn parametersJson(_: *anyopaque) []const u8 {
+        return "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}},\"required\":[\"value\"]}";
+    }
+
+    fn deinit(_: *anyopaque, _: std.mem.Allocator) void {}
+
+    const vtable = Tool.VTable{
+        .execute = execute,
+        .name = name,
+        .description = description,
+        .parameters_json = parametersJson,
+        .deinit = deinit,
+    };
+};
+
+fn makeTurnTestAgent(allocator: std.mem.Allocator, provider_i: Provider, tools: []const Tool) !Agent {
+    var noop = observability.NoopObserver{};
+    const specs = try allocator.alloc(ToolSpec, tools.len);
+    errdefer allocator.free(specs);
+
+    for (tools, 0..) |tool_item, i| {
+        specs[i] = .{
+            .name = tool_item.name(),
+            .description = tool_item.description(),
+            .parameters_json = tool_item.parametersJson(),
+        };
+    }
+
+    return Agent{
+        .allocator = allocator,
+        .provider = provider_i,
+        .tools = tools,
+        .tool_specs = specs,
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.0,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 4,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .event_emitter = EventEmitter.init(allocator),
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+        .turn_state_machine = try state_machine.AgentStateMachine.init(allocator),
+        .error_recovery = error_recovery.ErrorRecovery.init(allocator, .{
+            .max_retries = 0,
+            .retry_delay_ms = 1,
+            .exponential_backoff = false,
+            .max_retry_delay_ms = 1,
+            .fallback_enabled = true,
+            .max_errors_before_ask = 5,
+        }),
+    };
+}
+
+test "Agent turn wires state machine through tool and compaction paths" {
+    const allocator = std.testing.allocator;
+
+    var provider_impl = ScriptedProvider{
+        .steps = &.{
+            .{ .tool_call = .{
+                .id = "call-1",
+                .name = "echo",
+                .arguments_json = "{\"value\":\"42\"}",
+            } },
+            .{ .text = "Final answer" },
+            .{ .text = "- compacted context" },
+        },
+        .native_tools = true,
+    };
+    var tool_impl = StaticEchoTool{};
+    const tools = [_]Tool{tool_impl.tool()};
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), tools[0..]);
+    defer agent.deinit();
+
+    agent.max_history_messages = 1;
+    agent.compaction_keep_recent = 1;
+
+    try agent.history.append(allocator, .{
+        .role = .user,
+        .content = try allocator.dupe(u8, "older context"),
+    });
+
+    const response = try agent.turn("current request");
+    defer allocator.free(response);
+
+    try std.testing.expectEqualStrings("Final answer", response);
+    try std.testing.expectEqual(@as(usize, 1), tool_impl.calls);
+    try std.testing.expect(agent.turn_state_machine != null);
+
+    const machine = &agent.turn_state_machine.?;
+    try std.testing.expectEqual(state_machine.AgentState.waiting_for_user, machine.getState());
+
+    var saw_tool_execution = false;
+    var saw_compacting = false;
+    for (machine.getHistory()) |entry| {
+        if (entry.state == .tool_executing) saw_tool_execution = true;
+        if (entry.state == .compacting) saw_compacting = true;
+    }
+
+    try std.testing.expect(saw_tool_execution);
+    try std.testing.expect(saw_compacting);
+}
+
+test "Agent turn records provider failures in state machine" {
+    const allocator = std.testing.allocator;
+
+    var provider_impl = ScriptedProvider{
+        .steps = &.{
+            .{ .fail = error.ScriptedProviderFailure },
+        },
+    };
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), &.{});
+    defer agent.deinit();
+
+    try std.testing.expectError(error.ScriptedProviderFailure, agent.turn("hello"));
+    try std.testing.expect(agent.turn_state_machine != null);
+
+    const machine = &agent.turn_state_machine.?;
+    try std.testing.expectEqual(state_machine.AgentState.error_state, machine.getState());
+    try std.testing.expectEqual(@as(u32, 1), machine.getErrorCount());
 }
 
 test "slash /new clears history" {

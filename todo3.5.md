@@ -3,6 +3,11 @@
 **分析日期**: 2026-03-13
 **项目版本**: 基于 feature-claw 分支
 
+## 实现状态
+
+- [x] [P1] Wire AgentStateMachine into Agent.turn (task-1773377095-b4a3)
+- [ ] [P2] Use token guard modules in compaction path (task-1773377095-da06)
+
 ---
 
 ## 一、项目架构概览
