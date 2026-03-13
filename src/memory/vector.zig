@@ -61,6 +61,313 @@ pub fn bytesToVec(allocator: std.mem.Allocator, bytes: []const u8) ![]f32 {
     return result;
 }
 
+// ── Vector index ──────────────────────────────────────────────────
+
+pub const VectorIndexConfig = struct {
+    /// Number of sign-hash bits to use when bucketing normalized vectors.
+    /// Clamped to the embedding dimensionality and 64 bits.
+    hash_bits: u8 = 12,
+
+    /// Probe one-bit neighboring buckets after the primary bucket lookup.
+    probe_neighbors: bool = true,
+
+    /// Soft cap on scored candidates before sorting. `0` means unbounded.
+    max_candidates: usize = 128,
+
+    /// If bucket probes produce fewer than this many candidates, fall back to
+    /// scoring the full index to avoid empty or low-recall responses.
+    fallback_full_scan_threshold: usize = 16,
+};
+
+pub const VectorIndex = struct {
+    allocator: std.mem.Allocator,
+    dimensions: usize,
+    config: VectorIndexConfig,
+    entries: std.ArrayListUnmanaged(Entry) = .empty,
+    slot_by_id: std.StringHashMap(usize),
+    buckets: std.AutoHashMap(u64, Bucket),
+
+    const Self = @This();
+    const Bucket = std.ArrayListUnmanaged(usize);
+
+    const Entry = struct {
+        id: []u8,
+        vector: []f32,
+        signature: u64,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, dimensions: usize, config: VectorIndexConfig) Self {
+        return .{
+            .allocator = allocator,
+            .dimensions = dimensions,
+            .config = config,
+            .slot_by_id = std.StringHashMap(usize).init(allocator),
+            .buckets = std.AutoHashMap(u64, Bucket).init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *Self) void {
+        for (self.entries.items) |entry| {
+            self.allocator.free(entry.id);
+            self.allocator.free(entry.vector);
+        }
+        self.entries.deinit(self.allocator);
+        self.slot_by_id.deinit();
+
+        var iter = self.buckets.iterator();
+        while (iter.next()) |bucket_entry| {
+            bucket_entry.value_ptr.deinit(self.allocator);
+        }
+        self.buckets.deinit();
+    }
+
+    pub fn count(self: *const Self) usize {
+        return self.entries.items.len;
+    }
+
+    /// Insert or replace an embedding vector by stable id.
+    pub fn upsert(self: *Self, id: []const u8, vector: []const f32) !void {
+        if (vector.len != self.dimensions) return error.DimensionMismatch;
+
+        const normalized = try normalizeVector(self.allocator, vector);
+        errdefer self.allocator.free(normalized);
+
+        const signature = vectorSignature(normalized, effectiveHashBits(self));
+
+        if (self.slot_by_id.get(id)) |slot| {
+            var entry = &self.entries.items[slot];
+            if (entry.signature != signature) {
+                try self.appendSlotToBucket(signature, slot);
+                self.removeSlotFromBucket(entry.signature, slot);
+                entry.signature = signature;
+            }
+
+            self.allocator.free(entry.vector);
+            entry.vector = normalized;
+            return;
+        }
+
+        const owned_id = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(owned_id);
+
+        const slot = self.entries.items.len;
+        try self.entries.append(self.allocator, .{
+            .id = owned_id,
+            .vector = normalized,
+            .signature = signature,
+        });
+        errdefer self.entries.items.len -= 1;
+
+        try self.slot_by_id.put(owned_id, slot);
+        errdefer _ = self.slot_by_id.remove(owned_id);
+
+        try self.appendSlotToBucket(signature, slot);
+    }
+
+    pub fn remove(self: *Self, id: []const u8) bool {
+        const slot = self.slot_by_id.get(id) orelse return false;
+
+        const removed = self.entries.items[slot];
+        _ = self.slot_by_id.remove(id);
+        self.removeSlotFromBucket(removed.signature, slot);
+
+        const last_index = self.entries.items.len - 1;
+        if (slot != last_index) {
+            const moved = self.entries.items[last_index];
+            self.entries.items[slot] = moved;
+            self.slot_by_id.getPtr(moved.id).?.* = slot;
+            self.replaceSlotInBucket(moved.signature, last_index, slot);
+        }
+        self.entries.items.len -= 1;
+
+        self.allocator.free(removed.id);
+        self.allocator.free(removed.vector);
+        return true;
+    }
+
+    /// Search for nearest neighbors. The returned slice is caller-owned, while
+    /// each `IdScore.id` borrows storage owned by the index.
+    pub fn search(self: *const Self, allocator: std.mem.Allocator, query: []const f32, limit: usize) ![]IdScore {
+        if (query.len != self.dimensions) return error.DimensionMismatch;
+        if (limit == 0 or self.entries.items.len == 0) {
+            return allocator.alloc(IdScore, 0);
+        }
+
+        const normalized_query = try normalizeVector(allocator, query);
+        defer allocator.free(normalized_query);
+
+        const signature = vectorSignature(normalized_query, effectiveHashBits(self));
+        const candidate_budget = searchCandidateBudget(self, limit);
+
+        var candidates: std.ArrayListUnmanaged(usize) = .empty;
+        defer candidates.deinit(allocator);
+
+        var seen = std.AutoHashMap(usize, void).init(allocator);
+        defer seen.deinit();
+
+        try self.collectBucketCandidates(allocator, &candidates, &seen, signature, candidate_budget);
+
+        if (self.config.probe_neighbors) {
+            const used_bits = effectiveHashBits(self);
+            var bit_index: u8 = 0;
+            while (bit_index < used_bits and candidates.items.len < candidate_budget) : (bit_index += 1) {
+                const neighbor = signature ^ (@as(u64, 1) << @intCast(bit_index));
+                try self.collectBucketCandidates(allocator, &candidates, &seen, neighbor, candidate_budget);
+            }
+        }
+
+        if (shouldFallbackToFullScan(self, candidates.items.len)) {
+            try self.collectAllCandidates(allocator, &candidates, &seen);
+        }
+
+        var results: std.ArrayListUnmanaged(IdScore) = .empty;
+        defer results.deinit(allocator);
+
+        for (candidates.items) |slot| {
+            const entry = self.entries.items[slot];
+            try results.append(allocator, .{
+                .id = entry.id,
+                .score = normalizedDot(normalized_query, entry.vector),
+            });
+        }
+
+        std.mem.sortUnstable(IdScore, results.items, {}, struct {
+            fn lessThan(_: void, lhs: IdScore, rhs: IdScore) bool {
+                return lhs.score > rhs.score;
+            }
+        }.lessThan);
+
+        const actual_limit = @min(limit, results.items.len);
+        return allocator.dupe(IdScore, results.items[0..actual_limit]);
+    }
+
+    fn appendSlotToBucket(self: *Self, signature: u64, slot: usize) !void {
+        const gop = try self.buckets.getOrPut(signature);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .empty;
+        }
+        try gop.value_ptr.append(self.allocator, slot);
+    }
+
+    fn removeSlotFromBucket(self: *Self, signature: u64, slot: usize) void {
+        const bucket = self.buckets.getPtr(signature) orelse return;
+        for (bucket.items, 0..) |bucket_slot, index| {
+            if (bucket_slot == slot) {
+                bucket.items[index] = bucket.items[bucket.items.len - 1];
+                bucket.items.len -= 1;
+                if (bucket.items.len == 0) {
+                    bucket.deinit(self.allocator);
+                    _ = self.buckets.remove(signature);
+                }
+                return;
+            }
+        }
+    }
+
+    fn replaceSlotInBucket(self: *Self, signature: u64, old_slot: usize, new_slot: usize) void {
+        const bucket = self.buckets.getPtr(signature) orelse return;
+        for (bucket.items) |*bucket_slot| {
+            if (bucket_slot.* == old_slot) {
+                bucket_slot.* = new_slot;
+                return;
+            }
+        }
+    }
+
+    fn collectBucketCandidates(
+        self: *const Self,
+        allocator: std.mem.Allocator,
+        candidates: *std.ArrayListUnmanaged(usize),
+        seen: *std.AutoHashMap(usize, void),
+        signature: u64,
+        candidate_budget: usize,
+    ) !void {
+        const bucket = self.buckets.get(signature) orelse return;
+        for (bucket.items) |slot| {
+            if (candidates.items.len >= candidate_budget) break;
+            const gop = try seen.getOrPut(slot);
+            if (gop.found_existing) continue;
+            try candidates.append(allocator, slot);
+        }
+    }
+
+    fn collectAllCandidates(
+        self: *const Self,
+        allocator: std.mem.Allocator,
+        candidates: *std.ArrayListUnmanaged(usize),
+        seen: *std.AutoHashMap(usize, void),
+    ) !void {
+        for (0..self.entries.items.len) |slot| {
+            const gop = try seen.getOrPut(slot);
+            if (gop.found_existing) continue;
+            try candidates.append(allocator, slot);
+        }
+    }
+};
+
+fn normalizeVector(allocator: std.mem.Allocator, vector: []const f32) ![]f32 {
+    const normalized = try allocator.alloc(f32, vector.len);
+    if (vector.len == 0) return normalized;
+
+    var norm_sq: f64 = 0.0;
+    for (vector) |value| {
+        const widened: f64 = @floatCast(value);
+        norm_sq += widened * widened;
+    }
+
+    const norm = @sqrt(norm_sq);
+    if (!std.math.isFinite(norm) or norm < std.math.floatEps(f64)) {
+        @memset(normalized, 0.0);
+        return normalized;
+    }
+
+    for (vector, 0..) |value, index| {
+        normalized[index] = @floatCast(@as(f64, @floatCast(value)) / norm);
+    }
+    return normalized;
+}
+
+fn normalizedDot(a: []const f32, b: []const f32) f32 {
+    if (a.len != b.len or a.len == 0) return 0.0;
+
+    var dot: f64 = 0.0;
+    for (a, b) |lhs, rhs| {
+        dot += @as(f64, @floatCast(lhs)) * @as(f64, @floatCast(rhs));
+    }
+
+    if (!std.math.isFinite(dot)) return 0.0;
+    return @floatCast(@max(0.0, @min(1.0, dot)));
+}
+
+fn effectiveHashBits(index: *const VectorIndex) u8 {
+    const max_bits = @min(index.dimensions, 64);
+    return @intCast(@min(@as(usize, index.config.hash_bits), max_bits));
+}
+
+fn vectorSignature(vector: []const f32, used_bits: u8) u64 {
+    if (vector.len == 0 or used_bits == 0) return 0;
+
+    var signature: u64 = 0;
+    const used_bits_usize: usize = used_bits;
+    for (0..used_bits_usize) |bit_index| {
+        const dimension_index = @min(vector.len - 1, (bit_index * vector.len) / used_bits_usize);
+        if (vector[dimension_index] >= 0.0) {
+            signature |= (@as(u64, 1) << @intCast(bit_index));
+        }
+    }
+    return signature;
+}
+
+fn searchCandidateBudget(index: *const VectorIndex, limit: usize) usize {
+    if (index.config.max_candidates == 0) return index.entries.items.len;
+    return @max(limit, index.config.max_candidates);
+}
+
+fn shouldFallbackToFullScan(index: *const VectorIndex, candidate_count: usize) bool {
+    const threshold = index.config.fallback_full_scan_threshold;
+    return threshold > 0 and candidate_count < threshold and candidate_count < index.entries.items.len;
+}
+
 // ── Scored result ─────────────────────────────────────────────────
 
 pub const ScoredResult = struct {
@@ -350,4 +657,89 @@ test "hybrid merge zero weights" {
     for (merged) |r| {
         try std.testing.expect(@abs(r.final_score) < std.math.floatEps(f32));
     }
+}
+
+test "vector index search ranks nearest normalized neighbor" {
+    var index = VectorIndex.init(std.testing.allocator, 3, .{});
+    defer index.deinit();
+
+    try index.upsert("alpha", &.{ 1.0, 0.0, 0.0 });
+    try index.upsert("beta", &.{ 0.0, 1.0, 0.0 });
+    try index.upsert("gamma", &.{ 0.8, 0.2, 0.0 });
+
+    const results = try index.search(std.testing.allocator, &.{ 0.9, 0.1, 0.0 }, 2);
+    defer std.testing.allocator.free(results);
+
+    try std.testing.expectEqual(@as(usize, 2), results.len);
+    try std.testing.expectEqualStrings("alpha", results[0].id);
+    try std.testing.expect(results[0].score >= results[1].score);
+}
+
+test "vector index upsert updates bucket membership without growing count" {
+    var index = VectorIndex.init(std.testing.allocator, 2, .{
+        .hash_bits = 2,
+        .fallback_full_scan_threshold = 0,
+    });
+    defer index.deinit();
+
+    try index.upsert("doc", &.{ 1.0, 0.0 });
+    try std.testing.expectEqual(@as(usize, 1), index.count());
+
+    try index.upsert("doc", &.{ -1.0, 0.0 });
+    try std.testing.expectEqual(@as(usize, 1), index.count());
+
+    const results = try index.search(std.testing.allocator, &.{ -1.0, 0.0 }, 1);
+    defer std.testing.allocator.free(results);
+
+    try std.testing.expectEqual(@as(usize, 1), results.len);
+    try std.testing.expectEqualStrings("doc", results[0].id);
+    try std.testing.expect(results[0].score > 0.99);
+}
+
+test "vector index remove compacts moved entries" {
+    var index = VectorIndex.init(std.testing.allocator, 2, .{
+        .hash_bits = 2,
+        .fallback_full_scan_threshold = 0,
+    });
+    defer index.deinit();
+
+    try index.upsert("alpha", &.{ 1.0, 0.0 });
+    try index.upsert("beta", &.{ 0.0, 1.0 });
+    try index.upsert("gamma", &.{ -1.0, 0.0 });
+
+    try std.testing.expect(index.remove("beta"));
+    try std.testing.expectEqual(@as(usize, 2), index.count());
+    try std.testing.expect(!index.remove("beta"));
+
+    const results = try index.search(std.testing.allocator, &.{ -1.0, 0.0 }, 2);
+    defer std.testing.allocator.free(results);
+
+    try std.testing.expectEqual(@as(usize, 2), results.len);
+    try std.testing.expectEqualStrings("gamma", results[0].id);
+}
+
+test "vector index falls back to full scan when bucket is sparse" {
+    var index = VectorIndex.init(std.testing.allocator, 2, .{
+        .hash_bits = 2,
+        .probe_neighbors = false,
+        .fallback_full_scan_threshold = 2,
+    });
+    defer index.deinit();
+
+    try index.upsert("alpha", &.{ 1.0, -0.1 });
+    try index.upsert("beta", &.{ -0.1, 1.0 });
+
+    const results = try index.search(std.testing.allocator, &.{ -1.0, 0.0 }, 1);
+    defer std.testing.allocator.free(results);
+
+    try std.testing.expectEqual(@as(usize, 1), results.len);
+    try std.testing.expectEqualStrings("beta", results[0].id);
+}
+
+test "vector index rejects mismatched dimensions" {
+    var index = VectorIndex.init(std.testing.allocator, 3, .{});
+    defer index.deinit();
+
+    try std.testing.expectError(error.DimensionMismatch, index.upsert("bad", &.{ 1.0, 2.0 }));
+    try std.testing.expectError(error.DimensionMismatch, index.search(std.testing.allocator, &.{ 1.0, 2.0 }, 1));
 }
