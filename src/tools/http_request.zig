@@ -10,6 +10,7 @@ const net_security = @import("../root.zig").net_security;
 /// domain allowlisting, SSRF protection, and header redaction.
 pub const HttpRequestTool = struct {
     allowed_domains: []const []const u8 = &.{}, // empty = allow all
+    const max_redirects: u8 = 3;
 
     pub const tool_name = "http_request";
     pub const tool_description = "Make HTTP requests to external APIs. Supports GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS methods. " ++
@@ -33,35 +34,15 @@ pub const HttpRequestTool = struct {
 
         const method_str = root.getString(args, "method") orelse "GET";
 
-        // Validate URL scheme
-        if (!std.mem.startsWith(u8, url, "http://") and !std.mem.startsWith(u8, url, "https://")) {
-            return ToolResult.fail("Only http:// and https:// URLs are allowed");
-        }
-
-        // Block localhost/private IPs (SSRF protection)
-        const host = net_security.extractHost(url) orelse
-            return ToolResult.fail("Invalid URL: cannot extract host");
-
-        if (net_security.isLocalHost(host)) {
-            return ToolResult.fail("Blocked local/private host");
-        }
-
-        // Check domain allowlist
-        if (self.allowed_domains.len > 0) {
-            if (!net_security.hostMatchesAllowlist(host, self.allowed_domains)) {
-                return ToolResult.fail("Host is not in http_request.allowed_domains");
-            }
-        }
+        validateRequestUrl(url, self.allowed_domains) catch |err| {
+            return toolResultForUrlValidationError(err, false);
+        };
 
         // Validate method
         const method = validateMethod(method_str) orelse {
             const msg = try std.fmt.allocPrint(allocator, "Unsupported HTTP method: {s}", .{method_str});
             return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
         };
-
-        // Build URI
-        const uri = std.Uri.parse(url) catch
-            return ToolResult.fail("Invalid URL format");
 
         // Parse custom headers from ObjectMap
         const headers_val = root.getValue(args, "headers");
@@ -102,80 +83,137 @@ pub const HttpRequestTool = struct {
         defer client.deinit();
 
         const body: ?[]const u8 = root.getString(args, "body");
+        var current_method = method;
+        var current_body = body;
+        var include_sensitive_headers = true;
+        var redirects_followed: u8 = 0;
+        var current_url = try allocator.dupe(u8, url);
+        defer allocator.free(current_url);
 
-        // Build extra headers
-        var extra_headers_buf: [32]std.http.Header = undefined;
-        var extra_count: usize = 0;
-        for (custom_headers) |h| {
-            if (extra_count >= extra_headers_buf.len) break;
-            extra_headers_buf[extra_count] = .{ .name = h[0], .value = h[1] };
-            extra_count += 1;
-        }
+        while (true) {
+            const uri = std.Uri.parse(current_url) catch
+                return ToolResult.fail("Invalid URL format");
 
-        var req = client.request(method, uri, .{
-            .extra_headers = extra_headers_buf[0..extra_count],
-        }) catch |err| {
-            const msg = try std.fmt.allocPrint(allocator, "HTTP request failed: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
-        };
-        defer req.deinit();
-
-        // Send body if present, otherwise send bodiless
-        if (body) |b| {
-            const body_dup = try allocator.dupe(u8, b);
-            defer allocator.free(body_dup);
-            req.sendBodyComplete(body_dup) catch |err| {
-                const msg = try std.fmt.allocPrint(allocator, "Failed to send body: {}", .{err});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
-            };
-        } else {
-            req.sendBodiless() catch |err| {
-                const msg = try std.fmt.allocPrint(allocator, "Failed to send request: {}", .{err});
-                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
-            };
-        }
-
-        // Receive response head
-        var redirect_buf: [4096]u8 = undefined;
-        var response = req.receiveHead(&redirect_buf) catch |err| {
-            const msg = try std.fmt.allocPrint(allocator, "Failed to receive response: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
-        };
-
-        const status_code = @intFromEnum(response.head.status);
-        const success = status_code >= 200 and status_code < 300;
-
-        // Read response body (limit to 1MB)
-        var transfer_buf: [8192]u8 = undefined;
-        const reader = response.reader(&transfer_buf);
-        const response_body = reader.readAlloc(allocator, 1_048_576) catch |err| {
-            const msg = try std.fmt.allocPrint(allocator, "Failed to read response body: {}", .{err});
-            return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
-        };
-        defer allocator.free(response_body);
-
-        // Build redacted headers display for custom request headers
-        const redacted = redactHeadersForDisplay(allocator, custom_headers) catch "";
-        defer if (redacted.len > 0) allocator.free(redacted);
-
-        const output = if (redacted.len > 0)
-            try std.fmt.allocPrint(
-                allocator,
-                "Status: {d}\nRequest Headers: {s}\n\nResponse Body:\n{s}",
-                .{ status_code, redacted, response_body },
-            )
-        else
-            try std.fmt.allocPrint(
-                allocator,
-                "Status: {d}\n\nResponse Body:\n{s}",
-                .{ status_code, response_body },
+            var extra_headers_buf: [32]std.http.Header = undefined;
+            var privileged_headers_buf: [32]std.http.Header = undefined;
+            const request_headers = buildRequestHeaders(
+                custom_headers,
+                include_sensitive_headers,
+                extra_headers_buf[0..],
+                privileged_headers_buf[0..],
             );
 
-        if (success) {
-            return ToolResult{ .success = true, .output = output };
-        } else {
-            const err_msg = try std.fmt.allocPrint(allocator, "HTTP {d}", .{status_code});
-            return ToolResult{ .success = false, .output = output, .error_msg = err_msg };
+            var req = client.request(current_method, uri, .{
+                .extra_headers = request_headers.extra,
+                .privileged_headers = request_headers.privileged,
+                .redirect_behavior = .unhandled,
+            }) catch |err| {
+                const msg = try std.fmt.allocPrint(allocator, "HTTP request failed: {}", .{err});
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
+            };
+            defer req.deinit();
+
+            // Send body if present, otherwise send bodiless
+            if (current_body) |b| {
+                const body_dup = try allocator.dupe(u8, b);
+                defer allocator.free(body_dup);
+                req.sendBodyComplete(body_dup) catch |err| {
+                    const msg = try std.fmt.allocPrint(allocator, "Failed to send body: {}", .{err});
+                    return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
+                };
+            } else {
+                req.sendBodiless() catch |err| {
+                    const msg = try std.fmt.allocPrint(allocator, "Failed to send request: {}", .{err});
+                    return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
+                };
+            }
+
+            // Receive response head without auto-following redirects.
+            var redirect_buf: [4096]u8 = undefined;
+            var response = req.receiveHead(&redirect_buf) catch |err| {
+                const msg = try std.fmt.allocPrint(allocator, "Failed to receive response: {}", .{err});
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
+            };
+
+            if (response.head.status.class() == .redirect) {
+                if (redirects_followed >= max_redirects) {
+                    return ToolResult.fail("Too many redirects");
+                }
+
+                const location = response.head.location orelse
+                    return ToolResult.fail("Redirect response missing Location header");
+                const location_copy = try allocator.dupe(u8, location);
+                defer allocator.free(location_copy);
+
+                var transfer_buf: [8192]u8 = undefined;
+                const redirect_reader = response.reader(&transfer_buf);
+                _ = redirect_reader.discardRemaining() catch |err| {
+                    const msg = try std.fmt.allocPrint(allocator, "Failed to read redirect response body: {}", .{err});
+                    return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
+                };
+
+                const redirect_target = resolveRedirectTarget(
+                    allocator,
+                    current_url,
+                    location_copy,
+                    self.allowed_domains,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.UnsupportedScheme => return toolResultForUrlValidationError(error.UnsupportedScheme, true),
+                    error.InvalidUrl => return toolResultForUrlValidationError(error.InvalidUrl, true),
+                    error.BlockedLocalHost => return toolResultForUrlValidationError(error.BlockedLocalHost, true),
+                    error.DisallowedHost => return toolResultForUrlValidationError(error.DisallowedHost, true),
+                    error.InvalidRedirectLocation => return toolResultForUrlValidationError(error.InvalidRedirectLocation, true),
+                    error.RedirectLocationTooLong => return toolResultForUrlValidationError(error.RedirectLocationTooLong, true),
+                };
+
+                if (redirectConvertsToGet(current_method, response.head.status)) {
+                    current_method = .GET;
+                    current_body = null;
+                }
+
+                include_sensitive_headers = include_sensitive_headers and redirect_target.forward_sensitive_headers;
+                allocator.free(current_url);
+                current_url = redirect_target.url;
+                redirects_followed += 1;
+                continue;
+            }
+
+            const status_code = @intFromEnum(response.head.status);
+            const success = status_code >= 200 and status_code < 300;
+
+            // Read response body (limit to 1MB)
+            var transfer_buf: [8192]u8 = undefined;
+            const reader = response.reader(&transfer_buf);
+            const response_body = reader.readAlloc(allocator, 1_048_576) catch |err| {
+                const msg = try std.fmt.allocPrint(allocator, "Failed to read response body: {}", .{err});
+                return ToolResult{ .success = false, .output = "", .error_msg = msg, .owned = true };
+            };
+            defer allocator.free(response_body);
+
+            // Build redacted headers display for custom request headers
+            const redacted = redactHeadersForDisplay(allocator, custom_headers) catch "";
+            defer if (redacted.len > 0) allocator.free(redacted);
+
+            const output = if (redacted.len > 0)
+                try std.fmt.allocPrint(
+                    allocator,
+                    "Status: {d}\nRequest Headers: {s}\n\nResponse Body:\n{s}",
+                    .{ status_code, redacted, response_body },
+                )
+            else
+                try std.fmt.allocPrint(
+                    allocator,
+                    "Status: {d}\n\nResponse Body:\n{s}",
+                    .{ status_code, response_body },
+                );
+
+            if (success) {
+                return ToolResult{ .success = true, .output = output, .owned = true };
+            } else {
+                const err_msg = try std.fmt.allocPrint(allocator, "HTTP {d}", .{status_code});
+                return ToolResult{ .success = false, .output = output, .owned = true, .error_msg = err_msg };
+            }
         }
     }
 };
@@ -189,6 +227,139 @@ fn validateMethod(method: []const u8) ?std.http.Method {
     if (std.ascii.eqlIgnoreCase(method, "HEAD")) return .HEAD;
     if (std.ascii.eqlIgnoreCase(method, "OPTIONS")) return .OPTIONS;
     return null;
+}
+
+const RequestHeaders = struct {
+    extra: []const std.http.Header,
+    privileged: []const std.http.Header,
+};
+
+const RedirectTarget = struct {
+    url: []u8,
+    forward_sensitive_headers: bool,
+};
+
+const UrlValidationError = error{
+    UnsupportedScheme,
+    InvalidUrl,
+    BlockedLocalHost,
+    DisallowedHost,
+    InvalidRedirectLocation,
+    RedirectLocationTooLong,
+};
+
+fn validateRequestUrl(url: []const u8, allowed_domains: []const []const u8) UrlValidationError!void {
+    if (!std.mem.startsWith(u8, url, "http://") and !std.mem.startsWith(u8, url, "https://")) {
+        return error.UnsupportedScheme;
+    }
+
+    const host = net_security.extractHost(url) orelse
+        return error.InvalidUrl;
+
+    if (net_security.isLocalHost(host)) {
+        return error.BlockedLocalHost;
+    }
+
+    if (allowed_domains.len > 0 and !net_security.hostMatchesAllowlist(host, allowed_domains)) {
+        return error.DisallowedHost;
+    }
+}
+
+fn toolResultForUrlValidationError(err: UrlValidationError, redirect: bool) ToolResult {
+    return switch (err) {
+        error.UnsupportedScheme => if (redirect)
+            ToolResult.fail("Redirect target must use http:// or https://")
+        else
+            ToolResult.fail("Only http:// and https:// URLs are allowed"),
+        error.InvalidUrl => if (redirect)
+            ToolResult.fail("Invalid redirect target URL")
+        else
+            ToolResult.fail("Invalid URL: cannot extract host"),
+        error.BlockedLocalHost => if (redirect)
+            ToolResult.fail("Redirect target blocked: local/private host")
+        else
+            ToolResult.fail("Blocked local/private host"),
+        error.DisallowedHost => if (redirect)
+            ToolResult.fail("Redirect target host is not in http_request.allowed_domains")
+        else
+            ToolResult.fail("Host is not in http_request.allowed_domains"),
+        error.InvalidRedirectLocation => ToolResult.fail("Invalid redirect target URL"),
+        error.RedirectLocationTooLong => ToolResult.fail("Redirect target URL is too long"),
+    };
+}
+
+fn buildRequestHeaders(
+    custom_headers: []const [2][]const u8,
+    include_sensitive_headers: bool,
+    extra_headers_buf: []std.http.Header,
+    privileged_headers_buf: []std.http.Header,
+) RequestHeaders {
+    var extra_count: usize = 0;
+    var privileged_count: usize = 0;
+
+    for (custom_headers) |h| {
+        const header: std.http.Header = .{ .name = h[0], .value = h[1] };
+        if (isSensitiveHeader(h[0])) {
+            if (include_sensitive_headers and privileged_count < privileged_headers_buf.len) {
+                privileged_headers_buf[privileged_count] = header;
+                privileged_count += 1;
+            }
+            continue;
+        }
+        if (extra_count < extra_headers_buf.len) {
+            extra_headers_buf[extra_count] = header;
+            extra_count += 1;
+        }
+    }
+
+    return .{
+        .extra = extra_headers_buf[0..extra_count],
+        .privileged = privileged_headers_buf[0..privileged_count],
+    };
+}
+
+fn resolveRedirectTarget(
+    allocator: std.mem.Allocator,
+    current_url: []const u8,
+    location: []const u8,
+    allowed_domains: []const []const u8,
+) (UrlValidationError || error{OutOfMemory})!RedirectTarget {
+    const current_uri = std.Uri.parse(current_url) catch return error.InvalidRedirectLocation;
+    const redirect_buf = try allocator.alloc(u8, current_url.len + location.len + 1);
+    defer allocator.free(redirect_buf);
+    @memcpy(redirect_buf[0..location.len], location);
+
+    var aux_buf = redirect_buf;
+    const next_uri = current_uri.resolveInPlace(location.len, &aux_buf) catch |err| switch (err) {
+        error.NoSpaceLeft => return error.RedirectLocationTooLong,
+        error.UnexpectedCharacter,
+        error.InvalidFormat,
+        error.InvalidPort,
+        => return error.InvalidRedirectLocation,
+    };
+
+    const next_url = try std.fmt.allocPrint(allocator, "{f}", .{next_uri.fmt(.all)});
+    errdefer allocator.free(next_url);
+    try validateRequestUrl(next_url, allowed_domains);
+
+    const current_host = net_security.extractHost(current_url) orelse
+        return error.InvalidRedirectLocation;
+    const next_host = net_security.extractHost(next_url) orelse
+        return error.InvalidRedirectLocation;
+
+    return .{
+        .url = next_url,
+        .forward_sensitive_headers = std.ascii.eqlIgnoreCase(current_uri.scheme, next_uri.scheme) and
+            std.http.Client.sameParentDomain(current_host, next_host),
+    };
+}
+
+fn redirectConvertsToGet(method: std.http.Method, status: std.http.Status) bool {
+    return switch (status) {
+        .see_other => true,
+        .moved_permanently, .found => method == .POST,
+        else => false,
+    };
 }
 
 /// Parse headers from a JSON object string: {"Key": "Value", ...}
@@ -499,6 +670,107 @@ test "validateMethod rejects empty string" {
 test "validateMethod rejects CONNECT TRACE" {
     try std.testing.expect(validateMethod("CONNECT") == null);
     try std.testing.expect(validateMethod("TRACE") == null);
+}
+
+test "validateRequestUrl rejects localhost" {
+    try std.testing.expectError(
+        error.BlockedLocalHost,
+        validateRequestUrl("http://127.0.0.1/admin", &.{}),
+    );
+}
+
+test "resolveRedirectTarget rejects localhost target" {
+    try std.testing.expectError(
+        error.BlockedLocalHost,
+        resolveRedirectTarget(
+            std.testing.allocator,
+            "https://example.com/start",
+            "http://127.0.0.1/admin",
+            &.{},
+        ),
+    );
+}
+
+test "resolveRedirectTarget rejects non allowlisted host" {
+    const domains = [_][]const u8{"example.com"};
+    try std.testing.expectError(
+        error.DisallowedHost,
+        resolveRedirectTarget(
+            std.testing.allocator,
+            "https://example.com/start",
+            "https://evil.com/elsewhere",
+            &domains,
+        ),
+    );
+}
+
+test "resolveRedirectTarget resolves relative target" {
+    const redirect = try resolveRedirectTarget(
+        std.testing.allocator,
+        "https://example.com/api/v1/items",
+        "../next?page=2",
+        &.{},
+    );
+    defer std.testing.allocator.free(redirect.url);
+
+    try std.testing.expectEqualStrings("https://example.com/api/next?page=2", redirect.url);
+    try std.testing.expect(redirect.forward_sensitive_headers);
+}
+
+test "resolveRedirectTarget drops sensitive headers across domains" {
+    const redirect = try resolveRedirectTarget(
+        std.testing.allocator,
+        "https://api.example.com/v1/items",
+        "https://other.example.net/landing",
+        &.{},
+    );
+    defer std.testing.allocator.free(redirect.url);
+
+    try std.testing.expect(!redirect.forward_sensitive_headers);
+}
+
+test "buildRequestHeaders separates sensitive headers" {
+    const custom_headers = [_][2][]const u8{
+        .{ "Content-Type", "application/json" },
+        .{ "Authorization", "Bearer test-token" },
+    };
+    var extra_headers_buf: [4]std.http.Header = undefined;
+    var privileged_headers_buf: [4]std.http.Header = undefined;
+    const request_headers = buildRequestHeaders(
+        &custom_headers,
+        true,
+        extra_headers_buf[0..],
+        privileged_headers_buf[0..],
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), request_headers.extra.len);
+    try std.testing.expectEqual(@as(usize, 1), request_headers.privileged.len);
+    try std.testing.expectEqualStrings("Content-Type", request_headers.extra[0].name);
+    try std.testing.expectEqualStrings("Authorization", request_headers.privileged[0].name);
+}
+
+test "buildRequestHeaders omits sensitive headers after cross-domain redirect" {
+    const custom_headers = [_][2][]const u8{
+        .{ "Authorization", "Bearer test-token" },
+    };
+    var extra_headers_buf: [2]std.http.Header = undefined;
+    var privileged_headers_buf: [2]std.http.Header = undefined;
+    const request_headers = buildRequestHeaders(
+        &custom_headers,
+        false,
+        extra_headers_buf[0..],
+        privileged_headers_buf[0..],
+    );
+
+    try std.testing.expectEqual(@as(usize, 0), request_headers.extra.len);
+    try std.testing.expectEqual(@as(usize, 0), request_headers.privileged.len);
+}
+
+test "redirectConvertsToGet mirrors HTTP redirect semantics" {
+    try std.testing.expect(redirectConvertsToGet(.POST, .found));
+    try std.testing.expect(redirectConvertsToGet(.PATCH, .see_other));
+    try std.testing.expect(!redirectConvertsToGet(.GET, .found));
+    try std.testing.expect(!redirectConvertsToGet(.PUT, .temporary_redirect));
 }
 
 // ── parseHeaders tests ──────────────────────────────────────

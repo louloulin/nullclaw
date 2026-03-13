@@ -607,7 +607,7 @@ nullclaw 是一个架构清晰、安全意识强的 AI 助手运行时，在以�
 
 | 问题 | 位置 | 影响 |
 |------|------|------|
-| **HTTP请求 - SSRF绕过风险** | `http_request.zig` | 重定向可能绕过SSRF检查 |
+| **HTTP请求 - SSRF绕过风险** | `http_request.zig` | ✅ 已修复：手动跟随重定向并在每一跳重新验证主机、allowlist 与敏感头转发 |
 | **Git工具 - 命令注入风险** | `git.zig` | ✅ 已修复：`checkout` 现在拒绝选项形分支名并按 Git ref 规则校验 |
 | **Shell工具 - 环境变量泄露** | `shell.zig` | 白名单外变量可能泄露 |
 | **Process Utility - 无超时** | `process_util.zig` | 可能导致僵尸进程 |
@@ -624,7 +624,7 @@ nullclaw 是一个架构清晰、安全意识强的 AI 助手运行时，在以�
 
 ### 11.3 工具系统改进建议
 
-1. **HTTP请求**: 在重定向后重新验证主机
+1. **HTTP请求**: ✅ 已完成，在重定向后重新验证主机并阻止跨域重定向继续携带敏感请求头
 2. **Git命令**: 使用参数化git命令而非字符串拼接
 3. **Shell执行**: 容器化环境隔离
 4. **进程管理**: 添加超时和信号处理
@@ -778,7 +778,7 @@ NoopBackend:     ⚠️ 允许所有操作
 | P0-002 | fork() 错误处理不完整 | agent/root.zig:459-533 | 0.5天 | ✅ 已修复 |
 | P0-003 | 沙箱后端未实际启用 | sandbox/backend.zig | 3天 | ⏳ 待处理 |
 | P0-004 | JSON 输出未转义 | audit.zig:130-170 | 0.5天 | ✅ 已修复 |
-| P0-005 | SSRF 重定向绕过 | http_request.zig | 1天 | ⏳ 待处理 |
+| P0-005 | SSRF 重定向绕过 | http_request.zig | 1天 | ✅ 已修复 |
 
 ### P1 - 短期修复 ✅ 已完成
 
@@ -814,7 +814,8 @@ Week 1:
 │   ├── macOS sandbox_init()
 │   └── 测试验证
 ├── Day 4: JSON 转义 + SSRF 修复 ✅ 已完成
-│   └── P0-004: escapeJsonString() 已实现
+│   ├── P0-004: escapeJsonString() 已实现
+│   └── P0-005: http_request 重定向逐跳校验已实现
 └── Day 5: 内存泄漏修复 + P0 清理 ✅ 已完成
     ├── P0-001: transform_context errdefer 已添加
     ├── P0-002: fork() 完整错误处理已实现
@@ -944,8 +945,12 @@ Week 11-12:
    - 文件: `src/tools/git.zig`
    - 修改: 在 `git checkout` 前增加 Git 原生 refname 校验，并显式拒绝 `--orphan`、`-b` 这类选项形分支名，避免把恶意输入当作 checkout 选项传递给子进程
 
+10. **P0-005: SSRF 重定向绕过** ✅
+   - 文件: `src/tools/http_request.zig`
+   - 修改: 关闭 `std.http.Client` 的自动重定向，改为手动逐跳解析 `Location` 并重新校验 scheme、host 和 allowlist；跨域重定向时不再继续发送敏感请求头
+
 #### 测试结果：
-- 3218/3224 测试通过
+- 3226/3232 测试通过
 - 6 个测试跳过
 - 0 失败
 - 实机验证: `nullclaw gateway` 输出 10 位配对码，`POST /pair` 对错误配对码返回 `401`，正确配对码返回 `200`，重复配对返回 `409`
