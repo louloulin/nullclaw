@@ -86,6 +86,18 @@ pub const GitTool = struct {
         return msg[0..i];
     }
 
+    /// Validate a checkout branch name using Git's own refname rules.
+    fn isValidCheckoutBranch(self: *GitTool, allocator: std.mem.Allocator, git_cwd: []const u8, branch: []const u8) !bool {
+        if (branch.len == 0) return false;
+        if (branch[0] == '-') return false;
+
+        const result = try self.runGit(allocator, git_cwd, &.{ "check-ref-format", "--branch", branch });
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+
+        return result.success;
+    }
+
     /// Returns true for operations that modify the repository.
     fn requiresWriteAccess(operation: []const u8) bool {
         const write_ops = std.StaticStringMap(void).initComptime(.{
@@ -279,6 +291,14 @@ pub const GitTool = struct {
             std.mem.indexOf(u8, branch, "$(") != null)
         {
             return ToolResult.fail("Branch name contains invalid characters");
+        }
+
+        const branch_is_valid = self.isValidCheckoutBranch(allocator, git_cwd, branch) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => false,
+        };
+        if (!branch_is_valid) {
+            return ToolResult.fail("Invalid branch name");
         }
 
         const result = try self.runGit(allocator, git_cwd, &.{ "checkout", branch });
@@ -502,6 +522,18 @@ test "truncateCommitMessage exact boundary" {
     try std.testing.expectEqualStrings("hello", GitTool.truncateCommitMessage(msg, 100));
 }
 
+test "isValidCheckoutBranch accepts safe refname" {
+    var gt = GitTool{ .workspace_dir = "." };
+    try std.testing.expect(try gt.isValidCheckoutBranch(std.testing.allocator, ".", "feature/test-branch"));
+}
+
+test "isValidCheckoutBranch rejects option-shaped refname" {
+    var gt = GitTool{ .workspace_dir = "." };
+    try std.testing.expect(!(try gt.isValidCheckoutBranch(std.testing.allocator, ".", "--orphan")));
+    try std.testing.expect(!(try gt.isValidCheckoutBranch(std.testing.allocator, ".", "-b")));
+    try std.testing.expect(!(try gt.isValidCheckoutBranch(std.testing.allocator, ".", "feature..oops")));
+}
+
 // ── requiresWriteAccess tests ───────────────────────────────────────
 
 test "requiresWriteAccess returns true for commit" {
@@ -548,4 +580,14 @@ test "git execute blocks unsafe args in paths" {
     const result = try t.execute(std.testing.allocator, parsed.value.object);
     try std.testing.expect(!result.success);
     try std.testing.expect(std.mem.indexOf(u8, result.error_msg.?, "Unsafe") != null);
+}
+
+test "git execute rejects option-shaped checkout branch" {
+    var gt = GitTool{ .workspace_dir = "." };
+    const t = gt.tool();
+    const parsed = try root.parseTestArgs("{\"operation\": \"checkout\", \"branch\": \"--orphan\"}");
+    defer parsed.deinit();
+    const result = try t.execute(std.testing.allocator, parsed.value.object);
+    try std.testing.expect(!result.success);
+    try std.testing.expect(std.mem.indexOf(u8, result.error_msg.?, "Invalid branch name") != null);
 }

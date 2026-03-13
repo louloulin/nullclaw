@@ -608,7 +608,7 @@ nullclaw 是一个架构清晰、安全意识强的 AI 助手运行时，在以�
 | 问题 | 位置 | 影响 |
 |------|------|------|
 | **HTTP请求 - SSRF绕过风险** | `http_request.zig` | 重定向可能绕过SSRF检查 |
-| **Git工具 - 命令注入风险** | `git.zig` | 分支名/提交消息可能包含危险字符 |
+| **Git工具 - 命令注入风险** | `git.zig` | ✅ 已修复：`checkout` 现在拒绝选项形分支名并按 Git ref 规则校验 |
 | **Shell工具 - 环境变量泄露** | `shell.zig` | 白名单外变量可能泄露 |
 | **Process Utility - 无超时** | `process_util.zig` | 可能导致僵尸进程 |
 | **Browser工具 - curl依赖** | `browser.zig` | 无超时配置 |
@@ -797,7 +797,7 @@ NoopBackend:     ⚠️ 允许所有操作
 |----|------|------|--------|------|
 | P2-001 | ToolResult 所有权复杂 | tools/root.zig | 2天 | ⏳ 待处理 |
 | P2-002 | Redis 无连接池 | memory/redis.zig | 2天 | ⏳ 待处理 |
-| P2-003 | Git 命令注入风险 | git.zig | 1天 | ⏳ 待处理 |
+| P2-003 | Git 命令注入风险 | git.zig | 1天 | ✅ 已修复 |
 | P2-004 | 配对码熵低 | pairing.zig | 0.5天 | ✅ 已修复 |
 | P2-005 | 路径前缀匹配 | backend.zig | 1天 | ⏳ 待处理 |
 
@@ -940,8 +940,12 @@ Week 11-12:
    - 文件: `src/security/pairing.zig`
    - 修改: 将一次性配对码从 6 位数字提升到 10 位数字，并同步更新网关配对文档说明
 
+9. **P2-003: Git 命令注入风险** ✅
+   - 文件: `src/tools/git.zig`
+   - 修改: 在 `git checkout` 前增加 Git 原生 refname 校验，并显式拒绝 `--orphan`、`-b` 这类选项形分支名，避免把恶意输入当作 checkout 选项传递给子进程
+
 #### 测试结果：
-- 3215/3221 测试通过
+- 3218/3224 测试通过
 - 6 个测试跳过
 - 0 失败
 - 实机验证: `nullclaw gateway` 输出 10 位配对码，`POST /pair` 对错误配对码返回 `401`，正确配对码返回 `200`，重复配对返回 `409`
