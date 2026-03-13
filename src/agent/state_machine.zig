@@ -123,7 +123,7 @@ pub const AgentStateMachine = struct {
     error_count: u32,
     total_transitions: u64,
     state_history: std.ArrayList(StateEntry),
-    /// P1-002 Fix: Maximum state history entries to prevent unbounded growth
+    /// P1-004 Fix: Maximum state history entries to prevent unbounded growth
     max_history_entries: u32 = 100,
 
     /// A single state entry for history tracking
@@ -192,7 +192,7 @@ pub const AgentStateMachine = struct {
 
     /// Transition to a new state
     /// Returns error if transition is invalid
-    /// P1-002 Fix: Added history size limit to prevent unbounded growth
+    /// P1-004 Fix: Added history size limit to prevent unbounded growth
     pub fn transition(self: *AgentStateMachine, new_state: AgentState, reason: []const u8) !void {
         const from = self.current_state;
         const to = new_state;
@@ -208,22 +208,22 @@ pub const AgentStateMachine = struct {
         self.current_state = to;
         self.total_transitions += 1;
 
-        // P1-002 Fix: Trim history if it exceeds max entries
-        if (self.state_history.items.len >= self.max_history_entries) {
-            // Remove oldest entry
-            const removed = self.state_history.orderedRemove(0);
-            self.allocator.free(removed.transition_reason);
+        if (self.max_history_entries > 0) {
+            const history_limit: usize = self.max_history_entries;
+            while (self.state_history.items.len >= history_limit) {
+                const removed = self.state_history.orderedRemove(0);
+                self.allocator.free(removed.transition_reason);
+            }
+
+            const reason_dup = try self.allocator.dupe(u8, reason);
+            errdefer self.allocator.free(reason_dup);
+
+            try self.state_history.append(self.allocator, StateEntry{
+                .state = to,
+                .timestamp = std.time.timestamp(),
+                .transition_reason = reason_dup,
+            });
         }
-
-        // Add to history
-        const reason_dup = try self.allocator.dupe(u8, reason);
-        errdefer self.allocator.free(reason_dup);
-
-        try self.state_history.append(self.allocator, StateEntry{
-            .state = to,
-            .timestamp = std.time.timestamp(),
-            .transition_reason = reason_dup,
-        });
 
         log.info("State transition: {s} -> {s} ({s})", .{ from.name(), to.name(), reason });
 
@@ -418,4 +418,33 @@ test "AgentStateMachine canExecuteTools" {
     // waiting_for_user cannot execute tools
     try machine.transition(.waiting_for_user, "test");
     try std.testing.expect(!machine.canExecuteTools());
+}
+
+test "AgentStateMachine history cap keeps newest transitions" {
+    const allocator = std.testing.allocator;
+    var machine = try AgentStateMachine.initWithMaxHistory(allocator, 2);
+    defer machine.deinit();
+
+    try machine.transition(.thinking, "first");
+    try machine.transition(.tool_executing, "second");
+    try machine.transition(.thinking, "third");
+
+    const history = machine.getHistory();
+    try std.testing.expectEqual(@as(usize, 2), history.len);
+    try std.testing.expectEqual(AgentState.tool_executing, history[0].state);
+    try std.testing.expectEqualStrings("second", history[0].transition_reason);
+    try std.testing.expectEqual(AgentState.thinking, history[1].state);
+    try std.testing.expectEqualStrings("third", history[1].transition_reason);
+}
+
+test "AgentStateMachine zero history cap disables retention" {
+    const allocator = std.testing.allocator;
+    var machine = try AgentStateMachine.initWithMaxHistory(allocator, 0);
+    defer machine.deinit();
+
+    try machine.transition(.thinking, "first");
+    try machine.transition(.tool_executing, "second");
+
+    try std.testing.expectEqual(@as(u64, 2), machine.getTransitionCount());
+    try std.testing.expectEqual(@as(usize, 0), machine.getHistory().len);
 }

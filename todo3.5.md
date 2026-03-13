@@ -7,6 +7,7 @@
 
 - [x] [P1] Wire AgentStateMachine into Agent.turn (task-1773377095-b4a3)
 - [x] [P2] Use token guard modules in compaction path (task-1773377095-da06)
+- [x] [P1] Cap AgentStateMachine state history growth (task-1773381649-09fc)
 
 ---
 
@@ -197,15 +198,18 @@ try self.recovery_history.append(self.allocator, ErrorRecoveryResult.retry(...))
 
 #### [P1-004] 状态机历史记录无限制增长
 
-**位置**: `src/agent/state_machine.zig:195-199`
+**状态**: 已完成 (2026-03-13, task-1773381649-09fc)
 
-**问题**: 每次状态转换都记录到 `state_history`，没有大小限制。
+**位置**: `src/agent/state_machine.zig`
+
+**修复**:
+- `AgentStateMachine` 现在支持显式的 `max_history_entries` 上限，并在追加前裁剪旧记录。
+- `max_history_entries = 0` 被定义为“不保留状态历史”，避免零容量配置落入删除空列表的错误路径。
+- 已补充测试，覆盖“只保留最新记录”和“零容量不保留历史”两种行为。
 
 ```zig
-try self.state_history.append(self.allocator, StateEntry{...});
+var machine = try AgentStateMachine.initWithMaxHistory(allocator, 2);
 ```
-
-**建议**: 添加最大历史记录限制。
 
 ---
 
