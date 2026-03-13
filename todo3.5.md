@@ -8,6 +8,7 @@
 - [x] [P1] Wire AgentStateMachine into Agent.turn (task-1773377095-b4a3)
 - [x] [P2] Use token guard modules in compaction path (task-1773377095-da06)
 - [x] [P1] Cap AgentStateMachine state history growth (task-1773381649-09fc)
+- [x] [P1] Add embedding cache cleanup mechanism (task-1773385837-04d3)
 
 ---
 
@@ -787,7 +788,7 @@ NoopBackend:     ⚠️ 允许所有操作
 | P1-001 | recovery_history 无限制 | error_recovery.zig | 0.5天 | ✅ 已修复 |
 | P1-002 | state_history 无限制 | state_machine.zig | 0.5天 | ✅ 已修复 |
 | P1-003 | 向量索引缺失 | memory/vector.zig | 3天 | ⏳ 待处理 |
-| P1-004 | 嵌入缓存无清理 | memory/embeddings.zig | 1天 | ⏳ 待处理 |
+| P1-004 | 嵌入缓存无清理 | memory/embeddings.zig | 1天 | ✅ 已修复 |
 | P1-005 | 进程无超时 | process_util.zig | 1天 | ✅ 已修复 |
 | P1-006 | curl 不在高风险列表 | policy.zig | 0.5天 | ✅ 已修复 |
 

@@ -309,9 +309,7 @@ pub fn contentHash(content: []const u8) [16]u8 {
     return result;
 }
 
-/// Cache an embedding vector for a content hash.
-/// Serializes the f32 slice as a JSON array and stores it in embedding_cache.
-pub fn cacheEmbedding(db: *SqliteMemory, content_hash: []const u8, embedding: []const f32) !void {
+fn writeEmbeddingCacheEntry(db: *SqliteMemory, content_hash: []const u8, embedding: []const f32) !void {
     // Serialize embedding as JSON array text
     var json_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer json_buf.deinit(db.allocator);
@@ -336,6 +334,20 @@ pub fn cacheEmbedding(db: *SqliteMemory, content_hash: []const u8, embedding: []
 
     rc = c.sqlite3_step(stmt);
     if (rc != c.SQLITE_DONE) return error.StepFailed;
+}
+
+/// Cache an embedding vector for a content hash.
+/// Serializes the f32 slice as a JSON array and stores it in embedding_cache.
+pub fn cacheEmbedding(db: *SqliteMemory, content_hash: []const u8, embedding: []const f32) !void {
+    try writeEmbeddingCacheEntry(db, content_hash, embedding);
+}
+
+/// Cache an embedding vector and immediately prune old rows to `max_entries`.
+/// Pass `0` to disable retention while still exercising the same write path.
+/// Returns the number of entries deleted during cleanup.
+pub fn cacheEmbeddingWithLimit(db: *SqliteMemory, content_hash: []const u8, embedding: []const f32, max_entries: u32) !u32 {
+    try writeEmbeddingCacheEntry(db, content_hash, embedding);
+    return pruneEmbeddingCache(db, max_entries);
 }
 
 /// Retrieve a cached embedding by content hash.
@@ -397,10 +409,11 @@ pub fn pruneEmbeddingCache(db: *SqliteMemory, max_entries: u32) !u32 {
     const total: u32 = @intCast(c.sqlite3_column_int(count_stmt, 0));
     if (total <= max_entries) return 0;
 
-    // Delete oldest entries (those with the earliest created_at) beyond max_entries
+    // Delete oldest entries first. `rowid` keeps pruning deterministic when
+    // multiple cache rows share the same second-level `created_at` timestamp.
     const delete_sql =
         "DELETE FROM embedding_cache WHERE content_hash IN (" ++
-        "SELECT content_hash FROM embedding_cache ORDER BY created_at ASC LIMIT ?1" ++
+        "SELECT content_hash FROM embedding_cache ORDER BY created_at ASC, rowid ASC LIMIT ?1" ++
         ")";
     var del_stmt: ?*c.sqlite3_stmt = null;
     rc = c.sqlite3_prepare_v2(db.db, delete_sql, -1, &del_stmt, null);
@@ -656,6 +669,46 @@ test "cacheEmbedding overwrites existing entry" {
     // Should have the second embedding (3 elements, not 2)
     try std.testing.expectEqual(@as(usize, 3), cached.?.len);
     try std.testing.expect(@abs(cached.?[0] - 3.0) < 0.001);
+}
+
+test "cacheEmbeddingWithLimit keeps newest entries" {
+    var mem = SqliteMemory.init(std.testing.allocator, ":memory:") catch return;
+    defer mem.deinit();
+
+    const hash_a = contentHash("entry_a");
+    const hash_b = contentHash("entry_b");
+    const hash_c = contentHash("entry_c");
+
+    try std.testing.expectEqual(@as(u32, 0), try cacheEmbeddingWithLimit(&mem, &hash_a, &.{1.0}, 2));
+    try std.testing.expectEqual(@as(u32, 0), try cacheEmbeddingWithLimit(&mem, &hash_b, &.{2.0}, 2));
+    try std.testing.expectEqual(@as(u32, 1), try cacheEmbeddingWithLimit(&mem, &hash_c, &.{3.0}, 2));
+
+    const cached_a = try getCachedEmbedding(&mem, &hash_a, std.testing.allocator);
+    try std.testing.expect(cached_a == null);
+
+    const cached_b = try getCachedEmbedding(&mem, &hash_b, std.testing.allocator);
+    try std.testing.expect(cached_b != null);
+    defer std.testing.allocator.free(cached_b.?);
+    try std.testing.expectEqual(@as(usize, 1), cached_b.?.len);
+    try std.testing.expect(@abs(cached_b.?[0] - 2.0) < 0.001);
+
+    const cached_c = try getCachedEmbedding(&mem, &hash_c, std.testing.allocator);
+    try std.testing.expect(cached_c != null);
+    defer std.testing.allocator.free(cached_c.?);
+    try std.testing.expectEqual(@as(usize, 1), cached_c.?.len);
+    try std.testing.expect(@abs(cached_c.?[0] - 3.0) < 0.001);
+}
+
+test "cacheEmbeddingWithLimit zero disables retention" {
+    var mem = SqliteMemory.init(std.testing.allocator, ":memory:") catch return;
+    defer mem.deinit();
+
+    const hash = contentHash("transient entry");
+    const deleted = try cacheEmbeddingWithLimit(&mem, &hash, &.{9.0}, 0);
+    try std.testing.expectEqual(@as(u32, 1), deleted);
+
+    const cached = try getCachedEmbedding(&mem, &hash, std.testing.allocator);
+    try std.testing.expect(cached == null);
 }
 
 test "pruneEmbeddingCache deletes oldest entries" {
