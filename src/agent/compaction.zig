@@ -12,6 +12,8 @@ const ChatMessage = providers.ChatMessage;
 const Agent = @import("root.zig").Agent;
 const OwnedMessage = Agent.OwnedMessage;
 const EventEmitter = @import("../observability.zig").EventEmitter;
+const context_guard = @import("context_guard.zig");
+const token_counter = @import("token_counter.zig");
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Constants
@@ -47,17 +49,74 @@ pub const CompactionConfig = struct {
     max_history_messages: u32 = 50,
 };
 
+/// Shared history pressure evaluation used by live agent code and compaction.
+pub const HistoryPressure = struct {
+    estimated_tokens: u64,
+    remaining_tokens: u64,
+    count_trigger: bool,
+    token_trigger: bool,
+    guard_action: context_guard.GuardAction,
+    can_compact: bool,
+
+    pub fn shouldCompact(self: HistoryPressure) bool {
+        return self.can_compact and (self.count_trigger or self.token_trigger or switch (self.guard_action) {
+            .force_compact => true,
+            else => false,
+        });
+    }
+
+    pub fn shouldWarn(self: HistoryPressure) bool {
+        return switch (self.guard_action) {
+            .warn, .force_compact => true,
+            else => false,
+        };
+    }
+};
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Public functions
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Estimate total tokens in conversation history using heuristic: (total_chars + 3) / 4.
+/// Estimate total tokens in conversation history using language-aware heuristics.
 pub fn tokenEstimate(history: []const OwnedMessage) u64 {
-    var total_chars: u64 = 0;
+    var total_tokens: u64 = 0;
     for (history) |*msg| {
-        total_chars += msg.content.len;
+        total_tokens += token_counter.TokenCounter.estimate(msg.content);
     }
-    return (total_chars + 3) / 4;
+    return total_tokens;
+}
+
+/// Evaluate whether history pressure should trigger warnings or compaction.
+pub fn evaluateHistoryPressure(history: []const OwnedMessage, config: CompactionConfig) HistoryPressure {
+    const has_system = history.len > 0 and history[0].role == .system;
+    const start: usize = if (has_system) 1 else 0;
+    const non_system_count = history.len - start;
+    const keep_recent = @min(config.keep_recent, @as(u32, @intCast(non_system_count)));
+    const estimated_tokens = tokenEstimate(history);
+    const count_trigger = non_system_count > config.max_history_messages;
+    const token_threshold = (config.token_limit * 3) / 4;
+    const token_trigger = config.token_limit > 0 and estimated_tokens > token_threshold;
+
+    if (config.token_limit == 0) {
+        return .{
+            .estimated_tokens = estimated_tokens,
+            .remaining_tokens = 0,
+            .count_trigger = count_trigger,
+            .token_trigger = false,
+            .guard_action = .{ .ok = {} },
+            .can_compact = non_system_count > keep_recent,
+        };
+    }
+
+    const guard = buildContextWindowGuard(config.token_limit);
+    return .{
+        .estimated_tokens = estimated_tokens,
+        .remaining_tokens = guard.remainingTokens(estimated_tokens),
+        .count_trigger = count_trigger,
+        .token_trigger = token_trigger,
+        .guard_action = guard.evaluate(estimated_tokens),
+        .can_compact = non_system_count > keep_recent,
+    };
 }
 
 /// Auto-compact history when it exceeds max_history_messages or when
@@ -75,15 +134,8 @@ pub fn autoCompactHistory(
     const has_system = history.items.len > 0 and history.items[0].role == .system;
     const start: usize = if (has_system) 1 else 0;
     const non_system_count = history.items.len - start;
-
-    // Trigger on message count exceeding threshold
-    const count_trigger = non_system_count > config.max_history_messages;
-
-    // Trigger on token estimate exceeding 75% of token limit
-    const token_threshold = (config.token_limit * 3) / 4;
-    const token_trigger = config.token_limit > 0 and tokenEstimate(history.items) > token_threshold;
-
-    if (!count_trigger and !token_trigger) return false;
+    const pressure = evaluateHistoryPressure(history.items, config);
+    if (!pressure.shouldCompact()) return false;
 
     const keep_recent = @min(config.keep_recent, @as(u32, @intCast(non_system_count)));
     const compact_count = non_system_count - keep_recent;
@@ -211,6 +263,23 @@ pub fn trimHistory(
 // ═══════════════════════════════════════════════════════════════════════════
 // Internal helpers
 // ═══════════════════════════════════════════════════════════════════════════
+
+fn buildContextWindowGuard(token_limit: u64) context_guard.ContextWindowGuard {
+    std.debug.assert(token_limit > 0);
+
+    const scaled_hard_min = @max(@as(u64, 1), token_limit / 8);
+    const scaled_warn_below = @max(@as(u64, 1), token_limit / 4);
+    const hard_min: u64 = @min(@as(u64, context_guard.CONTEXT_WINDOW_HARD_MIN_TOKENS), scaled_hard_min);
+    var warn_below: u64 = @min(@as(u64, context_guard.CONTEXT_WINDOW_WARN_BELOW_TOKENS), scaled_warn_below);
+
+    if (warn_below <= hard_min and token_limit > hard_min) {
+        warn_below = hard_min + 1;
+    } else if (warn_below > token_limit) {
+        warn_below = token_limit;
+    }
+
+    return context_guard.ContextWindowGuard.initWithThresholds(token_limit, hard_min, warn_below);
+}
 
 /// Build a compaction transcript from a slice of history messages.
 fn buildCompactionTranscript(
@@ -347,8 +416,7 @@ test "tokenEstimate with messages" {
     var agent = try makeTestAgent(allocator);
     defer agent.deinit();
 
-    // Add messages with known content lengths
-    // "hello" = 5 chars, "world" = 5 chars => total 10 chars => (10 + 3) / 4 = 3
+    // TokenCounter estimates each 5-character English word as 2 tokens.
     try agent.history.append(allocator, .{
         .role = .user,
         .content = try allocator.dupe(u8, "hello"),
@@ -358,7 +426,7 @@ test "tokenEstimate with messages" {
         .content = try allocator.dupe(u8, "world"),
     });
 
-    try std.testing.expectEqual(@as(u64, 3), tokenEstimate(agent.history.items));
+    try std.testing.expectEqual(@as(u64, 4), tokenEstimate(agent.history.items));
 }
 
 test "tokenEstimate heuristic accuracy" {
@@ -378,6 +446,49 @@ test "tokenEstimate heuristic accuracy" {
 
     // (400 + 3) / 4 = 100
     try std.testing.expectEqual(@as(u64, 100), tokenEstimate(agent.history.items));
+}
+
+test "tokenEstimate uses TokenCounter heuristics" {
+    const allocator = std.testing.allocator;
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+
+    const content = "1234567890{}[]()=+-*/1234567890";
+    try agent.history.append(allocator, .{
+        .role = .user,
+        .content = try allocator.dupe(u8, content),
+    });
+
+    try std.testing.expectEqual(token_counter.TokenCounter.estimate(content), tokenEstimate(agent.history.items));
+}
+
+test "evaluateHistoryPressure reports context guard force_compact" {
+    const allocator = std.testing.allocator;
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+
+    const content = try allocator.alloc(u8, 400);
+    defer allocator.free(content);
+    @memset(content, 'a');
+
+    try agent.history.append(allocator, .{
+        .role = .user,
+        .content = try allocator.dupe(u8, content),
+    });
+    try agent.history.append(allocator, .{
+        .role = .assistant,
+        .content = try allocator.dupe(u8, "reply"),
+    });
+
+    const pressure = evaluateHistoryPressure(agent.history.items, .{
+        .keep_recent = 1,
+        .token_limit = 104,
+        .max_history_messages = 50,
+    });
+
+    try std.testing.expect(pressure.shouldCompact());
+    try std.testing.expect(pressure.shouldWarn());
+    try std.testing.expect(pressure.guard_action == .force_compact);
 }
 
 test "autoCompactHistory no-op below count and token thresholds" {

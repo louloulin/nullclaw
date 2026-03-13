@@ -6,7 +6,7 @@
 ## 实现状态
 
 - [x] [P1] Wire AgentStateMachine into Agent.turn (task-1773377095-b4a3)
-- [ ] [P2] Use token guard modules in compaction path (task-1773377095-da06)
+- [x] [P2] Use token guard modules in compaction path (task-1773377095-da06)
 
 ---
 
@@ -58,7 +58,7 @@ src/
 
 **策略**:
 - 消息数量超过阈值时触发
-- Token 估算超过 75% token_limit 时触发
+- Token 估算现在通过 `token_counter.zig` 的语言感知启发式计算，并在 live path 中结合 `context_guard.zig` 评估上下文压力与压缩告警
 - 大历史记录 (>10条) 使用多部分压缩策略
 - 紧急压缩 (forceCompressHistory) 直接丢弃中间消息
 

@@ -34,6 +34,8 @@ pub const lifecycle = @import("lifecycle.zig");
 pub const state_machine = @import("state_machine.zig");
 pub const error_recovery = @import("error_recovery.zig");
 pub const context_strategies = @import("context_strategies.zig");
+pub const context_guard = @import("context_guard.zig");
+pub const token_counter = @import("token_counter.zig");
 const ParsedToolCall = dispatcher.ParsedToolCall;
 const ToolExecutionResult = dispatcher.ToolExecutionResult;
 
@@ -662,17 +664,30 @@ pub const Agent = struct {
         };
     }
 
-    fn shouldAutoCompactHistory(self: *const Agent) bool {
-        const has_system = self.history.items.len > 0 and self.history.items[0].role == .system;
-        const start: usize = if (has_system) 1 else 0;
-        const non_system_count = self.history.items.len - start;
-        const count_trigger = non_system_count > self.max_history_messages;
-        const token_threshold = (self.token_limit * 3) / 4;
-        const token_trigger = self.token_limit > 0 and compaction.tokenEstimate(self.history.items) > token_threshold;
-        if (!count_trigger and !token_trigger) return false;
+    fn maybeWarnCompactionPressure(pressure: compaction.HistoryPressure) void {
+        switch (pressure.guard_action) {
+            .ok => {},
+            .warn => |remaining| log.warn(
+                "context window low before auto-compaction: estimated_tokens={d} remaining_tokens={d}",
+                .{ pressure.estimated_tokens, remaining },
+            ),
+            .force_compact => log.warn(
+                "context window exhausted before auto-compaction: estimated_tokens={d} remaining_tokens={d}",
+                .{ pressure.estimated_tokens, pressure.remaining_tokens },
+            ),
+        }
+    }
 
-        const keep_recent = @min(self.compaction_keep_recent, @as(u32, @intCast(non_system_count)));
-        return non_system_count > keep_recent;
+    fn shouldAutoCompactHistory(self: *const Agent) bool {
+        const pressure = compaction.evaluateHistoryPressure(self.history.items, .{
+            .keep_recent = self.compaction_keep_recent,
+            .max_summary_chars = self.compaction_max_summary_chars,
+            .max_source_chars = self.compaction_max_source_chars,
+            .token_limit = self.token_limit,
+            .max_history_messages = self.max_history_messages,
+        });
+        maybeWarnCompactionPressure(pressure);
+        return pressure.shouldCompact();
     }
 
     fn autoCompactTurnHistory(self: *Agent) !bool {
@@ -1973,6 +1988,16 @@ test "error_recovery module reexport" {
     _ = error_recovery.ErrorRecoveryResult;
 }
 
+test "context_guard module reexport" {
+    _ = context_guard.ContextWindowGuard;
+    _ = context_guard.GuardAction;
+}
+
+test "token_counter module reexport" {
+    _ = token_counter.TokenCounter;
+    _ = token_counter.LanguageDistribution;
+}
+
 test {
     _ = dispatcher;
     _ = compaction;
@@ -1982,6 +2007,8 @@ test {
     _ = lifecycle;
     _ = state_machine;
     _ = error_recovery;
+    _ = context_guard;
+    _ = token_counter;
 }
 
 // ── Additional agent tests ──────────────────────────────────────
@@ -2591,6 +2618,37 @@ test "Agent turn records provider failures in state machine" {
     const machine = &agent.turn_state_machine.?;
     try std.testing.expectEqual(state_machine.AgentState.error_state, machine.getState());
     try std.testing.expectEqual(@as(u32, 1), machine.getErrorCount());
+}
+
+test "Agent turn auto-compacts when token pressure crosses TokenCounter threshold" {
+    const allocator = std.testing.allocator;
+
+    var provider_impl = ScriptedProvider{
+        .steps = &.{
+            .{ .text = "Done" },
+            .{ .text = "- compacted numeric context" },
+        },
+    };
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), &.{});
+    defer agent.deinit();
+
+    agent.token_limit = 10;
+    agent.compaction_keep_recent = 1;
+    agent.max_history_messages = 50;
+
+    try agent.history.append(allocator, .{
+        .role = .user,
+        .content = try allocator.dupe(u8, "12345678901234567890"),
+    });
+
+    const response = try agent.turn("go");
+    defer allocator.free(response);
+
+    try std.testing.expectEqualStrings("Done", response);
+    try std.testing.expect(agent.last_turn_compacted);
+    try std.testing.expectEqual(@as(usize, 2), agent.history.items.len);
+    try std.testing.expectEqualStrings("[Compaction summary]\n- compacted numeric context", agent.history.items[0].content);
 }
 
 test "slash /new clears history" {
