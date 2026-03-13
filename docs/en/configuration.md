@@ -311,7 +311,7 @@ HTTP gateway settings in the `gateway` section:
 
 - Gateway binds to `127.0.0.1` only (local access)
 - Public binding requires explicit opt-in
-- 6-digit pairing code for initial authentication
+- 10-digit pairing code for initial authentication
 - Bearer tokens for subsequent requests
 
 ## Channel Configuration

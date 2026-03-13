@@ -31,7 +31,7 @@ Security is enforced at every layer:
 | Layer | Implementation |
 |-------|---------------|
 | **Gateway** | Binds `127.0.0.1` by default, refuses public bind without tunnel |
-| **Pairing** | 6-digit one-time code required for API access |
+| **Pairing** | 10-digit one-time code required for API access |
 | **Filesystem** | Workspace-scoped, null byte injection blocked, symlink escape detection |
 | **Sandbox** | Auto-detects best backend: Landlock, Firejail, Bubblewrap, or Docker |
 | **Secrets** | API keys encrypted with ChaCha20-Poly1305 |

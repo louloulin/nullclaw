@@ -243,7 +243,7 @@ Multi-layer security infrastructure.
 | Layer | Implementation |
 |-------|---------------|
 | **Gateway** | 127.0.0.1 bind, tunnel requirement |
-| **Pairing** | 6-digit OTP → bearer token |
+| **Pairing** | 10-digit OTP → bearer token |
 | **Filesystem** | Workspace scoping, null byte blocking |
 | **Sandbox** | Landlock, Firejail, Bubblewrap, Docker |
 | **Secrets** | ChaCha20-Poly1305 encryption |
@@ -275,7 +275,7 @@ HTTP server for webhook integration and remote access.
 **Security:**
 - Binds 127.0.0.1 by default
 - Requires active tunnel for public access
-- 6-digit pairing code for initial auth
+- 10-digit pairing code for initial auth
 - Bearer token for subsequent requests
 
 ### 8. Runtime (src/runtime.zig)

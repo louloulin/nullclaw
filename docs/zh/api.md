@@ -115,7 +115,7 @@ GET /ready
 ```http
 POST /pair
 Headers:
-  X-Pairing-Code: <6位数字码>
+  X-Pairing-Code: <10位数字码>
 ```
 
 使用网关启动时显示的配对码认证新客户端。

@@ -115,7 +115,7 @@ Returns detailed readiness status with component health checks.
 ```http
 POST /pair
 Headers:
-  X-Pairing-Code: <6-digit-code>
+  X-Pairing-Code: <10-digit-code>
 ```
 
 Authenticate a new client using the pairing code displayed on gateway startup.

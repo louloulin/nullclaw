@@ -5,6 +5,10 @@ const crypto = @import("../security/secrets.zig");
 const MAX_PAIR_ATTEMPTS: u32 = 5;
 /// Lockout duration after too many failed pairing attempts (5 minutes).
 const PAIR_LOCKOUT_NS: i128 = 300 * std.time.ns_per_s;
+/// One-time pairing code length. Ten decimal digits raises the search space
+/// from 1e6 to 1e10 without changing the surrounding gateway flow.
+const PAIRING_CODE_LEN: usize = 10;
+const PAIRING_CODE_SPACE: u64 = 10_000_000_000;
 
 /// Manages pairing state for the gateway.
 ///
@@ -15,7 +19,7 @@ pub const PairingGuard = struct {
     /// Whether pairing is required at all.
     require_pairing_flag: bool,
     /// One-time pairing code (generated on startup, consumed on first pair).
-    pairing_code: ?[6]u8,
+    pairing_code: ?[PAIRING_CODE_LEN]u8,
     /// Set of SHA-256 hashed bearer tokens (hex strings).
     paired_tokens: std.StringHashMap(void),
     /// Brute-force protection
@@ -36,7 +40,7 @@ pub const PairingGuard = struct {
             }
         }
 
-        const code: ?[6]u8 = if (require_pairing and tokens.count() == 0) generateCode() else null;
+        const code: ?[PAIRING_CODE_LEN]u8 = if (require_pairing and tokens.count() == 0) generateCode() else null;
 
         return .{
             .require_pairing_flag = require_pairing,
@@ -157,24 +161,27 @@ pub const PairingGuard = struct {
     }
 };
 
-/// Generate a 6-digit numeric pairing code using cryptographic randomness.
-fn generateCode() [6]u8 {
-    var bytes: [4]u8 = undefined;
-    std.crypto.random.bytes(&bytes);
-    const raw = std.mem.readInt(u32, &bytes, .little);
-    // Rejection sampling to avoid modulo bias
-    const upper_bound: u32 = 1_000_000;
-    const reject_threshold: u32 = (std.math.maxInt(u32) / upper_bound) * upper_bound;
-    const val = if (raw < reject_threshold) raw % upper_bound else blk: {
-        // Extremely rare case; just re-draw
-        var retry_bytes: [4]u8 = undefined;
-        std.crypto.random.bytes(&retry_bytes);
-        break :blk std.mem.readInt(u32, &retry_bytes, .little) % upper_bound;
-    };
-    var buf: [6]u8 = undefined;
-    // Safety: buffer size 6 is sufficient for format "{d:0>6}" (exactly 6 chars)
-    const result = std.fmt.bufPrint(&buf, "{d:0>6}", .{val}) catch unreachable;
-    std.debug.assert(result.len == 6);
+/// Generate a 10-digit numeric pairing code using cryptographic randomness.
+fn generateCode() [PAIRING_CODE_LEN]u8 {
+    const reject_threshold: u64 = (std.math.maxInt(u64) / PAIRING_CODE_SPACE) * PAIRING_CODE_SPACE;
+
+    var raw: u64 = 0;
+    while (true) {
+        var bytes: [8]u8 = undefined;
+        std.crypto.random.bytes(&bytes);
+        raw = std.mem.readInt(u64, &bytes, .little);
+        if (raw < reject_threshold) break;
+    }
+
+    var remaining = raw % PAIRING_CODE_SPACE;
+    var buf: [PAIRING_CODE_LEN]u8 = [_]u8{'0'} ** PAIRING_CODE_LEN;
+    var idx: usize = PAIRING_CODE_LEN;
+    while (idx > 0) {
+        idx -= 1;
+        buf[idx] = '0' + @as(u8, @intCast(remaining % 10));
+        remaining /= 10;
+    }
+    std.debug.assert(remaining == 0);
     return buf;
 }
 
@@ -313,9 +320,9 @@ test "constant time eq different" {
     try std.testing.expect(!constantTimeEq("a", ""));
 }
 
-test "generate code is 6 digits" {
+test "generate code is 10 digits" {
     const code = generateCode();
-    try std.testing.expectEqual(@as(usize, 6), code.len);
+    try std.testing.expectEqual(@as(usize, PAIRING_CODE_LEN), code.len);
     for (&code) |c| {
         try std.testing.expect(std.ascii.isDigit(c));
     }
@@ -401,12 +408,12 @@ test "brute force lockout after max attempts" {
 
     // Exhaust all attempts with wrong code
     for (0..5) |_| {
-        const result = try guard.tryPair("000000");
+        const result = try guard.tryPair("0000000000");
         try std.testing.expect(result == null);
     }
 
     // Next attempt should return LockedOut error
-    const locked_result = guard.tryPair("000000");
+    const locked_result = guard.tryPair("0000000000");
     try std.testing.expectError(error.LockedOut, locked_result);
 }
 
@@ -456,11 +463,11 @@ test "require pairing getter" {
     try std.testing.expect(!guard2.requirePairing());
 }
 
-test "pairing code is 6 chars" {
+test "pairing code is 10 chars" {
     var guard = try PairingGuard.init(std.testing.allocator, true, &.{});
     defer guard.deinit();
     const code = guard.pairingCode().?;
-    try std.testing.expectEqual(@as(usize, 6), code.len);
+    try std.testing.expectEqual(@as(usize, PAIRING_CODE_LEN), code.len);
 }
 
 test "is public bind empty string" {
@@ -562,7 +569,7 @@ test "attemptPair reports already_paired when no code is available" {
     var guard = try PairingGuard.init(std.testing.allocator, true, &tokens);
     defer guard.deinit();
 
-    const result = guard.attemptPair("123456");
+    const result = guard.attemptPair("1234567890");
     try std.testing.expect(result == .already_paired);
 }
 
@@ -570,6 +577,6 @@ test "attemptPair reports disabled when pairing is off" {
     var guard = try PairingGuard.init(std.testing.allocator, false, &.{});
     defer guard.deinit();
 
-    const result = guard.attemptPair("123456");
+    const result = guard.attemptPair("1234567890");
     try std.testing.expect(result == .disabled);
 }

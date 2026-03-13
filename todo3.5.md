@@ -798,7 +798,7 @@ NoopBackend:     ⚠️ 允许所有操作
 | P2-001 | ToolResult 所有权复杂 | tools/root.zig | 2天 | ⏳ 待处理 |
 | P2-002 | Redis 无连接池 | memory/redis.zig | 2天 | ⏳ 待处理 |
 | P2-003 | Git 命令注入风险 | git.zig | 1天 | ⏳ 待处理 |
-| P2-004 | 配对码熵低 | pairing.zig | 0.5天 | ⏳ 待处理 |
+| P2-004 | 配对码熵低 | pairing.zig | 0.5天 | ✅ 已修复 |
 | P2-005 | 路径前缀匹配 | backend.zig | 1天 | ⏳ 待处理 |
 
 ---
@@ -936,10 +936,15 @@ Week 11-12:
    - 文件: `src/tools/process_util.zig`
    - 修改: 添加 `timeout_ms` 选项和 `timed_out` 字段，实现进程超时控制
 
+8. **P2-004: 配对码熵低** ✅
+   - 文件: `src/security/pairing.zig`
+   - 修改: 将一次性配对码从 6 位数字提升到 10 位数字，并同步更新网关配对文档说明
+
 #### 测试结果：
-- 3189/3191 测试通过
+- 3215/3221 测试通过
 - 6 个测试跳过
 - 0 失败
+- 实机验证: `nullclaw gateway` 输出 10 位配对码，`POST /pair` 对错误配对码返回 `401`，正确配对码返回 `200`，重复配对返回 `409`
 
 #### 已完成的分析：
 

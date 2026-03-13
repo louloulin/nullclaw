@@ -73,7 +73,7 @@ The HTTP gateway requires token-based authentication for all API requests. This 
 
 ### How Pairing Works
 
-1. **First Start**: If `require_pairing` is enabled and no tokens exist, NullClaw generates a 6-digit pairing code
+1. **First Start**: If `require_pairing` is enabled and no tokens exist, NullClaw generates a 10-digit pairing code
 2. **Pairing Request**: Client sends the pairing code to `/pair` endpoint
 3. **Token Generation**: Server generates a 256-bit bearer token (prefixed with `zc_`)
 4. **Token Storage**: Token stored as SHA-256 hash (plaintext never saved)
