@@ -308,14 +308,22 @@ test "SandboxManager - check operation" {
     // Detect backend
     try manager.detectBackend();
 
+    // Create test directory for testing
+    const test_dir = "test_manager_dir";
+    std.fs.cwd().deleteTree(test_dir) catch {};
+    try std.fs.cwd().makeDir(test_dir);
+    defer std.fs.cwd().deleteTree(test_dir) catch {};
+
     // Apply a restrictive policy
     const sandbox_policy = SandboxPolicy{
-        .fs_write_paths = &[_][]const u8{"/tmp/test"},
+        .fs_write_paths = &[_][]const u8{test_dir},
     };
     try manager.applyPolicy(sandbox_policy);
 
     // Check operations
-    const allowed = try manager.checkOperation(.{ .file_write = "/tmp/test/file.txt" });
+    const allowed_path = try std.fs.path.join(allocator, &.{ test_dir, "file.txt" });
+    defer allocator.free(allowed_path);
+    const allowed = try manager.checkOperation(.{ .file_write = allowed_path });
     const denied = try manager.checkOperation(.{ .file_write = "/etc/passwd" });
 
     try testing.expect(allowed);

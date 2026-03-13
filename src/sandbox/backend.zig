@@ -53,6 +53,83 @@ const LANDLOCK_RULE_PATH_BENEATH = 1;
 /// prctl options
 const PR_SET_LANDLOCK_RULESET = 54;
 
+/// Maximum path length for path resolution
+/// POSIX requires at least 1024 bytes for paths
+const MAX_PATH_BYTES: usize = 1024;
+
+/// Resolve a path to its canonical form, handling symlinks safely.
+///
+/// This function is security-critical: it prevents symlink-based path bypass
+/// attacks in sandbox path checking.
+///
+/// Returns the resolved path if successful, or the original path if resolution
+/// fails (e.g., file doesn't exist yet). The returned slice is valid for the
+/// lifetime of the allocator's current allocation context.
+fn resolvePathSafely(allocator: Allocator, path: []const u8) ![]const u8 {
+    // First, try to resolve the path as-is (works for existing files/dirs)
+    var buf: [MAX_PATH_BYTES]u8 = undefined;
+    const resolved = std.fs.realpath(path, &buf) catch |err| {
+        switch (err) {
+            error.FileNotFound, error.NotDir => {
+                // File doesn't exist - try resolving parent directory
+                // This handles the case where we're checking write access to
+                // a file that doesn't exist yet
+                const parent = std.fs.path.dirname(path) orelse return try allocator.dupe(u8, path);
+                var parent_buf: [MAX_PATH_BYTES]u8 = undefined;
+                const parent_resolved = std.fs.realpath(parent, &parent_buf) catch {
+                    // Can't resolve parent either - fall back to original
+                    return try allocator.dupe(u8, path);
+                };
+                // Append the basename to the resolved parent
+                const basename = std.fs.path.basename(path);
+                return std.fs.path.join(allocator, &.{ parent_resolved, basename });
+            },
+            else => {
+                // Other errors - fall back to original path
+                return try allocator.dupe(u8, path);
+            },
+        }
+    };
+    return try allocator.dupe(u8, resolved);
+}
+
+/// Check if a path is within an allowed directory tree safely.
+///
+/// This function prevents symlink bypass attacks by resolving the path
+/// to its canonical form before checking the prefix.
+fn isPathInAllowedDir(allocator: Allocator, path: []const u8, allowed_dirs: []const []const u8) !bool {
+    // Resolve the path to handle symlinks
+    const resolved = try resolvePathSafely(allocator, path);
+    defer allocator.free(resolved);
+
+    // Now check if resolved path starts with any allowed prefix
+    for (allowed_dirs) |allowed| {
+        // Also resolve the allowed directory to ensure we're comparing absolute paths
+        // Use resolvePathSafely which handles non-existent paths gracefully
+        const resolved_allowed = resolvePathSafely(allocator, allowed) catch {
+            // If we can't resolve the allowed directory at all, try direct comparison
+            // This maintains backwards compatibility while still preventing symlink attacks
+            // when the allowed directory exists
+            if (resolved.len >= allowed.len and
+                std.mem.startsWith(u8, resolved, allowed) and
+                (resolved.len == allowed.len or std.fs.path.isSep(resolved[allowed.len]))) {
+                return true;
+            }
+            continue;
+        };
+        defer allocator.free(resolved_allowed);
+
+        // Ensure we're checking for directory containment, not just prefix match
+        // "/tmp/allowed" should NOT match "/tmp/allowed_file" but SHOULD match "/tmp/allowed/subdir"
+        if (resolved.len >= resolved_allowed.len and
+            std.mem.startsWith(u8, resolved, resolved_allowed) and
+            (resolved.len == resolved_allowed.len or std.fs.path.isSep(resolved[resolved_allowed.len]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Sandbox capability flags.
 ///
 /// Each backend advertises which capabilities it supports.
@@ -488,22 +565,18 @@ pub const SandboxInitBackend = struct {
                 // Check read paths
                 if (policy.fs_read_only) return true;
                 if (policy.fs_read_paths) |paths| {
-                    for (paths) |allowed| {
-                        if (std.mem.startsWith(u8, path, allowed)) {
-                            return true;
-                        }
-                    }
+                    // Use safe path comparison to prevent symlink bypass
+                    const allowed = isPathInAllowedDir(self.allocator, path, paths) catch return false;
+                    return allowed;
                 }
                 return false;
             },
             .file_write => |path| {
                 // Check write paths
                 if (policy.fs_write_paths) |paths| {
-                    for (paths) |allowed| {
-                        if (std.mem.startsWith(u8, path, allowed)) {
-                            return true;
-                        }
-                    }
+                    // Use safe path comparison to prevent symlink bypass
+                    const allowed = isPathInAllowedDir(self.allocator, path, paths) catch return false;
+                    return allowed;
                 }
                 return false;
             },
@@ -704,21 +777,17 @@ pub const LandlockBackend = struct {
             .file_read => |path| {
                 if (policy.fs_read_only) return true;
                 if (policy.fs_read_paths) |paths| {
-                    for (paths) |allowed| {
-                        if (std.mem.startsWith(u8, path, allowed)) {
-                            return true;
-                        }
-                    }
+                    // Use safe path comparison to prevent symlink bypass
+                    const allowed = isPathInAllowedDir(self.allocator, path, paths) catch return false;
+                    return allowed;
                 }
                 return false;
             },
             .file_write => |path| {
                 if (policy.fs_write_paths) |paths| {
-                    for (paths) |allowed| {
-                        if (std.mem.startsWith(u8, path, allowed)) {
-                            return true;
-                        }
-                    }
+                    // Use safe path comparison to prevent symlink bypass
+                    const allowed = isPathInAllowedDir(self.allocator, path, paths) catch return false;
+                    return allowed;
                 }
                 return false;
             },
@@ -873,10 +942,16 @@ test "SandboxBackend.SandboxInitBackend - basic operations" {
     // Check initial status
     try testing.expectEqual(.inactive, sandbox.status());
 
+    // Create test directory for testing
+    const test_dir = "test_sandbox_init_dir";
+    std.fs.cwd().deleteTree(test_dir) catch {};
+    try std.fs.cwd().makeDir(test_dir);
+    defer std.fs.cwd().deleteTree(test_dir) catch {};
+
     // Apply policy with restrictions
     const policy = SandboxPolicy{
         .fs_read_only = false,
-        .fs_write_paths = &[_][]const u8{"/tmp/claw"},
+        .fs_write_paths = &[_][]const u8{test_dir},
         .network_outbound = false,
         .allow_exec = false,
     };
@@ -886,7 +961,9 @@ test "SandboxBackend.SandboxInitBackend - basic operations" {
     try testing.expectEqual(.active, sandbox.status());
 
     // Check operations - allowed
-    try testing.expect(sandbox.checkOperation(.{ .file_write = "/tmp/claw/test.txt" }));
+    const allowed_path = try std.fs.path.join(allocator, &.{ test_dir, "test.txt" });
+    defer allocator.free(allowed_path);
+    try testing.expect(sandbox.checkOperation(.{ .file_write = allowed_path }));
 
     // Check operations - denied
     try testing.expect(!sandbox.checkOperation(.{ .file_write = "/etc/passwd" }));
@@ -936,10 +1013,16 @@ test "SandboxBackend.LandlockBackend - basic operations" {
     // Check initial status
     try testing.expectEqual(.inactive, sandbox.status());
 
+    // Create test directory for testing
+    const test_dir = "test_landlock_dir";
+    std.fs.cwd().deleteTree(test_dir) catch {};
+    try std.fs.cwd().makeDir(test_dir);
+    defer std.fs.cwd().deleteTree(test_dir) catch {};
+
     // Apply policy with restrictions
     const policy = SandboxPolicy{
         .fs_read_only = false,
-        .fs_write_paths = &[_][]const u8{"/tmp/claw"},
+        .fs_write_paths = &[_][]const u8{test_dir},
         .network_outbound = false,
     };
     try sandbox.apply(policy);
@@ -948,7 +1031,9 @@ test "SandboxBackend.LandlockBackend - basic operations" {
     try testing.expectEqual(.active, sandbox.status());
 
     // Check operations - allowed
-    try testing.expect(sandbox.checkOperation(.{ .file_write = "/tmp/claw/test.txt" }));
+    const allowed_path = try std.fs.path.join(allocator, &.{ test_dir, "test.txt" });
+    defer allocator.free(allowed_path);
+    try testing.expect(sandbox.checkOperation(.{ .file_write = allowed_path }));
 
     // Check operations - denied
     try testing.expect(!sandbox.checkOperation(.{ .file_write = "/etc/passwd" }));
@@ -961,4 +1046,58 @@ test "LandlockBackend - isSupported" {
     // Just verify the function exists and can be called
     const supported = LandlockBackend.isSupported();
     try testing.expect(supported or !supported); // Always true, but ensures function compiles
+}
+
+test "isPathInAllowedDir - prevents symlink bypass" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    // Create a test directory with a symlink
+    const test_dir = "test_symlink_dir";
+    std.fs.cwd().deleteDir(test_dir) catch {}; // Clean up any leftover
+    try std.fs.cwd().makeDir(test_dir);
+    defer std.fs.cwd().deleteTree(test_dir) catch {};
+
+    // Create a symlink inside test_dir pointing to /tmp
+    const symlink_path = try std.fs.path.join(allocator, &.{ test_dir, "link_to_tmp" });
+    defer allocator.free(symlink_path);
+    try std.posix.symlink("/tmp", symlink_path);
+
+    // The allowed path is just the test directory
+    const allowed = &[_][]const u8{test_dir};
+
+    // /test_symlink_dir/link_to_tmp/sensitive should NOT be allowed
+    // because after resolving, it becomes /tmp/sensitive which is outside test_symlink_dir
+    const bypass_path = try std.fs.path.join(allocator, &.{ test_dir, "link_to_tmp", "secret" });
+    defer allocator.free(bypass_path);
+
+    // This should return false because the resolved path is /tmp/secret, not in test_symlink_dir
+    const result = try isPathInAllowedDir(allocator, bypass_path, allowed);
+    try testing.expect(!result); // Should NOT be allowed - symlink bypass blocked!
+}
+
+test "isPathInAllowedDir - allows real subdirectory" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    // Create a test directory
+    const test_dir = "test_allowed_dir";
+    std.fs.cwd().deleteDir(test_dir) catch {}; // Clean up any leftover
+    try std.fs.cwd().makeDir(test_dir);
+    defer std.fs.cwd().deleteTree(test_dir) catch {};
+
+    // Create a subdirectory
+    const subdir = try std.fs.path.join(allocator, &.{ test_dir, "subdir" });
+    defer allocator.free(subdir);
+    try std.fs.cwd().makeDir(subdir);
+
+    // The allowed path is the test directory
+    const allowed = &[_][]const u8{test_dir};
+
+    // /test_allowed_dir/subdir/file should be allowed
+    const allowed_path = try std.fs.path.join(allocator, &.{ test_dir, "subdir", "file.txt" });
+    defer allocator.free(allowed_path);
+
+    const result = try isPathInAllowedDir(allocator, allowed_path, allowed);
+    try testing.expect(result); // Should be allowed - it's in the allowed directory
 }

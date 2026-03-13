@@ -799,7 +799,7 @@ NoopBackend:     ⚠️ 允许所有操作
 | P2-002 | Redis 无连接池 | memory/redis.zig | 2天 | ⏳ 待处理 |
 | P2-003 | Git 命令注入风险 | git.zig | 1天 | ✅ 已修复 |
 | P2-004 | 配对码熵低 | pairing.zig | 0.5天 | ✅ 已修复 |
-| P2-005 | 路径前缀匹配 | backend.zig | 1天 | ⏳ 待处理 |
+| P2-005 | 路径前缀匹配 | backend.zig | 1天 | ✅ 已修复 |
 
 ---
 
@@ -948,6 +948,12 @@ Week 11-12:
 10. **P0-005: SSRF 重定向绕过** ✅
    - 文件: `src/tools/http_request.zig`
    - 修改: 关闭 `std.http.Client` 的自动重定向，改为手动逐跳解析 `Location` 并重新校验 scheme、host 和 allowlist；跨域重定向时不再继续发送敏感请求头
+
+11. **P2-005: 路径前缀匹配漏洞** ✅
+   - 文件: `src/sandbox/backend.zig`
+   - 修改: 添加 `resolvePathSafely()` 和 `isPathInAllowedDir()` 函数，在检查路径权限前先解析符号链接到真实路径，防止通过符号链接绕过沙箱路径限制
+   - 测试: 添加符号链接绕过测试，验证 `/allowed_dir/link_to_forbidden/target` 被正确拒绝
+   - 影响: `SandboxInitBackend` 和 `LandlockBackend` 的 `checkOperation` 方法现在使用安全的路径比较
 
 #### 测试结果：
 - 3226/3232 测试通过
