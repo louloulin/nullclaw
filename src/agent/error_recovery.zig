@@ -53,6 +53,8 @@ pub const ErrorRecoveryConfig = struct {
     fallback_enabled: bool = true,
     /// Maximum consecutive errors before asking user
     max_errors_before_ask: u32 = 5,
+    /// P1-001 Fix: Maximum recovery history entries to prevent unbounded growth
+    max_history_entries: u32 = 100,
 };
 
 /// Result of an error recovery operation
@@ -211,6 +213,7 @@ pub const ErrorRecovery = struct {
     }
 
     /// Recover from an error
+    /// P1-001 Fix: Added history size limit to prevent unbounded growth
     pub fn recover(self: *ErrorRecovery, err: anyerror) !ErrorRecoveryResult {
         self.consecutive_errors += 1;
         self.total_recoveries += 1;
@@ -219,6 +222,16 @@ pub const ErrorRecovery = struct {
 
         // Classify the error
         const classification = classifyError(err);
+
+        // P1-001 Fix: Trim history if it exceeds max entries
+        if (self.recovery_history.items.len >= self.config.max_history_entries) {
+            // Remove oldest entries, keeping the most recent half
+            const keep_count = self.config.max_history_entries / 2;
+            const remove_count = self.recovery_history.items.len - keep_count;
+            for (0..remove_count) |_| {
+                _ = self.recovery_history.orderedRemove(0);
+            }
+        }
 
         // Determine recovery strategy based on error classification and error count
         const result = switch (classification) {

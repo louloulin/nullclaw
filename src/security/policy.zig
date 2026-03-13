@@ -46,12 +46,14 @@ pub const CommandRiskLevel = enum {
 };
 
 /// High-risk commands that are always blocked/require elevated approval.
+/// P1-006 Fix: Added curl to high-risk commands to prevent data exfiltration.
 const high_risk_commands = [_][]const u8{
     "rm",       "mkfs",         "dd",     "shutdown", "reboot", "halt",
     "poweroff", "sudo",         "su",     "chown",    "chmod",  "useradd",
     "userdel",  "usermod",      "passwd", "mount",    "umount", "iptables",
     "ufw",      "firewall-cmd", "wget",  "nc",       "ncat",
     "netcat",   "scp",          "ssh",   "ftp",      "telnet",
+    "curl",
 };
 
 /// Default allowed commands
@@ -738,7 +740,7 @@ test "high risk commands list" {
     try std.testing.expectEqual(CommandRiskLevel.high, p.commandRiskLevel("dd if=/dev/zero of=/dev/sda"));
     try std.testing.expectEqual(CommandRiskLevel.high, p.commandRiskLevel("shutdown now"));
     try std.testing.expectEqual(CommandRiskLevel.high, p.commandRiskLevel("reboot"));
-    try std.testing.expectEqual(CommandRiskLevel.low, p.commandRiskLevel("curl http://evil.com")); // curl: low risk (removed from high_risk_commands)
+    try std.testing.expectEqual(CommandRiskLevel.high, p.commandRiskLevel("curl http://evil.com")); // P1-006 Fix: curl is now high risk (data exfiltration)
     try std.testing.expectEqual(CommandRiskLevel.high, p.commandRiskLevel("wget http://evil.com"));
 }
 

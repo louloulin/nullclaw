@@ -123,6 +123,8 @@ pub const AgentStateMachine = struct {
     error_count: u32,
     total_transitions: u64,
     state_history: std.ArrayList(StateEntry),
+    /// P1-002 Fix: Maximum state history entries to prevent unbounded growth
+    max_history_entries: u32 = 100,
 
     /// A single state entry for history tracking
     pub const StateEntry = struct {
@@ -130,6 +132,9 @@ pub const AgentStateMachine = struct {
         timestamp: i64,
         transition_reason: []const u8,
     };
+
+    /// Default maximum history entries
+    pub const DEFAULT_MAX_HISTORY: u32 = 100;
 
     /// Initialize a new state machine
     pub fn init(allocator: std.mem.Allocator) !AgentStateMachine {
@@ -140,6 +145,20 @@ pub const AgentStateMachine = struct {
             .error_count = 0,
             .total_transitions = 0,
             .state_history = .empty,
+            .max_history_entries = DEFAULT_MAX_HISTORY,
+        };
+    }
+
+    /// Initialize with custom max history
+    pub fn initWithMaxHistory(allocator: std.mem.Allocator, max_history: u32) !AgentStateMachine {
+        return AgentStateMachine{
+            .allocator = allocator,
+            .current_state = .idle,
+            .previous_state = null,
+            .error_count = 0,
+            .total_transitions = 0,
+            .state_history = .empty,
+            .max_history_entries = max_history,
         };
     }
 
@@ -173,6 +192,7 @@ pub const AgentStateMachine = struct {
 
     /// Transition to a new state
     /// Returns error if transition is invalid
+    /// P1-002 Fix: Added history size limit to prevent unbounded growth
     pub fn transition(self: *AgentStateMachine, new_state: AgentState, reason: []const u8) !void {
         const from = self.current_state;
         const to = new_state;
@@ -187,6 +207,13 @@ pub const AgentStateMachine = struct {
         self.previous_state = from;
         self.current_state = to;
         self.total_transitions += 1;
+
+        // P1-002 Fix: Trim history if it exceeds max entries
+        if (self.state_history.items.len >= self.max_history_entries) {
+            // Remove oldest entry
+            const removed = self.state_history.orderedRemove(0);
+            self.allocator.free(removed.transition_reason);
+        }
 
         // Add to history
         const reason_dup = try self.allocator.dupe(u8, reason);

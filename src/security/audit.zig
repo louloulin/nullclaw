@@ -2,6 +2,25 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const audit_log = std.log.scoped(.audit);
 
+/// P0-004 Fix: Escape a string for safe JSON output.
+/// Transforms special characters: \ " \n \r \t and control chars (0x00-0x1F except \n \r \t)
+fn escapeJsonString(writer: anytype, input: []const u8) !void {
+    for (input) |c| {
+        switch (c) {
+            '\\' => try writer.writeAll("\\\\"),
+            '"' => try writer.writeAll("\\\""),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            0x00...0x08, 0x0B, 0x0C, 0x0E...0x1F => |ctrl| {
+                // Control characters except \n \r \t
+                try writer.print("\\u{X:0>4}", .{ctrl});
+            },
+            else => try writer.writeByte(c),
+        }
+    }
+}
+
 /// Audit event types
 pub const AuditEventType = enum {
     command_execution,
@@ -124,6 +143,7 @@ pub const AuditEvent = struct {
 
     /// Write a JSON representation of the event into a buffer.
     /// Returns the slice of the buffer that was written.
+    /// P0-004 Fix: All string values are now properly escaped.
     pub fn writeJson(self: *const AuditEvent, buf: []u8) ![]const u8 {
         var fbs = std.io.fixedBufferStream(buf);
         const writer = fbs.writer();
@@ -133,9 +153,19 @@ pub const AuditEvent = struct {
         );
 
         if (self.actor) |a| {
-            try writer.print(",\"actor\":{{\"channel\":\"{s}\"", .{a.channel});
-            if (a.user_id) |uid| try writer.print(",\"user_id\":\"{s}\"", .{uid});
-            if (a.username) |uname| try writer.print(",\"username\":\"{s}\"", .{uname});
+            try writer.writeAll(",\"actor\":{\"channel\":\"");
+            try escapeJsonString(writer, a.channel);
+            try writer.writeByte('"');
+            if (a.user_id) |uid| {
+                try writer.writeAll(",\"user_id\":\"");
+                try escapeJsonString(writer, uid);
+                try writer.writeByte('"');
+            }
+            if (a.username) |uname| {
+                try writer.writeAll(",\"username\":\"");
+                try escapeJsonString(writer, uname);
+                try writer.writeByte('"');
+            }
             try writer.writeAll("}");
         }
 
@@ -143,12 +173,16 @@ pub const AuditEvent = struct {
             try writer.writeAll(",\"action\":{");
             var need_comma = false;
             if (act.command) |cmd| {
-                try writer.print("\"command\":\"{s}\"", .{cmd});
+                try writer.writeAll("\"command\":\"");
+                try escapeJsonString(writer, cmd);
+                try writer.writeByte('"');
                 need_comma = true;
             }
             if (act.risk_level) |rl| {
                 if (need_comma) try writer.writeAll(",");
-                try writer.print("\"risk_level\":\"{s}\"", .{rl});
+                try writer.writeAll("\"risk_level\":\"");
+                try escapeJsonString(writer, rl);
+                try writer.writeByte('"');
                 need_comma = true;
             }
             if (need_comma) try writer.writeAll(",");
@@ -160,13 +194,21 @@ pub const AuditEvent = struct {
             try writer.print(",\"result\":{{\"success\":{}", .{res.success});
             if (res.exit_code) |ec| try writer.print(",\"exit_code\":{d}", .{ec});
             if (res.duration_ms) |ms| try writer.print(",\"duration_ms\":{d}", .{ms});
-            if (res.err_msg) |em| try writer.print(",\"error\":\"{s}\"", .{em});
+            if (res.err_msg) |em| {
+                try writer.writeAll(",\"error\":\"");
+                try escapeJsonString(writer, em);
+                try writer.writeByte('"');
+            }
             try writer.writeAll("}");
         }
 
         try writer.print(",\"security\":{{\"policy_violation\":{}", .{self.security.policy_violation});
         if (self.security.rate_limit_remaining) |rlr| try writer.print(",\"rate_limit_remaining\":{d}", .{rlr});
-        if (self.security.sandbox_backend) |sb| try writer.print(",\"sandbox_backend\":\"{s}\"", .{sb});
+        if (self.security.sandbox_backend) |sb| {
+            try writer.writeAll(",\"sandbox_backend\":\"");
+            try escapeJsonString(writer, sb);
+            try writer.writeByte('"');
+        }
         try writer.writeAll("}}");
         return fbs.getWritten();
     }

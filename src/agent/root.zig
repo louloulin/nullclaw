@@ -516,17 +516,55 @@ pub const Agent = struct {
 
         // Copy history from parent to forked agent
         // Mark messages with parent_session_id
+        // P0-002 Fix: Add errdefer to clean up allocated resources on failure
         for (self.history.items) |msg| {
-            const content_copy = try self.allocator.dupe(u8, msg.content);
+            const content_copy = self.allocator.dupe(u8, msg.content) catch |err| {
+                // Clean up already-copied history on failure
+                for (forked.history.items) |*copied_msg| {
+                    self.allocator.free(copied_msg.content);
+                    if (copied_msg.parent_session_id) |psid| {
+                        self.allocator.free(psid);
+                    }
+                }
+                forked.history.deinit(self.allocator);
+                return err;
+            };
+            errdefer self.allocator.free(content_copy);
+
             const parent_sid = if (self.session_id) |sid|
-                try self.allocator.dupe(u8, sid)
+                self.allocator.dupe(u8, sid) catch |err| {
+                    self.allocator.free(content_copy);
+                    // Clean up already-copied history on failure
+                    for (forked.history.items) |*copied_msg| {
+                        self.allocator.free(copied_msg.content);
+                        if (copied_msg.parent_session_id) |psid| {
+                            self.allocator.free(psid);
+                        }
+                    }
+                    forked.history.deinit(self.allocator);
+                    return err;
+                }
             else
                 null;
-            try forked.history.append(self.allocator, .{
+            errdefer if (parent_sid) |psid| self.allocator.free(psid);
+
+            forked.history.append(self.allocator, .{
                 .role = msg.role,
                 .content = content_copy,
                 .parent_session_id = parent_sid,
-            });
+            }) catch |err| {
+                self.allocator.free(content_copy);
+                if (parent_sid) |psid| self.allocator.free(psid);
+                // Clean up already-copied history on failure
+                for (forked.history.items) |*copied_msg| {
+                    self.allocator.free(copied_msg.content);
+                    if (copied_msg.parent_session_id) |psid| {
+                        self.allocator.free(psid);
+                    }
+                }
+                forked.history.deinit(self.allocator);
+                return err;
+            };
         }
 
         return forked;
@@ -769,10 +807,21 @@ pub const Agent = struct {
 
             // Phase 3.5: Apply transform_context hook if registered
             if (self.transform_context) |hook| {
-                transformed_messages = try hook(self.allocator, messages, self);
+                transformed_messages = hook(self.allocator, messages, self) catch |err| {
+                    // Hook failed - no allocation to free
+                    return err;
+                };
                 messages = transformed_messages;
                 need_free_transformed = true;
             }
+
+            // P0-001 Fix: Ensure transformed_messages is freed on any error path
+            errdefer if (need_free_transformed) {
+                for (transformed_messages) |*msg| {
+                    if (msg.content.len > 0) self.allocator.free(msg.content);
+                }
+                self.allocator.free(transformed_messages);
+            };
 
             const timer_start = std.time.milliTimestamp();
             // Disable streaming when tools are available - StreamChatResult doesn't support tool_calls
