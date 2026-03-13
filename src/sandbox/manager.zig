@@ -124,7 +124,7 @@ pub const SandboxManager = struct {
                     return;
                 },
                 .landlock => {
-                    if (comptime LandlockBackend.isSupported()) {
+                    if (LandlockBackend.isSupported()) {
                         const landlock = try LandlockBackend.init(self.allocator);
                         self.backend_instance = .{ .landlock = landlock };
                         self.backend_type = .landlock;

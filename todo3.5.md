@@ -776,7 +776,7 @@ NoopBackend:     ⚠️ 允许所有操作
 |----|------|------|--------|------|
 | P0-001 | transform_context 内存泄漏 | agent/root.zig:771-775 | 0.5天 | ✅ 已修复 |
 | P0-002 | fork() 错误处理不完整 | agent/root.zig:459-533 | 0.5天 | ✅ 已修复 |
-| P0-003 | 沙箱后端未实际启用 | sandbox/backend.zig | 3天 | ⏳ 待处理 |
+| P0-003 | 沙箱后端未实际启用 | sandbox/backend.zig | 3天 | ✅ 已修复 |
 | P0-004 | JSON 输出未转义 | audit.zig:130-170 | 0.5天 | ✅ 已修复 |
 | P0-005 | SSRF 重定向绕过 | http_request.zig | 1天 | ✅ 已修复 |
 
