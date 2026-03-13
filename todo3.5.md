@@ -936,6 +936,7 @@ Week 11-12:
 
 8. **Analyze agent module structure** ✅
    - 范围: `src/agent.zig`、`src/agent/root.zig` 与 `src/agent/*.zig` 子模块
+   - 分析文档: `docs/zh/agent-module-structure.md`
    - 主结论: `src/agent/root.zig` 仍是主执行路径的协调中心，直接依赖 `dispatcher`、`compaction`、`prompt`、`memory_loader` 和 `error_recovery`
    - 集成状态: `src/agent/registry.zig` 已被 `main.zig`、`gateway.zig`、`channel_loop.zig`、`session.zig` 接入；`binding`、`messaging`、`lifecycle`、`state_machine`、`context_guard`、`token_counter`、`tool_strategy`、`context_strategies` 当前主要是导出能力模块，尚未接入 `Agent.turn` 主路径
    - 后续拆分建议: 后续重构应优先区分“主 turn loop helper”与“可选/多 Agent 子系统”，避免继续把两类职责堆叠在 `agent/root.zig` 的导出表与测试入口里
