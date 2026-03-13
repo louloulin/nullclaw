@@ -156,7 +156,7 @@ for (self.history.items) |msg| {
 
 发现以下未完成的 TODO:
 - `src/channels/lark.zig:10` - WebSocket 长连接模式
-- `src/daemon.zig:330` - 从配置/构建信息获取版本
+- `src/daemon.zig` - 从构建信息获取版本 ✅ 已实现（2026-03-13）
 - `src/sandbox/policy.zig:334` - syscall 号到名称的映射
 - `src/plugins/dynamic_loader.zig:452,522` - 依赖拓扑排序
 - `src/agent/lifecycle.zig:146,183,267,309` - Hook 系统稳定性

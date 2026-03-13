@@ -19,6 +19,7 @@ const signal = @import("channels/signal.zig");
 const gmail = @import("channels/gmail.zig");
 const webchat = @import("channels/webchat.zig");
 const hooks = @import("hooks/root.zig");
+const version = @import("version.zig");
 
 const log = std.log.scoped(.daemon);
 
@@ -27,6 +28,10 @@ const STATUS_FLUSH_SECONDS: u64 = 5;
 
 /// Maximum number of supervised components.
 const MAX_COMPONENTS: usize = 8;
+
+fn daemonVersion() []const u8 {
+    return version.string;
+}
 
 /// Component status for state file serialization.
 pub const ComponentStatus = struct {
@@ -327,14 +332,12 @@ fn channelSupervisorThread(
             .debug = wc_config.debug,
         };
 
-        const server_version = "0.1.0"; // TODO: get from config or build info
-
         const wc = allocator.create(webchat.WebChatChannel) catch {
             state.markError("channels", "failed to alloc webchat channel");
             health.markComponentError("channels", "alloc failed");
             return;
         };
-        wc.* = webchat.WebChatChannel.init(allocator, channel_config, server_version);
+        wc.* = webchat.WebChatChannel.init(allocator, channel_config, daemonVersion());
         webchat_channel = wc;
 
         // Register in channel registry for outbound dispatch
@@ -357,7 +360,7 @@ fn channelSupervisorThread(
             health.markComponentOk("webchat");
 
             // Spawn thread to accept and handle WebSocket connections
-            _ = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, runWebchatLoop, .{ wc }) catch |err| {
+            _ = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, runWebchatLoop, .{wc}) catch |err| {
                 log.err("Failed to spawn WebChat thread: {}", .{err});
             };
         }
@@ -628,7 +631,7 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     try event_obj.put("host", std.json.Value{ .string = host });
     try event_obj.put("port", std.json.Value{ .integer = @as(i64, port) });
     try hook_ctx.setEventData(std.json.Value{ .object = event_obj });
-    try hook_ctx.setMeta("daemon_version", "1.0.0");
+    try hook_ctx.setMeta("daemon_version", daemonVersion());
     hook_executor.execute(.gateway_start, &hook_ctx);
 
     var state = DaemonState{
@@ -831,6 +834,10 @@ test "stateFilePath derives from config_path" {
     const expected = try std.fs.path.join(std.testing.allocator, &.{ "/home/user/.nullclaw", "daemon_state.json" });
     defer std.testing.allocator.free(expected);
     try std.testing.expectEqualStrings(expected, path);
+}
+
+test "daemonVersion uses build version" {
+    try std.testing.expectEqualStrings(version.string, daemonVersion());
 }
 
 test "scheduler backoff constants" {
