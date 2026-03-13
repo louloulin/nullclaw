@@ -627,8 +627,7 @@ pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void 
                     app.updateTool("processing");
 
                     const response = agent.turn(text) catch |err| {
-                        try app.chat_view.addMessage(.assistant,
-                            try std.fmt.allocPrint(allocator, "Error: {}", .{err}));
+                        try app.chat_view.addMessage(.assistant, try std.fmt.allocPrint(allocator, "Error: {}", .{err}));
                         app.setStreaming(false);
                         app.updateTool(null);
                         continue;
@@ -683,8 +682,7 @@ fn handleSlashCommand(
     if (std.mem.eql(u8, command, "/clear")) {
         app.chat_view.clear();
     } else if (std.mem.eql(u8, command, "/theme")) {
-        // Toggle theme (TODO: implement)
-        try app.chat_view.addMessage(.assistant, "Theme toggle coming soon!");
+        try toggleTuiThemeCommand(&app.chat_view, &app.needs_full_redraw);
     } else if (std.mem.eql(u8, command, "/help")) {
         try app.chat_view.addMessage(.assistant,
             \\Available commands:
@@ -716,8 +714,7 @@ fn handleSlashCommand(
         };
 
         const forked_agent = agent.fork() catch |err| {
-            try app.chat_view.addMessage(.assistant,
-                try std.fmt.allocPrint(allocator, "Error: Failed to fork session: {}", .{err}));
+            try app.chat_view.addMessage(.assistant, try std.fmt.allocPrint(allocator, "Error: Failed to fork session: {}", .{err}));
             return;
         };
 
@@ -739,6 +736,19 @@ fn handleSlashCommand(
     }
 }
 
+fn toggleTuiThemeCommand(
+    chat_view: *tui_mod.components.ChatView,
+    needs_full_redraw: *bool,
+) !void {
+    const theme_name = tui_theme.toggleTheme();
+    needs_full_redraw.* = true;
+    const confirmation = if (std.mem.eql(u8, theme_name, "light"))
+        "Switched to light theme."
+    else
+        "Switched to dark theme.";
+    try chat_view.addMessage(.assistant, confirmation);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Tests
 // ═══════════════════════════════════════════════════════════════════════════
@@ -753,4 +763,41 @@ test "cliStreamCallback text delta chunk" {
     try std.testing.expectEqualStrings("hello", chunk.delta);
     try std.testing.expect(!chunk.is_final);
     try std.testing.expectEqual(@as(u32, 2), chunk.token_count);
+}
+
+test "toggleTuiThemeCommand switches to light theme and marks redraw" {
+    const allocator = std.testing.allocator;
+    var chat_view = tui_mod.components.ChatView.init(allocator);
+    defer chat_view.deinit();
+
+    tui_theme.setTheme(&tui_theme.dark);
+    defer tui_theme.setTheme(&tui_theme.dark);
+
+    var needs_full_redraw = false;
+    try toggleTuiThemeCommand(&chat_view, &needs_full_redraw);
+
+    try std.testing.expectEqualStrings("light", tui_theme.currentThemeName());
+    try std.testing.expect(needs_full_redraw);
+    try std.testing.expectEqual(@as(usize, 1), chat_view.messages.items.len);
+    try std.testing.expect(chat_view.messages.items[0].role == .assistant);
+    try std.testing.expectEqualStrings("Switched to light theme.", chat_view.messages.items[0].content);
+}
+
+test "toggleTuiThemeCommand switches back to dark theme on repeated use" {
+    const allocator = std.testing.allocator;
+    var chat_view = tui_mod.components.ChatView.init(allocator);
+    defer chat_view.deinit();
+
+    tui_theme.setTheme(&tui_theme.dark);
+    defer tui_theme.setTheme(&tui_theme.dark);
+
+    var needs_full_redraw = false;
+    try toggleTuiThemeCommand(&chat_view, &needs_full_redraw);
+    needs_full_redraw = false;
+    try toggleTuiThemeCommand(&chat_view, &needs_full_redraw);
+
+    try std.testing.expectEqualStrings("dark", tui_theme.currentThemeName());
+    try std.testing.expect(needs_full_redraw);
+    try std.testing.expectEqual(@as(usize, 2), chat_view.messages.items.len);
+    try std.testing.expectEqualStrings("Switched to dark theme.", chat_view.messages.items[1].content);
 }

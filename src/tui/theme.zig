@@ -106,7 +106,7 @@ pub const Style = struct {
         var len: usize = 0;
 
         for (styles) |style| {
-            @memcpy(result[len..len + style.len], style);
+            @memcpy(result[len .. len + style.len], style);
             len += style.len;
         }
 
@@ -122,9 +122,25 @@ pub fn getTheme() *const ColorScheme {
     return current_theme;
 }
 
+/// Get the stable name for a theme pointer.
+pub fn getThemeName(theme_ptr: *const ColorScheme) []const u8 {
+    return if (theme_ptr == &light) "light" else "dark";
+}
+
+/// Get the name of the currently active theme.
+pub fn currentThemeName() []const u8 {
+    return getThemeName(current_theme);
+}
+
 /// Set the current theme
 pub fn setTheme(theme: *const ColorScheme) void {
     current_theme = theme;
+}
+
+/// Toggle between the built-in dark and light themes.
+pub fn toggleTheme() []const u8 {
+    current_theme = if (current_theme == &light) &dark else &light;
+    return currentThemeName();
 }
 
 /// Apply theme colors to screen
@@ -132,4 +148,20 @@ pub fn applyTheme() void {
     // Set default colors
     screen.writeStyled("\x1b[39m", ""); // Default foreground
     screen.writeStyled("\x1b[49m", ""); // Default background
+}
+
+test "toggleTheme switches between built-in themes" {
+    setTheme(&dark);
+    defer setTheme(&dark);
+
+    try std.testing.expectEqualStrings("dark", currentThemeName());
+    try std.testing.expectEqualStrings("light", toggleTheme());
+    try std.testing.expect(getTheme() == &light);
+    try std.testing.expectEqualStrings("dark", toggleTheme());
+    try std.testing.expect(getTheme() == &dark);
+}
+
+test "getThemeName maps built-in themes" {
+    try std.testing.expectEqualStrings("dark", getThemeName(&dark));
+    try std.testing.expectEqualStrings("light", getThemeName(&light));
 }

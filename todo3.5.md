@@ -160,7 +160,7 @@ for (self.history.items) |msg| {
 - `src/sandbox/policy.zig:334` - syscall 号到名称的映射
 - `src/plugins/dynamic_loader.zig:452,522` - 依赖拓扑排序
 - `src/agent/lifecycle.zig:146,183,267,309` - Hook 系统稳定性
-- `src/agent/cli.zig:686` - 主题切换实现
+- `src/agent/cli.zig` - 主题切换实现 ✅ 已实现（2026-03-13）
 
 ---
 
