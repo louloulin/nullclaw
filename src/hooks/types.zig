@@ -124,6 +124,7 @@ pub const Context = struct {
     event_data: std.json.Value,
     metadata: std.StringHashMap([]const u8),
 
+    /// Context owns a deep-cloned copy of event_data and all metadata values.
     pub fn init(allocator: std.mem.Allocator) Context {
         return .{
             .allocator = allocator,
@@ -133,8 +134,8 @@ pub const Context = struct {
     }
 
     pub fn deinit(self: *Context) void {
-        // std.json.Value doesn't need explicit deinit in Zig 0.15
-        // It only owns shallow memory, not the underlying data
+        deinitJsonValue(&self.event_data, self.allocator);
+
         var iter = self.metadata.iterator();
         while (iter.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -143,10 +144,11 @@ pub const Context = struct {
         self.metadata.deinit();
     }
 
-    /// Set event data from any JSON-serializable value.
+    /// Set event data from a deep-cloned JSON value owned by this context.
     pub fn setEventData(self: *Context, value: std.json.Value) !void {
-        // std.json.Value doesn't need explicit deinit, just replace
-        self.event_data = value;
+        const cloned = try cloneJsonValue(self.allocator, value);
+        deinitJsonValue(&self.event_data, self.allocator);
+        self.event_data = cloned;
     }
 
     /// Get event data as an object, returns null if not an object.
@@ -175,7 +177,89 @@ pub const Context = struct {
     pub fn getMeta(self: *const Context, key: []const u8) ?[]const u8 {
         return self.metadata.get(key);
     }
+
+    /// Deep clone the full context for async hook execution.
+    pub fn clone(self: *const Context, allocator: std.mem.Allocator) !Context {
+        var cloned = Context.init(allocator);
+        errdefer cloned.deinit();
+
+        cloned.event_data = try cloneJsonValue(allocator, self.event_data);
+
+        var meta_iter = self.metadata.iterator();
+        while (meta_iter.next()) |entry| {
+            try cloned.setMeta(entry.key_ptr.*, entry.value_ptr.*);
+        }
+
+        return cloned;
+    }
 };
+
+fn cloneJsonValue(allocator: std.mem.Allocator, value: std.json.Value) !std.json.Value {
+    return switch (value) {
+        .null => .null,
+        .bool => |inner| std.json.Value{ .bool = inner },
+        .integer => |inner| std.json.Value{ .integer = inner },
+        .float => |inner| std.json.Value{ .float = inner },
+        .number_string => |inner| std.json.Value{ .number_string = try allocator.dupe(u8, inner) },
+        .string => |inner| std.json.Value{ .string = try allocator.dupe(u8, inner) },
+        .array => |inner| blk: {
+            var cloned_array = std.json.Array.init(allocator);
+            errdefer deinitJsonArray(&cloned_array, allocator);
+
+            for (inner.items) |item| {
+                var item_copy = try cloneJsonValue(allocator, item);
+                errdefer deinitJsonValue(&item_copy, allocator);
+                try cloned_array.append(item_copy);
+            }
+
+            break :blk std.json.Value{ .array = cloned_array };
+        },
+        .object => |inner| blk: {
+            var cloned_object = std.json.ObjectMap.init(allocator);
+            errdefer deinitJsonObject(&cloned_object, allocator);
+
+            var iter = inner.iterator();
+            while (iter.next()) |entry| {
+                const key_copy = try allocator.dupe(u8, entry.key_ptr.*);
+                errdefer allocator.free(key_copy);
+
+                var value_copy = try cloneJsonValue(allocator, entry.value_ptr.*);
+                errdefer deinitJsonValue(&value_copy, allocator);
+
+                try cloned_object.put(key_copy, value_copy);
+            }
+
+            break :blk std.json.Value{ .object = cloned_object };
+        },
+    };
+}
+
+fn deinitJsonValue(value: *std.json.Value, allocator: std.mem.Allocator) void {
+    switch (value.*) {
+        .null, .bool, .integer, .float => {},
+        .number_string => |inner| allocator.free(inner),
+        .string => |inner| allocator.free(inner),
+        .array => |*inner| deinitJsonArray(inner, allocator),
+        .object => |*inner| deinitJsonObject(inner, allocator),
+    }
+    value.* = .null;
+}
+
+fn deinitJsonArray(array: *std.json.Array, allocator: std.mem.Allocator) void {
+    for (array.items) |*item| {
+        deinitJsonValue(item, allocator);
+    }
+    array.deinit();
+}
+
+fn deinitJsonObject(object: *std.json.ObjectMap, allocator: std.mem.Allocator) void {
+    var iter = object.iterator();
+    while (iter.next()) |entry| {
+        allocator.free(entry.key_ptr.*);
+        deinitJsonValue(entry.value_ptr, allocator);
+    }
+    object.deinit();
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Tests
@@ -269,6 +353,60 @@ test "Context getObject returns object" {
 
     // Clean up the object map (values are string literals, don't free)
     obj.deinit();
+}
+
+test "Context clone keeps nested event data alive after source deinit" {
+    const allocator = std.testing.allocator;
+
+    var parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        "{\"name\":\"hook\",\"details\":{\"label\":\"child\",\"items\":[\"first\"]}}",
+        .{},
+    );
+    defer parsed.deinit();
+
+    var ctx = Context.init(allocator);
+    errdefer ctx.deinit();
+    try ctx.setEventData(parsed.value);
+    try ctx.setMeta("source", "test");
+
+    var cloned = try ctx.clone(allocator);
+    defer cloned.deinit();
+
+    ctx.deinit();
+
+    const root = cloned.getObject().?;
+    const details_value = root.get("details").?;
+    const details = switch (details_value) {
+        .object => |object| object,
+        else => return error.TestUnexpectedResult,
+    };
+
+    const name = switch (root.get("name").?) {
+        .string => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("hook", name);
+
+    const label = switch (details.get("label").?) {
+        .string => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("child", label);
+
+    const items_value = details.get("items").?;
+    const items = switch (items_value) {
+        .array => |array| array,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, 1), items.items.len);
+    const first = switch (items.items[0]) {
+        .string => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("first", first);
+    try std.testing.expectEqualStrings("test", cloned.getMeta("source").?);
 }
 
 test "Context getObject returns null for non-object" {

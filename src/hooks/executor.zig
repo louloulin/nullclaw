@@ -59,8 +59,8 @@ pub const HookExecutor = struct {
 
     /// Execute a single hook asynchronously (spawn a thread).
     fn executeAsync(self: *const HookExecutor, hook: Hook, event: HookName, context: *Context) void {
-        // Clone context for async execution
-        const ctx_clone = cloneContext(self.allocator, context) catch {
+        // Clone context for async execution so detached threads never borrow caller-owned state.
+        const ctx_clone = context.clone(self.allocator) catch {
             log.warn("Failed to clone context for async hook {s}", .{event.toString()});
             return;
         };
@@ -148,25 +148,6 @@ fn sortHooksByPriority(allocator: Allocator, hooks: []const Hook) ![]Hook {
     return sorted;
 }
 
-/// Clone a context for async execution (shallow copy of event_data, deep copy of metadata).
-/// Note: std.json.Value in Zig 0.15 doesn't own its data, so we can't deep clone it easily.
-/// For async execution, the caller must ensure event_data remains valid.
-fn cloneContext(allocator: Allocator, ctx: *const Context) !Context {
-    var cloned = Context.init(allocator);
-    errdefer cloned.deinit();
-
-    // Shallow copy of event_data (caller must ensure it remains valid)
-    cloned.event_data = ctx.event_data;
-
-    // Deep clone metadata (this we can clone)
-    var meta_iter = ctx.metadata.iterator();
-    while (meta_iter.next()) |entry| {
-        try cloned.setMeta(entry.key_ptr.*, entry.value_ptr.*);
-    }
-
-    return cloned;
-}
-
 /// Wrapper for async hook execution in a thread.
 fn asyncHookWrapper(allocator: Allocator, hook: Hook, event: HookName, context: Context) void {
     var ctx = context; // Make mutable copy
@@ -181,6 +162,21 @@ fn asyncHookWrapper(allocator: Allocator, hook: Hook, event: HookName, context: 
 // ═══════════════════════════════════════════════════════════════════════════
 
 var test_call_count: u32 = 0;
+var async_test_state: ?*AsyncHookTestState = null;
+
+const AsyncHookTestState = struct {
+    mutex: std.Thread.Mutex = .{},
+    started_cond: std.Thread.Condition = .{},
+    done_cond: std.Thread.Condition = .{},
+    read_cond: std.Thread.Condition = .{},
+    started: bool = false,
+    allow_read: bool = false,
+    done: bool = false,
+    event_data: [32]u8 = [_]u8{0} ** 32,
+    event_data_len: usize = 0,
+    metadata: [32]u8 = [_]u8{0} ** 32,
+    metadata_len: usize = 0,
+};
 
 test "HookExecutor init" {
     const allocator = std.testing.allocator;
@@ -329,6 +325,44 @@ test "HookExecutor executeSyncOnly skips async" {
     try std.testing.expectEqual(@as(u32, 1), test_call_count);
 }
 
+test "HookExecutor async hook keeps event_data alive after source context deinit" {
+    const allocator = std.testing.allocator;
+    var reg = HookRegistry.init(allocator);
+    defer reg.deinit();
+
+    try reg.register(Hook.asyncInit(.agent_start, delayedAsyncReadHandler));
+
+    var executor = HookExecutor.init(allocator, &reg);
+    var state = AsyncHookTestState{};
+    async_test_state = &state;
+    defer async_test_state = null;
+
+    var ctx = Context.init(allocator);
+    try ctx.setEventData(.{ .string = "ephemeral" });
+    try ctx.setMeta("origin", "turn");
+
+    executor.execute(.agent_start, &ctx);
+
+    state.mutex.lock();
+    while (!state.started) {
+        state.started_cond.wait(&state.mutex);
+    }
+    state.mutex.unlock();
+
+    ctx.deinit();
+
+    state.mutex.lock();
+    state.allow_read = true;
+    state.read_cond.signal();
+    while (!state.done) {
+        state.done_cond.wait(&state.mutex);
+    }
+    state.mutex.unlock();
+
+    try std.testing.expectEqualStrings("ephemeral", state.event_data[0..state.event_data_len]);
+    try std.testing.expectEqualStrings("turn", state.metadata[0..state.metadata_len]);
+}
+
 test "sortHooksByPriority descending" {
     const allocator = std.testing.allocator;
 
@@ -360,4 +394,38 @@ fn incrementTestHandler(allocator: Allocator, event: HookName, context: *const C
     _ = context;
     _ = &test_call_count; // Capture to avoid unused variable warning
     test_call_count += 1;
+}
+
+fn delayedAsyncReadHandler(allocator: Allocator, event: HookName, context: *const Context) anyerror!void {
+    _ = allocator;
+    _ = event;
+
+    const state = async_test_state orelse return error.TestUnexpectedResult;
+
+    state.mutex.lock();
+    defer state.mutex.unlock();
+
+    state.started = true;
+    state.started_cond.signal();
+
+    while (!state.allow_read) {
+        state.read_cond.wait(&state.mutex);
+    }
+
+    switch (context.event_data) {
+        .string => |value| copyTestValue(&state.event_data, &state.event_data_len, value),
+        else => return error.TestUnexpectedResult,
+    }
+
+    const meta = context.getMeta("origin") orelse return error.TestUnexpectedResult;
+    copyTestValue(&state.metadata, &state.metadata_len, meta);
+
+    state.done = true;
+    state.done_cond.signal();
+}
+
+fn copyTestValue(dest: []u8, dest_len: *usize, value: []const u8) void {
+    const len = @min(dest.len, value.len);
+    @memcpy(dest[0..len], value[0..len]);
+    dest_len.* = len;
 }
