@@ -36,6 +36,7 @@ const hooks = @import("../hooks/root.zig");
 const HookName = hooks.types.HookName;
 const Context = hooks.types.Context;
 const HookRegistry = hooks.registry.HookRegistry;
+const HookExecutor = hooks.executor.HookExecutor;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // LifecycleManager
@@ -141,10 +142,14 @@ pub const LifecycleManager = struct {
 
         try self.agents.put(id_dup, state);
 
-        // Trigger agent_start hook - disabled for now to avoid test crashes
-        // The hooks will be triggered in production when hooks are properly registered
-        // TODO: Re-enable once hook system is stable
-        // if (self.hook_registry.count() > 0) { ... }
+        var ctx = Context.init(self.allocator);
+        defer ctx.deinit();
+
+        try ctx.setEventData(buildAgentEventData(agent_id, config));
+        try ctx.setMeta("agent_id", agent_id);
+        try ctx.setMeta("action", "start");
+
+        self.emitHookSync(.agent_start, &ctx);
 
         // Update status to running
         if (self.agents.getPtr(agent_id)) |state_ptr| {
@@ -179,9 +184,7 @@ pub const LifecycleManager = struct {
         defer self.allocator.free(duration_str);
         try ctx.setMeta("duration", duration_str);
 
-        // Trigger agent_end hook - disabled for now
-        // TODO: Re-enable once hook system is stable
-        // if (self.hook_registry.count() > 0) { ... }
+        self.emitHookSync(.agent_end, &ctx);
 
         // Update status to stopped
         state_ptr.status = .stopped;
@@ -263,9 +266,7 @@ pub const LifecycleManager = struct {
         try ctx.setMeta("agent_id", agent_id);
         try ctx.setMeta("action", "start");
 
-        // Trigger session_start hook - disabled for now
-        // TODO: Re-enable once hook system is stable
-        // if (self.hook_registry.count() > 0) { ... }
+        self.emitHookSync(.session_start, &ctx);
 
         // Update status to active
         if (self.sessions.getPtr(session_id)) |state_ptr| {
@@ -305,9 +306,7 @@ pub const LifecycleManager = struct {
         defer self.allocator.free(duration_str);
         try ctx.setMeta("duration", duration_str);
 
-        // Trigger session_end hook - disabled for now
-        // TODO: Re-enable once hook system is stable
-        // if (self.hook_registry.count() > 0) { ... }
+        self.emitHookSync(.session_end, &ctx);
 
         // Update status to ended
         state_ptr.status = .ended;
@@ -380,6 +379,17 @@ pub const LifecycleManager = struct {
         _ = config;
         // For simplicity, return a string representation
         return std.json.Value{ .string = session_id };
+    }
+
+    fn emitHookSync(
+        self: *LifecycleManager,
+        event: HookName,
+        ctx: *Context,
+    ) void {
+        if (!self.hook_registry.hasHooks(event)) return;
+
+        var executor = HookExecutor.init(self.allocator, self.hook_registry);
+        executor.executeSyncOnly(event, ctx);
     }
 };
 
@@ -575,4 +585,179 @@ test "LifecycleManager listActiveSessions" {
     }
 
     try std.testing.expectEqual(@as(usize, 2), active.len);
+}
+
+var lifecycle_test_call_count: usize = 0;
+var lifecycle_test_last_event: ?HookName = null;
+var lifecycle_test_last_action: [16]u8 = [_]u8{0} ** 16;
+var lifecycle_test_last_action_len: usize = 0;
+var lifecycle_test_last_agent_id: [32]u8 = [_]u8{0} ** 32;
+var lifecycle_test_last_agent_id_len: usize = 0;
+var lifecycle_test_last_session_id: [32]u8 = [_]u8{0} ** 32;
+var lifecycle_test_last_session_id_len: usize = 0;
+var lifecycle_test_event_string: [32]u8 = [_]u8{0} ** 32;
+var lifecycle_test_event_string_len: usize = 0;
+var lifecycle_test_duration_present: bool = false;
+
+fn resetLifecycleHookRecorder() void {
+    lifecycle_test_call_count = 0;
+    lifecycle_test_last_event = null;
+    lifecycle_test_last_action_len = 0;
+    lifecycle_test_last_agent_id_len = 0;
+    lifecycle_test_last_session_id_len = 0;
+    lifecycle_test_event_string_len = 0;
+    lifecycle_test_duration_present = false;
+}
+
+fn copyIntoBuffer(dest: []u8, len_out: *usize, value: []const u8) void {
+    const copy_len = @min(dest.len, value.len);
+    @memcpy(dest[0..copy_len], value[0..copy_len]);
+    len_out.* = copy_len;
+}
+
+fn lifecycleHookRecorder(
+    allocator: std.mem.Allocator,
+    event: HookName,
+    context: *const Context,
+) anyerror!void {
+    _ = allocator;
+
+    lifecycle_test_call_count += 1;
+    lifecycle_test_last_event = event;
+
+    const action = context.getMeta("action") orelse return error.MissingAction;
+    copyIntoBuffer(&lifecycle_test_last_action, &lifecycle_test_last_action_len, action);
+
+    if (context.getMeta("agent_id")) |agent_id| {
+        copyIntoBuffer(&lifecycle_test_last_agent_id, &lifecycle_test_last_agent_id_len, agent_id);
+    }
+
+    if (context.getMeta("session_id")) |session_id| {
+        copyIntoBuffer(&lifecycle_test_last_session_id, &lifecycle_test_last_session_id_len, session_id);
+    }
+
+    lifecycle_test_duration_present = context.getMeta("duration") != null;
+
+    switch (context.event_data) {
+        .string => |value| copyIntoBuffer(&lifecycle_test_event_string, &lifecycle_test_event_string_len, value),
+        else => return error.UnexpectedEventData,
+    }
+}
+
+fn failingLifecycleHook(
+    allocator: std.mem.Allocator,
+    event: HookName,
+    context: *const Context,
+) anyerror!void {
+    _ = allocator;
+    _ = event;
+    _ = context;
+    return error.TestHookFailure;
+}
+
+test "LifecycleManager startAgent emits agent_start hook" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.agent_start, lifecycleHookRecorder));
+
+    var manager = try LifecycleManager.init(allocator, &hook_reg);
+    defer manager.deinit();
+
+    resetLifecycleHookRecorder();
+    try manager.startAgent("agent-1", "{\"model\":\"gpt-4\"}");
+
+    try std.testing.expectEqual(@as(usize, 1), lifecycle_test_call_count);
+    try std.testing.expectEqual(HookName.agent_start, lifecycle_test_last_event.?);
+    try std.testing.expectEqualStrings("start", lifecycle_test_last_action[0..lifecycle_test_last_action_len]);
+    try std.testing.expectEqualStrings("agent-1", lifecycle_test_last_agent_id[0..lifecycle_test_last_agent_id_len]);
+    try std.testing.expectEqualStrings("agent-1", lifecycle_test_event_string[0..lifecycle_test_event_string_len]);
+    try std.testing.expect(!lifecycle_test_duration_present);
+}
+
+test "LifecycleManager endAgent emits agent_end hook" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.agent_end, lifecycleHookRecorder));
+
+    var manager = try LifecycleManager.init(allocator, &hook_reg);
+    defer manager.deinit();
+
+    try manager.startAgent("agent-1", "{\"model\":\"gpt-4\"}");
+    resetLifecycleHookRecorder();
+    try manager.endAgent("agent-1");
+
+    try std.testing.expectEqual(@as(usize, 1), lifecycle_test_call_count);
+    try std.testing.expectEqual(HookName.agent_end, lifecycle_test_last_event.?);
+    try std.testing.expectEqualStrings("end", lifecycle_test_last_action[0..lifecycle_test_last_action_len]);
+    try std.testing.expectEqualStrings("agent-1", lifecycle_test_last_agent_id[0..lifecycle_test_last_agent_id_len]);
+    try std.testing.expectEqualStrings("agent-1", lifecycle_test_event_string[0..lifecycle_test_event_string_len]);
+    try std.testing.expect(lifecycle_test_duration_present);
+}
+
+test "LifecycleManager startSession emits session_start hook" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.session_start, lifecycleHookRecorder));
+
+    var manager = try LifecycleManager.init(allocator, &hook_reg);
+    defer manager.deinit();
+
+    try manager.startAgent("agent-1", "{\"model\":\"gpt-4\"}");
+    resetLifecycleHookRecorder();
+    try manager.startSession("session-1", "agent-1", "{\"channel\":\"telegram\"}");
+
+    try std.testing.expectEqual(@as(usize, 1), lifecycle_test_call_count);
+    try std.testing.expectEqual(HookName.session_start, lifecycle_test_last_event.?);
+    try std.testing.expectEqualStrings("start", lifecycle_test_last_action[0..lifecycle_test_last_action_len]);
+    try std.testing.expectEqualStrings("agent-1", lifecycle_test_last_agent_id[0..lifecycle_test_last_agent_id_len]);
+    try std.testing.expectEqualStrings("session-1", lifecycle_test_last_session_id[0..lifecycle_test_last_session_id_len]);
+    try std.testing.expectEqualStrings("session-1", lifecycle_test_event_string[0..lifecycle_test_event_string_len]);
+    try std.testing.expect(!lifecycle_test_duration_present);
+}
+
+test "LifecycleManager endSession emits session_end hook" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.session_end, lifecycleHookRecorder));
+
+    var manager = try LifecycleManager.init(allocator, &hook_reg);
+    defer manager.deinit();
+
+    try manager.startAgent("agent-1", "{\"model\":\"gpt-4\"}");
+    try manager.startSession("session-1", "agent-1", "{\"channel\":\"telegram\"}");
+    resetLifecycleHookRecorder();
+    try manager.endSession("session-1");
+
+    try std.testing.expectEqual(@as(usize, 1), lifecycle_test_call_count);
+    try std.testing.expectEqual(HookName.session_end, lifecycle_test_last_event.?);
+    try std.testing.expectEqualStrings("end", lifecycle_test_last_action[0..lifecycle_test_last_action_len]);
+    try std.testing.expectEqualStrings("agent-1", lifecycle_test_last_agent_id[0..lifecycle_test_last_agent_id_len]);
+    try std.testing.expectEqualStrings("session-1", lifecycle_test_last_session_id[0..lifecycle_test_last_session_id_len]);
+    try std.testing.expectEqualStrings("session-1", lifecycle_test_event_string[0..lifecycle_test_event_string_len]);
+    try std.testing.expect(lifecycle_test_duration_present);
+}
+
+test "LifecycleManager startAgent ignores hook failures" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.agent_start, failingLifecycleHook));
+
+    var manager = try LifecycleManager.init(allocator, &hook_reg);
+    defer manager.deinit();
+
+    try manager.startAgent("agent-1", "{\"model\":\"gpt-4\"}");
+
+    const status = manager.getAgentStatus("agent-1");
+    try std.testing.expect(status != null);
+    try std.testing.expectEqual(LifecycleManager.AgentState.AgentStatus.running, status.?);
 }
