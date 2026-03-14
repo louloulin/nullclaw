@@ -22,6 +22,11 @@ const ObserverEvent = observability.ObserverEvent;
 const EventEmitter = observability.EventEmitter;
 const SecurityPolicy = @import("../security/policy.zig").SecurityPolicy;
 const SandboxManager = @import("../sandbox/manager.zig").SandboxManager;
+const hooks = @import("../hooks/root.zig");
+const HookName = hooks.HookName;
+const HookContext = hooks.Context;
+const HookRegistry = hooks.HookRegistry;
+const HookExecutor = hooks.HookExecutor;
 
 pub const dispatcher = @import("dispatcher.zig");
 pub const compaction = @import("compaction.zig");
@@ -283,6 +288,9 @@ pub const Agent = struct {
     /// Event emitter for event-driven architecture (pi-mono alignment).
     event_emitter: EventEmitter,
 
+    /// Optional runtime hook registry for live tool and compaction events.
+    hook_registry: ?*HookRegistry = null,
+
     /// Agent start timestamp for agent_end event duration calculation.
     start_timestamp_ms: i64 = 0,
 
@@ -516,6 +524,7 @@ pub const Agent = struct {
             else
                 null,
             .event_emitter = EventEmitter.init(self.allocator),
+            .hook_registry = self.hook_registry,
             .start_timestamp_ms = std.time.milliTimestamp(),
             .steering_queue = .{
                 .messages = .empty,
@@ -694,11 +703,31 @@ pub const Agent = struct {
         if (!self.shouldAutoCompactHistory()) return false;
 
         const track_state = self.canTrackCompaction();
+        const history_len_before = self.history.items.len;
+        const estimated_tokens_before = self.tokenEstimate();
         if (track_state) {
             try self.transitionTurnState(.compacting, "auto_compacting_history");
         }
 
+        self.emitCompactionHook(
+            .compaction_before,
+            "auto",
+            history_len_before,
+            null,
+            estimated_tokens_before,
+            null,
+        );
+
         const compacted = try self.autoCompactHistory();
+
+        self.emitCompactionHook(
+            .compaction_after,
+            "auto",
+            history_len_before,
+            self.history.items.len,
+            estimated_tokens_before,
+            compacted,
+        );
 
         if (track_state and compacted) {
             try self.transitionTurnState(.thinking, "auto_compaction_complete");
@@ -717,11 +746,31 @@ pub const Agent = struct {
         if (!self.shouldForceCompactHistory()) return false;
 
         const track_state = self.canTrackCompaction();
+        const history_len_before = self.history.items.len;
+        const estimated_tokens_before = self.tokenEstimate();
         if (track_state) {
             try self.transitionTurnState(.compacting, "force_compacting_history");
         }
 
+        self.emitCompactionHook(
+            .compaction_before,
+            "force",
+            history_len_before,
+            null,
+            estimated_tokens_before,
+            null,
+        );
+
         const compacted = self.forceCompressHistory();
+
+        self.emitCompactionHook(
+            .compaction_after,
+            "force",
+            history_len_before,
+            self.history.items.len,
+            estimated_tokens_before,
+            compacted,
+        );
 
         if (track_state and compacted) {
             try self.transitionTurnState(.thinking, "force_compaction_complete");
@@ -740,6 +789,71 @@ pub const Agent = struct {
                 else => {},
             }
         }
+    }
+
+    fn emitHookSync(self: *Agent, event: HookName, ctx: *HookContext) void {
+        const hook_registry = self.hook_registry orelse return;
+        if (!hook_registry.hasHooks(event)) return;
+
+        var executor = HookExecutor.init(self.allocator, hook_registry);
+        executor.executeSyncOnly(event, ctx);
+    }
+
+    fn emitToolHook(self: *Agent, event: HookName, call: ParsedToolCall, result: ?ToolExecutionResult) void {
+        var ctx = HookContext.init(self.allocator);
+        defer ctx.deinit();
+
+        ctx.setEventData(.{ .string = call.name }) catch return;
+        ctx.setMeta("tool_name", call.name) catch return;
+        if (call.tool_call_id) |tool_call_id| {
+            ctx.setMeta("tool_call_id", tool_call_id) catch return;
+        }
+        if (result) |tool_result| {
+            ctx.setMeta("success", boolToMeta(tool_result.success)) catch return;
+        }
+
+        self.emitHookSync(event, &ctx);
+    }
+
+    fn emitCompactionHook(
+        self: *Agent,
+        event: HookName,
+        mode: []const u8,
+        history_len_before: usize,
+        history_len_after: ?usize,
+        estimated_tokens_before: u64,
+        compacted: ?bool,
+    ) void {
+        var ctx = HookContext.init(self.allocator);
+        defer ctx.deinit();
+
+        var history_before_buf: [32]u8 = undefined;
+        var token_buf: [32]u8 = undefined;
+
+        ctx.setEventData(.{ .string = mode }) catch return;
+        ctx.setMeta("mode", mode) catch return;
+
+        const history_before = std.fmt.bufPrint(&history_before_buf, "{d}", .{history_len_before}) catch return;
+        ctx.setMeta("history_len_before", history_before) catch return;
+
+        const token_count = std.fmt.bufPrint(&token_buf, "{d}", .{estimated_tokens_before}) catch return;
+        ctx.setMeta("estimated_tokens_before", token_count) catch return;
+
+        if (history_len_after) |len_after| {
+            var history_after_buf: [32]u8 = undefined;
+            const history_after = std.fmt.bufPrint(&history_after_buf, "{d}", .{len_after}) catch return;
+            ctx.setMeta("history_len_after", history_after) catch return;
+        }
+
+        if (compacted) |did_compact| {
+            ctx.setMeta("compacted", boolToMeta(did_compact)) catch return;
+        }
+
+        self.emitHookSync(event, &ctx);
+    }
+
+    fn boolToMeta(value: bool) []const u8 {
+        return if (value) "true" else "false";
     }
 
     /// Auto-compact history when it exceeds thresholds.
@@ -1483,102 +1597,109 @@ pub const Agent = struct {
     /// Execute a tool by name lookup.
     /// Parses arguments_json once into a std.json.ObjectMap and passes it to the tool.
     fn executeTool(self: *Agent, call: ParsedToolCall) ToolExecutionResult {
-        // Policy gate: check autonomy and rate limit
-        if (self.policy) |pol| {
-            if (!pol.canAct()) {
-                return .{
-                    .name = call.name,
-                    .output = "Action blocked: agent is in read-only mode",
-                    .success = false,
-                    .tool_call_id = call.tool_call_id,
-                };
-            }
-            const allowed = pol.recordAction() catch true;
-            if (!allowed) {
-                return .{
-                    .name = call.name,
-                    .output = "Rate limit exceeded",
-                    .success = false,
-                    .tool_call_id = call.tool_call_id,
-                };
-            }
-        }
+        self.emitToolHook(.tool_before, call, null);
 
-        // Sandbox gate: check if operation is allowed
-        if (self.sandbox_manager) |sandbox| {
-            if (sandbox.isActive()) {
-                // For file operations, check the path
-                if (std.mem.eql(u8, call.name, "read") or
-                    std.mem.eql(u8, call.name, "read_file"))
-                {
-                    // Could check the path from arguments
-                } else if (std.mem.eql(u8, call.name, "write") or
-                    std.mem.eql(u8, call.name, "write_file"))
-                {
-                    // Could check the path from arguments
-                }
-                // More granular checks would require parsing the arguments
-            }
-        }
-
-        for (self.tools) |t| {
-            if (std.mem.eql(u8, t.name(), call.name)) {
-                // Parse arguments JSON to ObjectMap ONCE
-                const parsed = std.json.parseFromSlice(
-                    std.json.Value,
-                    self.allocator,
-                    call.arguments_json,
-                    .{},
-                ) catch {
-                    return .{
+        const result: ToolExecutionResult = blk: {
+            // Policy gate: check autonomy and rate limit
+            if (self.policy) |pol| {
+                if (!pol.canAct()) {
+                    break :blk .{
                         .name = call.name,
-                        .output = "Invalid arguments JSON",
+                        .output = "Action blocked: agent is in read-only mode",
                         .success = false,
                         .tool_call_id = call.tool_call_id,
                     };
-                };
-                defer parsed.deinit();
+                }
+                const allowed = pol.recordAction() catch true;
+                if (!allowed) {
+                    break :blk .{
+                        .name = call.name,
+                        .output = "Rate limit exceeded",
+                        .success = false,
+                        .tool_call_id = call.tool_call_id,
+                    };
+                }
+            }
 
-                const args: std.json.ObjectMap = switch (parsed.value) {
-                    .object => |o| o,
-                    else => {
-                        return .{
+            // Sandbox gate: check if operation is allowed
+            if (self.sandbox_manager) |sandbox| {
+                if (sandbox.isActive()) {
+                    // For file operations, check the path
+                    if (std.mem.eql(u8, call.name, "read") or
+                        std.mem.eql(u8, call.name, "read_file"))
+                    {
+                        // Could check the path from arguments
+                    } else if (std.mem.eql(u8, call.name, "write") or
+                        std.mem.eql(u8, call.name, "write_file"))
+                    {
+                        // Could check the path from arguments
+                    }
+                    // More granular checks would require parsing the arguments
+                }
+            }
+
+            for (self.tools) |t| {
+                if (std.mem.eql(u8, t.name(), call.name)) {
+                    // Parse arguments JSON to ObjectMap ONCE
+                    const parsed = std.json.parseFromSlice(
+                        std.json.Value,
+                        self.allocator,
+                        call.arguments_json,
+                        .{},
+                    ) catch {
+                        break :blk .{
                             .name = call.name,
-                            .output = "Arguments must be a JSON object",
+                            .output = "Invalid arguments JSON",
                             .success = false,
                             .tool_call_id = call.tool_call_id,
                         };
-                    },
-                };
+                    };
+                    defer parsed.deinit();
 
-                const result = t.execute(self.allocator, args) catch |err| {
-                    return .{
+                    const args: std.json.ObjectMap = switch (parsed.value) {
+                        .object => |o| o,
+                        else => {
+                            break :blk .{
+                                .name = call.name,
+                                .output = "Arguments must be a JSON object",
+                                .success = false,
+                                .tool_call_id = call.tool_call_id,
+                            };
+                        },
+                    };
+
+                    const tool_result = t.execute(self.allocator, args) catch |err| {
+                        break :blk .{
+                            .name = call.name,
+                            .output = @errorName(err),
+                            .success = false,
+                            .owned = false, // @errorName returns static string
+                            .tool_call_id = call.tool_call_id,
+                        };
+                    };
+                    // When result fails, we use error_msg if available.
+                    // The owned flag tracks whether the selected output needs to be freed.
+                    const output_to_use = if (tool_result.success) tool_result.output else (tool_result.error_msg orelse tool_result.output);
+                    break :blk .{
                         .name = call.name,
-                        .output = @errorName(err),
-                        .success = false,
-                        .owned = false, // @errorName returns static string
+                        .output = output_to_use,
+                        .success = tool_result.success,
+                        .owned = tool_result.owned, // Preserve ownership from ToolResult
                         .tool_call_id = call.tool_call_id,
                     };
-                };
-                // When result fails, we use error_msg if available.
-                // The owned flag tracks whether the selected output needs to be freed.
-                const output_to_use = if (result.success) result.output else (result.error_msg orelse result.output);
-                return .{
-                    .name = call.name,
-                    .output = output_to_use,
-                    .success = result.success,
-                    .owned = result.owned, // Preserve ownership from ToolResult
-                    .tool_call_id = call.tool_call_id,
-                };
+                }
             }
-        }
 
-        return .{
-            .name = call.name,
-            .output = "Unknown tool",
-            .success = false,
-            .tool_call_id = call.tool_call_id,
+            break :blk .{
+                .name = call.name,
+                .output = "Unknown tool",
+                .success = false,
+                .tool_call_id = call.tool_call_id,
+            };
         };
+
+        self.emitToolHook(.tool_after, call, result);
+        return result;
     }
 
     /// Build a flat ChatMessage slice from owned history.
@@ -2550,6 +2671,105 @@ fn makeTurnTestAgent(allocator: std.mem.Allocator, provider_i: Provider, tools: 
     };
 }
 
+const AgentHookRecord = struct {
+    event: ?HookName = null,
+    event_data: [32]u8 = [_]u8{0} ** 32,
+    event_data_len: usize = 0,
+    tool_name: [32]u8 = [_]u8{0} ** 32,
+    tool_name_len: usize = 0,
+    tool_call_id: [32]u8 = [_]u8{0} ** 32,
+    tool_call_id_len: usize = 0,
+    mode: [16]u8 = [_]u8{0} ** 16,
+    mode_len: usize = 0,
+    success: ?bool = null,
+    compacted: ?bool = null,
+    history_len_before: ?usize = null,
+    history_len_after: ?usize = null,
+};
+
+var agent_hook_records: [8]AgentHookRecord = undefined;
+var agent_hook_record_count: usize = 0;
+
+fn resetAgentHookRecorder() void {
+    agent_hook_record_count = 0;
+    for (&agent_hook_records) |*record| {
+        record.* = .{};
+    }
+}
+
+fn copyHookValue(dest: []u8, len_out: *usize, value: []const u8) void {
+    const copy_len = @min(dest.len, value.len);
+    @memcpy(dest[0..copy_len], value[0..copy_len]);
+    len_out.* = copy_len;
+}
+
+fn parseBoolHookMeta(value: []const u8) !bool {
+    if (std.mem.eql(u8, value, "true")) return true;
+    if (std.mem.eql(u8, value, "false")) return false;
+    return error.InvalidBoolHookMeta;
+}
+
+fn agentHookRecorder(
+    allocator: std.mem.Allocator,
+    event: HookName,
+    context: *const HookContext,
+) anyerror!void {
+    _ = allocator;
+
+    if (agent_hook_record_count >= agent_hook_records.len) {
+        return error.TooManyAgentHookRecords;
+    }
+
+    var record = &agent_hook_records[agent_hook_record_count];
+    record.* = .{ .event = event };
+
+    switch (context.event_data) {
+        .string => |value| copyHookValue(&record.event_data, &record.event_data_len, value),
+        else => return error.UnexpectedHookEventData,
+    }
+
+    if (context.getMeta("tool_name")) |tool_name| {
+        copyHookValue(&record.tool_name, &record.tool_name_len, tool_name);
+    }
+
+    if (context.getMeta("tool_call_id")) |tool_call_id| {
+        copyHookValue(&record.tool_call_id, &record.tool_call_id_len, tool_call_id);
+    }
+
+    if (context.getMeta("mode")) |mode| {
+        copyHookValue(&record.mode, &record.mode_len, mode);
+    }
+
+    if (context.getMeta("success")) |success| {
+        record.success = try parseBoolHookMeta(success);
+    }
+
+    if (context.getMeta("compacted")) |compacted| {
+        record.compacted = try parseBoolHookMeta(compacted);
+    }
+
+    if (context.getMeta("history_len_before")) |history_len_before| {
+        record.history_len_before = try std.fmt.parseInt(usize, history_len_before, 10);
+    }
+
+    if (context.getMeta("history_len_after")) |history_len_after| {
+        record.history_len_after = try std.fmt.parseInt(usize, history_len_after, 10);
+    }
+
+    agent_hook_record_count += 1;
+}
+
+fn failingAgentHook(
+    allocator: std.mem.Allocator,
+    event: HookName,
+    context: *const HookContext,
+) anyerror!void {
+    _ = allocator;
+    _ = event;
+    _ = context;
+    return error.TestHookFailure;
+}
+
 test "Agent turn wires state machine through tool and compaction paths" {
     const allocator = std.testing.allocator;
 
@@ -2598,6 +2818,140 @@ test "Agent turn wires state machine through tool and compaction paths" {
 
     try std.testing.expect(saw_tool_execution);
     try std.testing.expect(saw_compacting);
+}
+
+test "Agent turn emits tool hooks" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.tool_before, agentHookRecorder));
+    try hook_reg.register(hooks.Hook.init(.tool_after, agentHookRecorder));
+
+    var provider_impl = ScriptedProvider{
+        .steps = &.{
+            .{ .tool_call = .{
+                .id = "call-1",
+                .name = "echo",
+                .arguments_json = "{\"value\":\"42\"}",
+            } },
+            .{ .text = "Final answer" },
+        },
+        .native_tools = true,
+    };
+    var tool_impl = StaticEchoTool{};
+    const tools = [_]Tool{tool_impl.tool()};
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), tools[0..]);
+    defer agent.deinit();
+    agent.hook_registry = &hook_reg;
+
+    resetAgentHookRecorder();
+    const response = try agent.turn("current request");
+    defer allocator.free(response);
+
+    try std.testing.expectEqualStrings("Final answer", response);
+    try std.testing.expectEqual(@as(usize, 1), tool_impl.calls);
+    try std.testing.expectEqual(@as(usize, 2), agent_hook_record_count);
+
+    const before = agent_hook_records[0];
+    try std.testing.expectEqual(HookName.tool_before, before.event.?);
+    try std.testing.expectEqualStrings("echo", before.event_data[0..before.event_data_len]);
+    try std.testing.expectEqualStrings("echo", before.tool_name[0..before.tool_name_len]);
+    try std.testing.expectEqualStrings("call-1", before.tool_call_id[0..before.tool_call_id_len]);
+    try std.testing.expect(before.success == null);
+
+    const after = agent_hook_records[1];
+    try std.testing.expectEqual(HookName.tool_after, after.event.?);
+    try std.testing.expectEqualStrings("echo", after.event_data[0..after.event_data_len]);
+    try std.testing.expectEqualStrings("echo", after.tool_name[0..after.tool_name_len]);
+    try std.testing.expectEqualStrings("call-1", after.tool_call_id[0..after.tool_call_id_len]);
+    try std.testing.expectEqual(true, after.success.?);
+}
+
+test "Agent turn emits compaction hooks" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.compaction_before, agentHookRecorder));
+    try hook_reg.register(hooks.Hook.init(.compaction_after, agentHookRecorder));
+
+    var provider_impl = ScriptedProvider{
+        .steps = &.{
+            .{ .text = "Done" },
+            .{ .text = "- compacted numeric context" },
+        },
+    };
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), &.{});
+    defer agent.deinit();
+    agent.hook_registry = &hook_reg;
+    agent.token_limit = 10;
+    agent.compaction_keep_recent = 1;
+    agent.max_history_messages = 50;
+
+    try agent.history.append(allocator, .{
+        .role = .user,
+        .content = try allocator.dupe(u8, "12345678901234567890"),
+    });
+
+    resetAgentHookRecorder();
+    const response = try agent.turn("go");
+    defer allocator.free(response);
+
+    try std.testing.expectEqualStrings("Done", response);
+    try std.testing.expect(agent.last_turn_compacted);
+    try std.testing.expectEqual(@as(usize, 2), agent_hook_record_count);
+
+    const before = agent_hook_records[0];
+    try std.testing.expectEqual(HookName.compaction_before, before.event.?);
+    try std.testing.expectEqualStrings("auto", before.event_data[0..before.event_data_len]);
+    try std.testing.expectEqualStrings("auto", before.mode[0..before.mode_len]);
+    try std.testing.expect(before.history_len_before != null);
+    try std.testing.expect(before.history_len_before.? > 0);
+    try std.testing.expect(before.compacted == null);
+
+    const after = agent_hook_records[1];
+    try std.testing.expectEqual(HookName.compaction_after, after.event.?);
+    try std.testing.expectEqualStrings("auto", after.event_data[0..after.event_data_len]);
+    try std.testing.expectEqualStrings("auto", after.mode[0..after.mode_len]);
+    try std.testing.expectEqual(true, after.compacted.?);
+    try std.testing.expect(after.history_len_before != null);
+    try std.testing.expect(after.history_len_after != null);
+    try std.testing.expect(after.history_len_after.? < after.history_len_before.?);
+}
+
+test "Agent turn ignores tool hook failures" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.tool_before, failingAgentHook));
+
+    var provider_impl = ScriptedProvider{
+        .steps = &.{
+            .{ .tool_call = .{
+                .id = "call-1",
+                .name = "echo",
+                .arguments_json = "{\"value\":\"42\"}",
+            } },
+            .{ .text = "Final answer" },
+        },
+        .native_tools = true,
+    };
+    var tool_impl = StaticEchoTool{};
+    const tools = [_]Tool{tool_impl.tool()};
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), tools[0..]);
+    defer agent.deinit();
+    agent.hook_registry = &hook_reg;
+
+    const response = try agent.turn("current request");
+    defer allocator.free(response);
+
+    try std.testing.expectEqualStrings("Final answer", response);
+    try std.testing.expectEqual(@as(usize, 1), tool_impl.calls);
 }
 
 test "Agent turn records provider failures in state machine" {
