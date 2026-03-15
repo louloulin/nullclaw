@@ -411,6 +411,21 @@ pub fn allTools(
     sp.* = .{ .manager = opts.subagent_manager };
     try list.append(allocator, sp.tool());
 
+    // Spawn batch tool (parallel subagents)
+    const sbt = try allocator.create(spawn.SpawnBatchTool);
+    sbt.* = .{ .manager = opts.subagent_manager };
+    try list.append(allocator, sbt.tool());
+
+    // Wait for batch tool
+    const wft = try allocator.create(spawn.WaitForBatchTool);
+    wft.* = .{ .manager = opts.subagent_manager };
+    try list.append(allocator, wft.tool());
+
+    // Batch status tool
+    const bst = try allocator.create(spawn.GetBatchStatusTool);
+    bst.* = .{ .manager = opts.subagent_manager };
+    try list.append(allocator, bst.tool());
+
     if (opts.http_enabled) {
         const ht = try allocator.create(http_request.HttpRequestTool);
         ht.* = .{};
@@ -757,17 +772,19 @@ test "all tools includes extras when enabled" {
     defer freeTools(std.testing.allocator, tools);
     // shell + file_read + file_write + file_edit + plan_write + git + image_info
     // + memory_store + memory_recall + memory_forget + delegate + schedule
-    // + spawn + http_request + browser + location + device_location = 17
-    try std.testing.expectEqual(@as(usize, 17), tools.len);
+    // + spawn + spawn_batch + wait_for_batch + batch_status
+    // + http_request + browser + location + device_location = 20
+    try std.testing.expectEqual(@as(usize, 20), tools.len);
 }
 
 test "all tools excludes extras when disabled" {
     const tools = try allTools(std.testing.allocator, "/tmp/yc_test", .{});
     defer freeTools(std.testing.allocator, tools);
     // shell + file_read + file_write + file_edit + plan_write + git + image_info
-    // + memory_store + memory_recall + memory_forget + delegate + schedule + spawn
-    // + location + device_location = 15
-    try std.testing.expectEqual(@as(usize, 15), tools.len);
+    // + memory_store + memory_recall + memory_forget + delegate + schedule
+    // + spawn + spawn_batch + wait_for_batch + batch_status
+    // + location + device_location = 18
+    try std.testing.expectEqual(@as(usize, 18), tools.len);
 }
 
 test {

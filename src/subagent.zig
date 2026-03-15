@@ -3,6 +3,26 @@
 //! Spawns subagents in separate OS threads with restricted tool sets
 //! (no message, spawn, delegate — to prevent infinite loops).
 //! Task results are routed via the event bus as system InboundMessages.
+//!
+//! ## Parallel Execution & Result Aggregation
+//!
+//! The manager supports spawning multiple subagents in parallel and aggregating
+//! their results when all complete. This is useful for parallel task execution
+//! where a single request is split into multiple independent sub-tasks.
+//!
+//! ```zig
+//! // Spawn parallel batch
+//! const batch_id = try mgr.spawnBatch(&.{
+//!     .{ task = "Analyze file A", label = "analyzer-a" },
+//!     .{ task = "Analyze file B", label = "analyzer-b" },
+//!     .{ task = "Analyze file C", label = "analyzer-c" },
+//! }, "channel", "chat123");
+//!
+//! // Wait for all to complete and get aggregated results
+//! if (mgr.waitForBatch(batch_id)) |results| {
+//!     // Process aggregated results
+//! }
+//! ```
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -28,12 +48,52 @@ pub const TaskState = struct {
     started_at: i64,
     completed_at: ?i64 = null,
     thread: ?std.Thread = null,
+    batch_id: ?u64 = null, // Track which batch this task belongs to
 };
 
 pub const SubagentConfig = struct {
     max_iterations: u32 = 15,
     max_concurrent: u32 = 4,
 };
+
+/// A single task in a batch
+pub const BatchTask = struct {
+    task: []const u8,
+    label: []const u8,
+};
+
+/// Result from a single task in a batch
+pub const BatchTaskResult = struct {
+    task_id: u64,
+    label: []const u8,
+    owns_label: bool = false,
+    status: TaskStatus,
+    result: ?[]const u8,
+    error_msg: ?[]const u8,
+};
+
+/// Aggregated results from a batch
+pub const BatchResult = struct {
+    batch_id: u64,
+    tasks: []BatchTaskResult,
+    completed_count: u32,
+    failed_count: u32,
+    total_duration_ms: u64,
+};
+
+/// Batch state for tracking parallel execution
+const BatchState = struct {
+    id: u64,
+    task_ids: []u64,
+    completed_count: u32,
+    started_at: i64,
+    completed_at: ?i64 = null,
+    results: []BatchTaskResult,
+    allocator: Allocator,
+};
+
+/// Aggregation callback type
+pub const AggregationCallback = fn (*BatchResult, ?[]const u8) void;
 
 // ── ThreadContext — passed to each spawned thread ────────────────
 
@@ -56,6 +116,11 @@ pub const SubagentManager = struct {
     config: SubagentConfig,
     bus: ?*bus_mod.Bus,
 
+    // Batch tracking for parallel execution
+    batches: std.AutoHashMapUnmanaged(u64, *BatchState),
+    next_batch_id: u64,
+    batch_mutex: std.Thread.Mutex,
+
     // Context needed for creating providers in subagent threads
     api_key: ?[]const u8,
     default_provider: []const u8,
@@ -77,6 +142,9 @@ pub const SubagentManager = struct {
             .mutex = .{},
             .config = subagent_config,
             .bus = bus,
+            .batches = .{},
+            .next_batch_id = 1,
+            .batch_mutex = .{},
             .api_key = cfg.defaultProviderKey(),
             .default_provider = cfg.default_provider,
             .default_model = cfg.default_model,
@@ -100,6 +168,13 @@ pub const SubagentManager = struct {
             self.allocator.destroy(state);
         }
         self.tasks.deinit(self.allocator);
+
+        // Clean up batches
+        var batch_it = self.batches.iterator();
+        while (batch_it.next()) |entry| {
+            self.destroyBatchState(entry.value_ptr.*);
+        }
+        self.batches.deinit(self.allocator);
     }
 
     /// Spawn a background subagent. Returns task_id immediately.
@@ -109,6 +184,92 @@ pub const SubagentManager = struct {
         label: []const u8,
         origin_channel: []const u8,
         origin_chat_id: []const u8,
+    ) !u64 {
+        return try self.spawnInternal(task, label, origin_channel, origin_chat_id, null);
+    }
+
+    /// Spawn multiple subagents in parallel as a batch. Returns batch_id.
+    /// All tasks in the batch run concurrently (up to max_concurrent limit).
+    /// Use waitForBatch() to get aggregated results when all complete.
+    pub fn spawnBatch(
+        self: *SubagentManager,
+        tasks: []const BatchTask,
+        origin_channel: []const u8,
+        origin_chat_id: []const u8,
+    ) !u64 {
+        if (tasks.len == 0) return error.EmptyBatch;
+
+        // Reject the whole batch up front so we do not partially spawn on the
+        // common concurrency-limit failure path.
+        self.mutex.lock();
+        const running_count = self.getRunningCountLocked();
+        self.mutex.unlock();
+        if (@as(usize, running_count) + tasks.len > @as(usize, self.config.max_concurrent)) {
+            return error.TooManyConcurrentSubagents;
+        }
+
+        self.batch_mutex.lock();
+        const new_batch_id = self.next_batch_id;
+        self.next_batch_id += 1;
+        self.batch_mutex.unlock();
+
+        const task_ids = try self.allocator.alloc(u64, tasks.len);
+        errdefer self.allocator.free(task_ids);
+        @memset(task_ids, 0);
+
+        const results = try self.allocator.alloc(BatchTaskResult, tasks.len);
+        errdefer self.allocator.free(results);
+        for (results) |*res| {
+            res.* = .{
+                .task_id = 0,
+                .label = "",
+                .owns_label = false,
+                .status = .running,
+                .result = null,
+                .error_msg = null,
+            };
+        }
+
+        const batch = try self.allocator.create(BatchState);
+        errdefer self.allocator.destroy(batch);
+        batch.* = .{
+            .id = new_batch_id,
+            .task_ids = task_ids,
+            .completed_count = 0,
+            .started_at = std.time.milliTimestamp(),
+            .results = results,
+            .allocator = self.allocator,
+        };
+
+        try self.batches.put(self.allocator, new_batch_id, batch);
+        errdefer {
+            _ = self.batches.remove(new_batch_id);
+            self.destroyBatchState(batch);
+        }
+
+        // Spawn all tasks in parallel
+        for (tasks, 0..) |batch_task, i| {
+            const task_id = try self.spawnInternal(
+                batch_task.task,
+                batch_task.label,
+                origin_channel,
+                origin_chat_id,
+                new_batch_id,
+            );
+            batch.task_ids[i] = task_id;
+        }
+
+        return new_batch_id;
+    }
+
+    /// Internal spawn that optionally assigns a batch_id
+    fn spawnInternal(
+        self: *SubagentManager,
+        task: []const u8,
+        label: []const u8,
+        origin_channel: []const u8,
+        origin_chat_id: []const u8,
+        batch_id: ?u64,
     ) !u64 {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -124,6 +285,7 @@ pub const SubagentManager = struct {
             .status = .running,
             .label = try self.allocator.dupe(u8, label),
             .started_at = std.time.milliTimestamp(),
+            .batch_id = batch_id,
         };
 
         try self.tasks.put(self.allocator, task_id, state);
@@ -142,6 +304,85 @@ pub const SubagentManager = struct {
         state.thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, subagentThreadFn, .{ctx});
 
         return task_id;
+    }
+
+    /// Wait for all tasks in a batch to complete. Returns aggregated results.
+    /// Blocks until all tasks in the batch are done.
+    pub fn waitForBatch(self: *SubagentManager, batch_id: u64, timeout_ms: ?u64) ?BatchResult {
+        const start_time = std.time.milliTimestamp();
+        const timeout = timeout_ms orelse 300000; // 5 minute default timeout
+
+        while (true) {
+            // Check if batch exists
+            self.batch_mutex.lock();
+            const batch = self.batches.get(batch_id) orelse {
+                self.batch_mutex.unlock();
+                return null;
+            };
+
+            // Check if all tasks completed
+            if (batch.completed_count == batch.task_ids.len) {
+                // Count completed vs failed
+                var completed: u32 = 0;
+                var failed: u32 = 0;
+                for (batch.results) |res| {
+                    if (res.status == .completed) completed += 1;
+                    if (res.status == .failed) failed += 1;
+                }
+
+                // Build the result
+                const result = BatchResult{
+                    .batch_id = batch_id,
+                    .tasks = batch.results,
+                    .completed_count = completed,
+                    .failed_count = failed,
+                    .total_duration_ms = @intCast(std.time.milliTimestamp() - batch.started_at),
+                };
+                self.batch_mutex.unlock();
+                return result;
+            }
+            self.batch_mutex.unlock();
+
+            // Check timeout
+            if (std.time.milliTimestamp() - start_time > @as(i64, @intCast(timeout))) {
+                return null;
+            }
+
+            // Sleep briefly before checking again
+            std.Thread.sleep(50 * std.time.ns_per_ms);
+        }
+    }
+
+    /// Get batch status without blocking. Returns number of completed tasks.
+    pub fn getBatchStatus(self: *SubagentManager, batch_id: u64) ?u32 {
+        self.batch_mutex.lock();
+        defer self.batch_mutex.unlock();
+        const batch = self.batches.get(batch_id) orelse return null;
+        return batch.completed_count;
+    }
+
+    /// Get the total number of tasks in a batch.
+    pub fn getBatchSize(self: *SubagentManager, batch_id: u64) ?u32 {
+        self.batch_mutex.lock();
+        defer self.batch_mutex.unlock();
+        const batch = self.batches.get(batch_id) orelse return null;
+        return @intCast(batch.task_ids.len);
+    }
+
+    /// Check if a batch is complete
+    pub fn isBatchComplete(self: *SubagentManager, batch_id: u64) bool {
+        self.batch_mutex.lock();
+        defer self.batch_mutex.unlock();
+        const batch = self.batches.get(batch_id) orelse return false;
+        return batch.completed_count == batch.task_ids.len;
+    }
+
+    /// Get running count for a specific batch
+    pub fn getBatchRunningCount(self: *SubagentManager, batch_id: u64) u32 {
+        self.batch_mutex.lock();
+        defer self.batch_mutex.unlock();
+        const batch = self.batches.get(batch_id) orelse return 0;
+        return @intCast(batch.task_ids.len - batch.completed_count);
     }
 
     pub fn getTaskStatus(self: *SubagentManager, task_id: u64) ?TaskStatus {
@@ -177,30 +418,82 @@ pub const SubagentManager = struct {
         return count;
     }
 
+    fn destroyBatchState(self: *SubagentManager, batch: *BatchState) void {
+        self.allocator.free(batch.task_ids);
+        for (batch.results) |*res| {
+            if (res.result) |r| self.allocator.free(r);
+            if (res.error_msg) |e| self.allocator.free(e);
+            if (res.owns_label) self.allocator.free(res.label);
+        }
+        self.allocator.free(batch.results);
+        self.allocator.destroy(batch);
+    }
+
     /// Mark a task as completed or failed. Thread-safe.
+    /// If the task is part of a batch, also update batch results.
     fn completeTask(self: *SubagentManager, task_id: u64, result: ?[]const u8, err_msg: ?[]const u8) void {
         // Dupe result/error into manager's allocator (source may be arena-backed)
+        const did_fail = err_msg != null;
         const owned_result = if (result) |r| self.allocator.dupe(u8, r) catch null else null;
         const owned_err = if (err_msg) |e| self.allocator.dupe(u8, e) catch null else null;
 
         var label: []const u8 = "subagent";
+        var batch_id: ?u64 = null;
         {
             self.mutex.lock();
             defer self.mutex.unlock();
             if (self.tasks.get(task_id)) |state| {
-                state.status = if (owned_err != null) .failed else .completed;
+                state.status = if (did_fail) .failed else .completed;
                 state.result = owned_result;
                 state.error_msg = owned_err;
                 state.completed_at = std.time.milliTimestamp();
                 label = state.label;
+                batch_id = state.batch_id;
             }
+        }
+
+        // Update batch results if this task is part of a batch
+        if (batch_id) |bid| {
+            self.batch_mutex.lock();
+            if (self.batches.get(bid)) |batch| {
+                // Find the index for this task
+                for (batch.task_ids, 0..) |tid, i| {
+                    if (tid == task_id) {
+                        const label_copy = self.allocator.dupe(u8, label) catch null;
+                        const batch_result = if (result) |r| self.allocator.dupe(u8, r) catch null else null;
+                        const batch_error = if (err_msg) |e| self.allocator.dupe(u8, e) catch null else null;
+
+                        if (batch.results[i].result) |existing| self.allocator.free(existing);
+                        if (batch.results[i].error_msg) |existing| self.allocator.free(existing);
+                        if (batch.results[i].owns_label) self.allocator.free(batch.results[i].label);
+
+                        batch.results[i] = .{
+                            .task_id = task_id,
+                            .label = label_copy orelse label,
+                            .owns_label = label_copy != null,
+                            .status = if (did_fail) .failed else .completed,
+                            .result = batch_result,
+                            .error_msg = batch_error,
+                        };
+                        batch.completed_count += 1;
+
+                        // Check if batch is complete
+                        if (batch.completed_count == batch.task_ids.len) {
+                            batch.completed_at = std.time.milliTimestamp();
+                            log.info("Batch {} completed with {} tasks", .{ bid, batch.task_ids.len });
+                        }
+                        break;
+                    }
+                }
+            }
+            self.batch_mutex.unlock();
         }
 
         // Route result via bus (outside lock)
         if (self.bus) |b| {
-            const content = if (owned_result) |r|
+            const content = if (result) |r|
                 std.fmt.allocPrint(self.allocator, "[Subagent '{s}' completed]\n{s}", .{ label, r }) catch return
-            else if (owned_err) |e|
+            else if (err_msg) |e|
                 std.fmt.allocPrint(self.allocator, "[Subagent '{s}' failed]\n{s}", .{ label, e }) catch return
             else
                 std.fmt.allocPrint(self.allocator, "[Subagent '{s}' finished]", .{label}) catch return;
@@ -413,4 +706,103 @@ test "SubagentManager completeTask routes via bus" {
     if (bus.consumeInbound()) |msg| {
         msg.deinit(std.testing.allocator);
     }
+}
+
+test "SubagentManager spawnBatch rejects oversized batch before spawning" {
+    const cfg = config_mod.Config{
+        .workspace_dir = "/tmp/yc",
+        .config_path = "/tmp/yc/config.json",
+        .allocator = std.testing.allocator,
+    };
+    var mgr = SubagentManager.init(std.testing.allocator, &cfg, null, .{
+        .max_concurrent = 1,
+    });
+    defer mgr.deinit();
+
+    const batch_tasks = [_]BatchTask{
+        .{ .task = "one", .label = "task-one" },
+        .{ .task = "two", .label = "task-two" },
+    };
+
+    try std.testing.expectError(
+        error.TooManyConcurrentSubagents,
+        mgr.spawnBatch(&batch_tasks, "system", "agent"),
+    );
+    try std.testing.expectEqual(@as(u32, 0), mgr.getRunningCount());
+    try std.testing.expectEqual(@as(usize, 0), mgr.batches.count());
+}
+
+test "SubagentManager completeTask aggregates batch results without aliasing task storage" {
+    const cfg = config_mod.Config{
+        .workspace_dir = "/tmp/yc",
+        .config_path = "/tmp/yc/config.json",
+        .allocator = std.testing.allocator,
+    };
+    var mgr = SubagentManager.init(std.testing.allocator, &cfg, null, .{});
+    defer mgr.deinit();
+
+    const batch = try std.testing.allocator.create(BatchState);
+    batch.* = .{
+        .id = 1,
+        .task_ids = try std.testing.allocator.alloc(u64, 2),
+        .completed_count = 0,
+        .started_at = std.time.milliTimestamp(),
+        .results = try std.testing.allocator.alloc(BatchTaskResult, 2),
+        .allocator = std.testing.allocator,
+    };
+    batch.task_ids[0] = 1;
+    batch.task_ids[1] = 2;
+    for (batch.results) |*res| {
+        res.* = .{
+            .task_id = 0,
+            .label = "",
+            .owns_label = false,
+            .status = .running,
+            .result = null,
+            .error_msg = null,
+        };
+    }
+    try mgr.batches.put(std.testing.allocator, 1, batch);
+
+    const state_one = try std.testing.allocator.create(TaskState);
+    state_one.* = .{
+        .status = .running,
+        .label = try std.testing.allocator.dupe(u8, "task-one"),
+        .started_at = std.time.milliTimestamp(),
+        .batch_id = 1,
+    };
+    try mgr.tasks.put(std.testing.allocator, 1, state_one);
+
+    const state_two = try std.testing.allocator.create(TaskState);
+    state_two.* = .{
+        .status = .running,
+        .label = try std.testing.allocator.dupe(u8, "task-two"),
+        .started_at = std.time.milliTimestamp(),
+        .batch_id = 1,
+    };
+    try mgr.tasks.put(std.testing.allocator, 2, state_two);
+
+    mgr.completeTask(1, "alpha", null);
+    try std.testing.expectEqual(@as(u32, 1), mgr.getBatchStatus(1).?);
+    try std.testing.expectEqual(@as(u32, 1), mgr.getBatchRunningCount(1));
+
+    mgr.completeTask(2, null, "timeout");
+
+    try std.testing.expect(mgr.isBatchComplete(1));
+    const result = mgr.waitForBatch(1, 0).?;
+    try std.testing.expectEqual(@as(u32, 1), result.completed_count);
+    try std.testing.expectEqual(@as(u32, 1), result.failed_count);
+    try std.testing.expectEqual(@as(usize, 2), result.tasks.len);
+
+    try std.testing.expectEqualStrings("task-one", result.tasks[0].label);
+    try std.testing.expect(result.tasks[0].owns_label);
+    try std.testing.expect(result.tasks[0].label.ptr != state_one.label.ptr);
+    try std.testing.expectEqualStrings("alpha", result.tasks[0].result.?);
+    try std.testing.expect(result.tasks[0].result.?.ptr != state_one.result.?.ptr);
+
+    try std.testing.expectEqualStrings("task-two", result.tasks[1].label);
+    try std.testing.expect(result.tasks[1].owns_label);
+    try std.testing.expect(result.tasks[1].label.ptr != state_two.label.ptr);
+    try std.testing.expectEqualStrings("timeout", result.tasks[1].error_msg.?);
+    try std.testing.expect(result.tasks[1].error_msg.?.ptr != state_two.error_msg.?.ptr);
 }
