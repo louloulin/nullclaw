@@ -220,6 +220,55 @@ pub const FollowUpQueue = struct {
     }
 };
 
+/// Streaming statistics for observability (Phase 2.8).
+/// Tracks streaming performance metrics across all turns.
+pub const StreamingStats = struct {
+    /// Number of streaming turns executed.
+    streaming_turns: u64 = 0,
+
+    /// Total number of chunks received across all streaming turns.
+    total_chunks: u64 = 0,
+
+    /// Total bytes received across all streaming turns.
+    total_bytes: u64 = 0,
+
+    /// Total time spent streaming in milliseconds.
+    total_streaming_ms: u64 = 0,
+
+    /// Update stats with a new chunk.
+    pub fn recordChunk(stats: *StreamingStats, chunk_size: usize) void {
+        stats.total_chunks += 1;
+        stats.total_bytes += @intCast(chunk_size);
+    }
+
+    /// Mark the start of a streaming turn.
+    pub fn startTurn(stats: *StreamingStats) void {
+        stats.streaming_turns += 1;
+    }
+
+    /// Record streaming duration for a turn.
+    pub fn recordDuration(stats: *StreamingStats, duration_ms: u64) void {
+        stats.total_streaming_ms += duration_ms;
+    }
+
+    /// Get average chunk size.
+    pub fn avgChunkSize(stats: *StreamingStats) u64 {
+        if (stats.total_chunks == 0) return 0;
+        return stats.total_bytes / stats.total_chunks;
+    }
+
+    /// Get average streaming time per turn.
+    pub fn avgStreamingTimeMs(stats: *StreamingStats) u64 {
+        if (stats.streaming_turns == 0) return 0;
+        return stats.total_streaming_ms / stats.streaming_turns;
+    }
+
+    /// Reset all statistics.
+    pub fn reset(stats: *StreamingStats) void {
+        stats.* = .{};
+    }
+};
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Agent
 // ═══════════════════════════════════════════════════════════════════════════
@@ -309,6 +358,10 @@ pub const Agent = struct {
     /// Last tool execution results for TUI display (Phase 3.6.3).
     /// Stores formatted tool results from the last turn so TUI can display them.
     last_tool_results: ?[]const u8 = null,
+
+    /// Streaming statistics for observability (Phase 2.8).
+    /// Tracks streaming performance metrics across all turns.
+    streaming_stats: StreamingStats = .{},
 
     /// An owned copy of a ChatMessage, where content is heap-allocated.
     pub const OwnedMessage = struct {
@@ -1159,6 +1212,9 @@ pub const Agent = struct {
             var response: ChatResponse = undefined;
             if (is_streaming) {
                 // Phase 2.8: Streaming with retry and exponential backoff
+                // Record streaming turn start for stats
+                self.streaming_stats.startTurn();
+
                 var stream_retry_count: u32 = 0;
                 const max_stream_retries = self.getErrorRecoveryConfig().max_retries;
                 var stream_error: ?anyerror = null;
@@ -1226,6 +1282,13 @@ pub const Agent = struct {
                         .usage = stream_result.usage,
                         .model = stream_result.model,
                     };
+
+                    // Record streaming stats (duration and bytes)
+                    const stream_duration = @as(u64, @intCast(std.time.milliTimestamp() - timer_start));
+                    self.streaming_stats.recordDuration(stream_duration);
+                    if (stream_result.content) |content| {
+                        self.streaming_stats.recordChunk(content.len);
+                    }
 
                     const hook_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - stream_attempt_start)));
                     const response_model = if (response.model.len > 0) response.model else self.model_name;
@@ -3766,6 +3829,48 @@ test "Agent streaming fields can be set" {
 
     try std.testing.expect(agent.stream_callback != null);
     try std.testing.expect(agent.stream_ctx != null);
+}
+
+test "StreamingStats records chunks and duration" {
+    var stats: StreamingStats = .{};
+
+    // Initially all zeros
+    try std.testing.expectEqual(@as(u64, 0), stats.streaming_turns);
+    try std.testing.expectEqual(@as(u64, 0), stats.total_chunks);
+    try std.testing.expectEqual(@as(u64, 0), stats.total_bytes);
+    try std.testing.expectEqual(@as(u64, 0), stats.total_streaming_ms);
+
+    // Record some chunks
+    stats.recordChunk(100);
+    stats.recordChunk(200);
+    stats.recordChunk(150);
+
+    try std.testing.expectEqual(@as(u64, 3), stats.total_chunks);
+    try std.testing.expectEqual(@as(u64, 450), stats.total_bytes);
+    try std.testing.expectEqual(@as(u64, 150), stats.avgChunkSize());
+
+    // Record streaming turn and duration
+    stats.startTurn();
+    stats.recordDuration(1000);
+
+    try std.testing.expectEqual(@as(u64, 1), stats.streaming_turns);
+    try std.testing.expectEqual(@as(u64, 1000), stats.total_streaming_ms);
+    try std.testing.expectEqual(@as(u64, 1000), stats.avgStreamingTimeMs());
+
+    // Another turn
+    stats.startTurn();
+    stats.recordDuration(500);
+
+    try std.testing.expectEqual(@as(u64, 2), stats.streaming_turns);
+    try std.testing.expectEqual(@as(u64, 1500), stats.total_streaming_ms);
+    try std.testing.expectEqual(@as(u64, 750), stats.avgStreamingTimeMs());
+
+    // Reset
+    stats.reset();
+    try std.testing.expectEqual(@as(u64, 0), stats.streaming_turns);
+    try std.testing.expectEqual(@as(u64, 0), stats.total_chunks);
+    try std.testing.expectEqual(@as(u64, 0), stats.total_bytes);
+    try std.testing.expectEqual(@as(u64, 0), stats.total_streaming_ms);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
