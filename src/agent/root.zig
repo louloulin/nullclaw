@@ -852,8 +852,76 @@ pub const Agent = struct {
         self.emitHookSync(event, &ctx);
     }
 
+    fn emitLlmInputHook(
+        self: *Agent,
+        request_kind: []const u8,
+        attempt: u32,
+        messages_count: usize,
+        is_streaming: bool,
+        tools_enabled: bool,
+    ) void {
+        var ctx = HookContext.init(self.allocator);
+        defer ctx.deinit();
+
+        ctx.setEventData(.{ .string = self.model_name }) catch return;
+        ctx.setMeta("provider", self.provider.getName()) catch return;
+        ctx.setMeta("model", self.model_name) catch return;
+        ctx.setMeta("request_kind", request_kind) catch return;
+        ctx.setMeta("streaming", boolToMeta(is_streaming)) catch return;
+        ctx.setMeta("tools_enabled", boolToMeta(tools_enabled)) catch return;
+        setUnsignedHookMeta(&ctx, "attempt", attempt) catch return;
+        setUnsignedHookMeta(&ctx, "messages_count", messages_count) catch return;
+
+        self.emitHookSync(.llm_input, &ctx);
+    }
+
+    fn emitLlmOutputHook(
+        self: *Agent,
+        request_kind: []const u8,
+        attempt: u32,
+        model: []const u8,
+        is_streaming: bool,
+        success: bool,
+        duration_ms: u64,
+        tool_calls_count: ?usize,
+        total_tokens: ?u64,
+        error_name: ?[]const u8,
+    ) void {
+        var ctx = HookContext.init(self.allocator);
+        defer ctx.deinit();
+
+        ctx.setEventData(.{ .string = model }) catch return;
+        ctx.setMeta("provider", self.provider.getName()) catch return;
+        ctx.setMeta("model", model) catch return;
+        ctx.setMeta("request_kind", request_kind) catch return;
+        ctx.setMeta("streaming", boolToMeta(is_streaming)) catch return;
+        ctx.setMeta("success", boolToMeta(success)) catch return;
+        setUnsignedHookMeta(&ctx, "attempt", attempt) catch return;
+        setUnsignedHookMeta(&ctx, "duration_ms", duration_ms) catch return;
+
+        if (tool_calls_count) |count| {
+            setUnsignedHookMeta(&ctx, "tool_calls_count", count) catch return;
+        }
+
+        if (total_tokens) |count| {
+            setUnsignedHookMeta(&ctx, "total_tokens", count) catch return;
+        }
+
+        if (error_name) |err_name| {
+            ctx.setMeta("error", err_name) catch return;
+        }
+
+        self.emitHookSync(.llm_output, &ctx);
+    }
+
     fn boolToMeta(value: bool) []const u8 {
         return if (value) "true" else "false";
+    }
+
+    fn setUnsignedHookMeta(ctx: *HookContext, key: []const u8, value: anytype) !void {
+        var buf: [32]u8 = undefined;
+        const formatted = try std.fmt.bufPrint(&buf, "{d}", .{value});
+        try ctx.setMeta(key, formatted);
     }
 
     /// Auto-compact history when it exceeds thresholds.
@@ -1059,6 +1127,7 @@ pub const Agent = struct {
             // Disable streaming when tools are available - StreamChatResult doesn't support tool_calls
             const has_tools = self.tool_specs.len > 0;
             const is_streaming = !has_tools and self.stream_callback != null and self.provider.supportsStreaming();
+            const tools_enabled = self.provider.supportsNativeTools() and self.tool_specs.len > 0;
 
             // Call provider: streaming (with retry) or blocking (with retry)
             var response: ChatResponse = undefined;
@@ -1069,6 +1138,10 @@ pub const Agent = struct {
                 var stream_error: ?anyerror = null;
 
                 while (true) {
+                    stream_retry_count += 1;
+                    const stream_attempt_start = std.time.milliTimestamp();
+                    self.emitLlmInputHook("turn", stream_retry_count, messages.len, true, tools_enabled);
+
                     const stream_result = self.provider.streamChat(
                         self.allocator,
                         .{
@@ -1085,6 +1158,19 @@ pub const Agent = struct {
                         self.stream_callback.?,
                         self.stream_ctx.?,
                     ) catch |err| {
+                        const hook_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - stream_attempt_start)));
+                        self.emitLlmOutputHook(
+                            "turn",
+                            stream_retry_count,
+                            self.model_name,
+                            true,
+                            false,
+                            hook_duration,
+                            0,
+                            null,
+                            @errorName(err),
+                        );
+
                         const fail_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - timer_start)));
                         const fail_event = ObserverEvent{ .llm_response = .{
                             .provider = self.provider.getName(),
@@ -1096,7 +1182,6 @@ pub const Agent = struct {
                         self.observer.recordEvent(&fail_event);
 
                         // Check if we should retry
-                        stream_retry_count += 1;
                         if (stream_retry_count > max_stream_retries) {
                             stream_error = err;
                             break;
@@ -1115,6 +1200,20 @@ pub const Agent = struct {
                         .usage = stream_result.usage,
                         .model = stream_result.model,
                     };
+
+                    const hook_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - stream_attempt_start)));
+                    const response_model = if (response.model.len > 0) response.model else self.model_name;
+                    self.emitLlmOutputHook(
+                        "turn",
+                        stream_retry_count,
+                        response_model,
+                        true,
+                        true,
+                        hook_duration,
+                        0,
+                        response.usage.total_tokens,
+                        null,
+                    );
                     break;
                 }
 
@@ -1128,6 +1227,10 @@ pub const Agent = struct {
                 var provider_error: ?anyerror = null;
 
                 while (true) {
+                    retry_count += 1;
+                    const attempt_start = std.time.milliTimestamp();
+                    self.emitLlmInputHook("turn", retry_count, messages.len, false, tools_enabled);
+
                     response = self.provider.chat(
                         self.allocator,
                         .{
@@ -1142,6 +1245,19 @@ pub const Agent = struct {
                         self.model_name,
                         self.temperature,
                     ) catch |err| {
+                        const hook_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - attempt_start)));
+                        self.emitLlmOutputHook(
+                            "turn",
+                            retry_count,
+                            self.model_name,
+                            false,
+                            false,
+                            hook_duration,
+                            null,
+                            null,
+                            @errorName(err),
+                        );
+
                         // Record the failed attempt
                         const fail_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - timer_start)));
                         const fail_event = ObserverEvent{ .llm_response = .{
@@ -1154,7 +1270,6 @@ pub const Agent = struct {
                         self.observer.recordEvent(&fail_event);
 
                         // Check if we should retry
-                        retry_count += 1;
                         if (retry_count > max_retries) {
                             provider_error = err;
                             break;
@@ -1189,6 +1304,20 @@ pub const Agent = struct {
                         std.Thread.sleep(delay_ms * std.time.ns_per_ms);
                         continue;
                     };
+
+                    const hook_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - attempt_start)));
+                    const response_model = if (response.model.len > 0) response.model else self.model_name;
+                    self.emitLlmOutputHook(
+                        "turn",
+                        retry_count,
+                        response_model,
+                        false,
+                        true,
+                        hook_duration,
+                        response.tool_calls.len,
+                        response.usage.total_tokens,
+                        null,
+                    );
                     // Success - break out of retry loop
                     break;
                 }
@@ -1515,6 +1644,7 @@ pub const Agent = struct {
         };
         defer self.allocator.free(summary_messages);
 
+        self.emitLlmInputHook("summary", 1, summary_messages.len, false, false);
         var summary_response = self.provider.chat(
             self.allocator,
             .{
@@ -1528,7 +1658,18 @@ pub const Agent = struct {
             },
             self.model_name,
             self.temperature,
-        ) catch {
+        ) catch |err| {
+            self.emitLlmOutputHook(
+                "summary",
+                1,
+                self.model_name,
+                false,
+                false,
+                0,
+                null,
+                null,
+                @errorName(err),
+            );
             const fallback = try std.fmt.allocPrint(self.allocator, "[Tool iteration limit: {d}/{d}] Could not produce a summary. Try /new and repeat your request.", .{ self.max_tool_iterations, self.max_tool_iterations });
             self.transitionTurnState(.waiting_for_user, "tool_iteration_limit_fallback") catch {};
             const complete_event = ObserverEvent{ .turn_complete = {} };
@@ -1536,6 +1677,19 @@ pub const Agent = struct {
             return fallback;
         };
         defer self.freeResponseFields(&summary_response);
+
+        const summary_model = if (summary_response.model.len > 0) summary_response.model else self.model_name;
+        self.emitLlmOutputHook(
+            "summary",
+            1,
+            summary_model,
+            false,
+            true,
+            0,
+            summary_response.tool_calls.len,
+            summary_response.usage.total_tokens,
+            null,
+        );
 
         const summary_text = summary_response.contentOrEmpty();
         const prefixed = try std.fmt.allocPrint(self.allocator, "[Tool iteration limit: {d}/{d}]\n\n{s}", .{ self.max_tool_iterations, self.max_tool_iterations, summary_text });
@@ -2675,6 +2829,14 @@ const AgentHookRecord = struct {
     event: ?HookName = null,
     event_data: [32]u8 = [_]u8{0} ** 32,
     event_data_len: usize = 0,
+    provider: [32]u8 = [_]u8{0} ** 32,
+    provider_len: usize = 0,
+    model: [32]u8 = [_]u8{0} ** 32,
+    model_len: usize = 0,
+    request_kind: [16]u8 = [_]u8{0} ** 16,
+    request_kind_len: usize = 0,
+    error_name: [64]u8 = [_]u8{0} ** 64,
+    error_name_len: usize = 0,
     tool_name: [32]u8 = [_]u8{0} ** 32,
     tool_name_len: usize = 0,
     tool_call_id: [32]u8 = [_]u8{0} ** 32,
@@ -2682,7 +2844,14 @@ const AgentHookRecord = struct {
     mode: [16]u8 = [_]u8{0} ** 16,
     mode_len: usize = 0,
     success: ?bool = null,
+    streaming: ?bool = null,
+    tools_enabled: ?bool = null,
     compacted: ?bool = null,
+    attempt: ?u32 = null,
+    messages_count: ?usize = null,
+    duration_ms: ?u64 = null,
+    tool_calls_count: ?usize = null,
+    total_tokens: ?u64 = null,
     history_len_before: ?usize = null,
     history_len_after: ?usize = null,
 };
@@ -2732,6 +2901,22 @@ fn agentHookRecorder(
         copyHookValue(&record.tool_name, &record.tool_name_len, tool_name);
     }
 
+    if (context.getMeta("provider")) |provider| {
+        copyHookValue(&record.provider, &record.provider_len, provider);
+    }
+
+    if (context.getMeta("model")) |model| {
+        copyHookValue(&record.model, &record.model_len, model);
+    }
+
+    if (context.getMeta("request_kind")) |request_kind| {
+        copyHookValue(&record.request_kind, &record.request_kind_len, request_kind);
+    }
+
+    if (context.getMeta("error")) |error_name| {
+        copyHookValue(&record.error_name, &record.error_name_len, error_name);
+    }
+
     if (context.getMeta("tool_call_id")) |tool_call_id| {
         copyHookValue(&record.tool_call_id, &record.tool_call_id_len, tool_call_id);
     }
@@ -2744,8 +2929,36 @@ fn agentHookRecorder(
         record.success = try parseBoolHookMeta(success);
     }
 
+    if (context.getMeta("streaming")) |streaming| {
+        record.streaming = try parseBoolHookMeta(streaming);
+    }
+
+    if (context.getMeta("tools_enabled")) |tools_enabled| {
+        record.tools_enabled = try parseBoolHookMeta(tools_enabled);
+    }
+
     if (context.getMeta("compacted")) |compacted| {
         record.compacted = try parseBoolHookMeta(compacted);
+    }
+
+    if (context.getMeta("attempt")) |attempt| {
+        record.attempt = try std.fmt.parseInt(u32, attempt, 10);
+    }
+
+    if (context.getMeta("messages_count")) |messages_count| {
+        record.messages_count = try std.fmt.parseInt(usize, messages_count, 10);
+    }
+
+    if (context.getMeta("duration_ms")) |duration_ms| {
+        record.duration_ms = try std.fmt.parseInt(u64, duration_ms, 10);
+    }
+
+    if (context.getMeta("tool_calls_count")) |tool_calls_count| {
+        record.tool_calls_count = try std.fmt.parseInt(usize, tool_calls_count, 10);
+    }
+
+    if (context.getMeta("total_tokens")) |total_tokens| {
+        record.total_tokens = try std.fmt.parseInt(u64, total_tokens, 10);
     }
 
     if (context.getMeta("history_len_before")) |history_len_before| {
@@ -2922,6 +3135,95 @@ test "Agent turn emits compaction hooks" {
     try std.testing.expect(after.history_len_after.? < after.history_len_before.?);
 }
 
+test "Agent turn emits llm hooks" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.llm_input, agentHookRecorder));
+    try hook_reg.register(hooks.Hook.init(.llm_output, agentHookRecorder));
+
+    var provider_impl = ScriptedProvider{
+        .steps = &.{
+            .{ .text = "Final answer" },
+        },
+    };
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), &.{});
+    defer agent.deinit();
+    agent.hook_registry = &hook_reg;
+
+    resetAgentHookRecorder();
+    const response = try agent.turn("current request");
+    defer allocator.free(response);
+
+    try std.testing.expectEqualStrings("Final answer", response);
+    try std.testing.expectEqual(@as(usize, 2), agent_hook_record_count);
+
+    const input = agent_hook_records[0];
+    try std.testing.expectEqual(HookName.llm_input, input.event.?);
+    try std.testing.expectEqualStrings("test-model", input.event_data[0..input.event_data_len]);
+    try std.testing.expectEqualStrings("scripted", input.provider[0..input.provider_len]);
+    try std.testing.expectEqualStrings("test-model", input.model[0..input.model_len]);
+    try std.testing.expectEqualStrings("turn", input.request_kind[0..input.request_kind_len]);
+    try std.testing.expectEqual(false, input.streaming.?);
+    try std.testing.expectEqual(false, input.tools_enabled.?);
+    try std.testing.expectEqual(@as(u32, 1), input.attempt.?);
+    try std.testing.expect(input.messages_count.? >= 2);
+
+    const output = agent_hook_records[1];
+    try std.testing.expectEqual(HookName.llm_output, output.event.?);
+    try std.testing.expectEqualStrings("scripted-model", output.event_data[0..output.event_data_len]);
+    try std.testing.expectEqualStrings("scripted", output.provider[0..output.provider_len]);
+    try std.testing.expectEqualStrings("scripted-model", output.model[0..output.model_len]);
+    try std.testing.expectEqualStrings("turn", output.request_kind[0..output.request_kind_len]);
+    try std.testing.expectEqual(false, output.streaming.?);
+    try std.testing.expectEqual(true, output.success.?);
+    try std.testing.expectEqual(@as(u32, 1), output.attempt.?);
+    try std.testing.expectEqual(@as(usize, 0), output.tool_calls_count.?);
+    try std.testing.expect(output.total_tokens.? > 0);
+    try std.testing.expect(output.duration_ms.? >= 0);
+}
+
+test "Agent turn emits summary llm hooks when tool iterations are exhausted immediately" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.llm_input, agentHookRecorder));
+    try hook_reg.register(hooks.Hook.init(.llm_output, agentHookRecorder));
+
+    var provider_impl = ScriptedProvider{
+        .steps = &.{
+            .{ .text = "Summary answer" },
+        },
+    };
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), &.{});
+    defer agent.deinit();
+    agent.hook_registry = &hook_reg;
+    agent.max_tool_iterations = 0;
+
+    resetAgentHookRecorder();
+    const response = try agent.turn("current request");
+    defer allocator.free(response);
+
+    try std.testing.expect(std.mem.startsWith(u8, response, "[Tool iteration limit: 0/0]"));
+    try std.testing.expectEqual(@as(usize, 2), agent_hook_record_count);
+
+    const input = agent_hook_records[0];
+    try std.testing.expectEqual(HookName.llm_input, input.event.?);
+    try std.testing.expectEqualStrings("summary", input.request_kind[0..input.request_kind_len]);
+    try std.testing.expectEqual(@as(u32, 1), input.attempt.?);
+    try std.testing.expect(input.messages_count.? >= 3);
+
+    const output = agent_hook_records[1];
+    try std.testing.expectEqual(HookName.llm_output, output.event.?);
+    try std.testing.expectEqualStrings("summary", output.request_kind[0..output.request_kind_len]);
+    try std.testing.expectEqual(true, output.success.?);
+    try std.testing.expectEqual(@as(u32, 1), output.attempt.?);
+}
+
 test "Agent turn ignores tool hook failures" {
     const allocator = std.testing.allocator;
     var hook_reg = HookRegistry.init(allocator);
@@ -2952,6 +3254,41 @@ test "Agent turn ignores tool hook failures" {
 
     try std.testing.expectEqualStrings("Final answer", response);
     try std.testing.expectEqual(@as(usize, 1), tool_impl.calls);
+}
+
+test "Agent turn emits failed llm output hook on provider error" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.llm_input, agentHookRecorder));
+    try hook_reg.register(hooks.Hook.init(.llm_output, agentHookRecorder));
+
+    var provider_impl = ScriptedProvider{
+        .steps = &.{
+            .{ .fail = error.ScriptedProviderFailure },
+        },
+    };
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), &.{});
+    defer agent.deinit();
+    agent.hook_registry = &hook_reg;
+
+    resetAgentHookRecorder();
+    try std.testing.expectError(error.ScriptedProviderFailure, agent.turn("hello"));
+    try std.testing.expectEqual(@as(usize, 2), agent_hook_record_count);
+
+    const input = agent_hook_records[0];
+    try std.testing.expectEqual(HookName.llm_input, input.event.?);
+    try std.testing.expectEqualStrings("turn", input.request_kind[0..input.request_kind_len]);
+    try std.testing.expectEqual(@as(u32, 1), input.attempt.?);
+
+    const output = agent_hook_records[1];
+    try std.testing.expectEqual(HookName.llm_output, output.event.?);
+    try std.testing.expectEqualStrings("turn", output.request_kind[0..output.request_kind_len]);
+    try std.testing.expectEqual(false, output.success.?);
+    try std.testing.expectEqualStrings("ScriptedProviderFailure", output.error_name[0..output.error_name_len]);
+    try std.testing.expectEqual(@as(u32, 1), output.attempt.?);
 }
 
 test "Agent turn records provider failures in state machine" {
