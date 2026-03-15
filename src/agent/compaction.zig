@@ -8,6 +8,11 @@ const log = std.log.scoped(.agent);
 const providers = @import("../providers/root.zig");
 const Provider = providers.Provider;
 const ChatMessage = providers.ChatMessage;
+const hooks = @import("../hooks/root.zig");
+const HookName = hooks.HookName;
+const HookContext = hooks.Context;
+const HookRegistry = hooks.HookRegistry;
+const HookExecutor = hooks.HookExecutor;
 
 const Agent = @import("root.zig").Agent;
 const OwnedMessage = Agent.OwnedMessage;
@@ -47,6 +52,7 @@ pub const CompactionConfig = struct {
     max_source_chars: u32 = DEFAULT_COMPACTION_MAX_SOURCE_CHARS,
     token_limit: u64 = DEFAULT_TOKEN_LIMIT,
     max_history_messages: u32 = 50,
+    hook_registry: ?*HookRegistry = null,
 };
 
 /// Shared history pressure evaluation used by live agent code and compaction.
@@ -148,11 +154,11 @@ pub fn autoCompactHistory(
         const mid = start + compact_count / 2;
 
         // Summarize first half
-        const summary_a = try summarizeSlice(allocator, provider, model_name, history.items, start, mid, config);
+        const summary_a = try summarizeSlice(allocator, provider, model_name, history.items, start, mid, config, 1);
         defer allocator.free(summary_a);
 
         // Summarize second half
-        const summary_b = try summarizeSlice(allocator, provider, model_name, history.items, mid, compact_end, config);
+        const summary_b = try summarizeSlice(allocator, provider, model_name, history.items, mid, compact_end, config, 2);
         defer allocator.free(summary_b);
 
         // Merge the two summaries
@@ -170,7 +176,7 @@ pub fn autoCompactHistory(
         }
 
         break :blk merged;
-    } else try summarizeSlice(allocator, provider, model_name, history.items, start, compact_end, config);
+    } else try summarizeSlice(allocator, provider, model_name, history.items, start, compact_end, config, 1);
     defer allocator.free(summary);
 
     // Create the compaction summary message
@@ -327,6 +333,7 @@ fn summarizeSlice(
     start: usize,
     end: usize,
     config: CompactionConfig,
+    attempt: u32,
 ) ![]u8 {
     const transcript = try buildCompactionTranscript(allocator, history_items, start, end, config.max_source_chars);
     defer allocator.free(transcript);
@@ -341,6 +348,8 @@ fn summarizeSlice(
     };
 
     const messages_slice = summary_messages[0..2];
+    emitCompactionLlmInputHook(allocator, config.hook_registry, provider, model_name, attempt, messages_slice.len);
+    const request_started_ms = std.time.milliTimestamp();
 
     const summary_resp = provider.chat(
         allocator,
@@ -352,7 +361,9 @@ fn summarizeSlice(
         },
         model_name,
         0.2,
-    ) catch {
+    ) catch |err| {
+        const duration_ms = elapsedDurationMs(request_started_ms);
+        emitCompactionLlmOutputHook(allocator, config.hook_registry, provider, model_name, attempt, false, duration_ms, null, null, @errorName(err));
         // Fallback: use a local truncation of the transcript
         const max_len = @min(transcript.len, config.max_summary_chars);
         return try allocator.dupe(u8, transcript[0..max_len]);
@@ -368,9 +379,104 @@ fn summarizeSlice(
         }
     }
 
+    const duration_ms = elapsedDurationMs(request_started_ms);
+    const summary_model = if (summary_resp.model.len > 0) summary_resp.model else model_name;
+    emitCompactionLlmOutputHook(
+        allocator,
+        config.hook_registry,
+        provider,
+        summary_model,
+        attempt,
+        true,
+        duration_ms,
+        summary_resp.tool_calls.len,
+        summary_resp.usage.total_tokens,
+        null,
+    );
+
     const raw_summary = summary_resp.contentOrEmpty();
     const max_len = @min(raw_summary.len, config.max_summary_chars);
     return try allocator.dupe(u8, raw_summary[0..max_len]);
+}
+
+fn emitHookSync(allocator: std.mem.Allocator, hook_registry: ?*HookRegistry, event: HookName, ctx: *HookContext) void {
+    const registry = hook_registry orelse return;
+    if (!registry.hasHooks(event)) return;
+
+    var executor = HookExecutor.init(allocator, registry);
+    executor.executeSyncOnly(event, ctx);
+}
+
+fn emitCompactionLlmInputHook(
+    allocator: std.mem.Allocator,
+    hook_registry: ?*HookRegistry,
+    provider: Provider,
+    model_name: []const u8,
+    attempt: u32,
+    messages_count: usize,
+) void {
+    var ctx = HookContext.init(allocator);
+    defer ctx.deinit();
+
+    ctx.setEventData(.{ .string = model_name }) catch return;
+    ctx.setMeta("provider", provider.getName()) catch return;
+    ctx.setMeta("model", model_name) catch return;
+    ctx.setMeta("request_kind", "compaction") catch return;
+    ctx.setMeta("streaming", "false") catch return;
+    ctx.setMeta("tools_enabled", "false") catch return;
+    setUnsignedHookMeta(&ctx, "attempt", attempt) catch return;
+    setUnsignedHookMeta(&ctx, "messages_count", messages_count) catch return;
+
+    emitHookSync(allocator, hook_registry, .llm_input, &ctx);
+}
+
+fn emitCompactionLlmOutputHook(
+    allocator: std.mem.Allocator,
+    hook_registry: ?*HookRegistry,
+    provider: Provider,
+    model_name: []const u8,
+    attempt: u32,
+    success: bool,
+    duration_ms: u64,
+    tool_calls_count: ?usize,
+    total_tokens: ?u64,
+    error_name: ?[]const u8,
+) void {
+    var ctx = HookContext.init(allocator);
+    defer ctx.deinit();
+
+    ctx.setEventData(.{ .string = model_name }) catch return;
+    ctx.setMeta("provider", provider.getName()) catch return;
+    ctx.setMeta("model", model_name) catch return;
+    ctx.setMeta("request_kind", "compaction") catch return;
+    ctx.setMeta("streaming", "false") catch return;
+    ctx.setMeta("success", if (success) "true" else "false") catch return;
+    setUnsignedHookMeta(&ctx, "attempt", attempt) catch return;
+    setUnsignedHookMeta(&ctx, "duration_ms", duration_ms) catch return;
+
+    if (tool_calls_count) |count| {
+        setUnsignedHookMeta(&ctx, "tool_calls_count", count) catch return;
+    }
+
+    if (total_tokens) |count| {
+        setUnsignedHookMeta(&ctx, "total_tokens", count) catch return;
+    }
+
+    if (error_name) |name| {
+        ctx.setMeta("error", name) catch return;
+    }
+
+    emitHookSync(allocator, hook_registry, .llm_output, &ctx);
+}
+
+fn setUnsignedHookMeta(ctx: *HookContext, key: []const u8, value: anytype) !void {
+    var buf: [32]u8 = undefined;
+    const formatted = try std.fmt.bufPrint(&buf, "{d}", .{value});
+    try ctx.setMeta(key, formatted);
+}
+
+fn elapsedDurationMs(start_ms: i64) u64 {
+    return @as(u64, @intCast(@max(0, std.time.milliTimestamp() - start_ms)));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

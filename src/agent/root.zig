@@ -932,6 +932,7 @@ pub const Agent = struct {
             .max_source_chars = self.compaction_max_source_chars,
             .token_limit = self.token_limit,
             .max_history_messages = self.max_history_messages,
+            .hook_registry = self.hook_registry,
         });
     }
 
@@ -3222,6 +3223,118 @@ test "Agent turn emits summary llm hooks when tool iterations are exhausted imme
     try std.testing.expectEqualStrings("summary", output.request_kind[0..output.request_kind_len]);
     try std.testing.expectEqual(true, output.success.?);
     try std.testing.expectEqual(@as(u32, 1), output.attempt.?);
+}
+
+test "Agent turn emits compaction llm hooks during auto-compaction" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.llm_input, agentHookRecorder));
+    try hook_reg.register(hooks.Hook.init(.llm_output, agentHookRecorder));
+
+    var provider_impl = ScriptedProvider{
+        .steps = &.{
+            .{ .text = "Done" },
+            .{ .text = "- compacted numeric context" },
+        },
+    };
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), &.{});
+    defer agent.deinit();
+    agent.hook_registry = &hook_reg;
+    agent.token_limit = 10;
+    agent.compaction_keep_recent = 1;
+    agent.max_history_messages = 50;
+
+    try agent.history.append(allocator, .{
+        .role = .user,
+        .content = try allocator.dupe(u8, "12345678901234567890"),
+    });
+
+    resetAgentHookRecorder();
+    const response = try agent.turn("go");
+    defer allocator.free(response);
+
+    try std.testing.expectEqualStrings("Done", response);
+    try std.testing.expect(agent.last_turn_compacted);
+    try std.testing.expectEqual(@as(usize, 4), agent_hook_record_count);
+
+    const compaction_input = agent_hook_records[2];
+    try std.testing.expectEqual(HookName.llm_input, compaction_input.event.?);
+    try std.testing.expectEqualStrings("test-model", compaction_input.event_data[0..compaction_input.event_data_len]);
+    try std.testing.expectEqualStrings("scripted", compaction_input.provider[0..compaction_input.provider_len]);
+    try std.testing.expectEqualStrings("test-model", compaction_input.model[0..compaction_input.model_len]);
+    try std.testing.expectEqualStrings("compaction", compaction_input.request_kind[0..compaction_input.request_kind_len]);
+    try std.testing.expectEqual(false, compaction_input.streaming.?);
+    try std.testing.expectEqual(false, compaction_input.tools_enabled.?);
+    try std.testing.expectEqual(@as(u32, 1), compaction_input.attempt.?);
+    try std.testing.expectEqual(@as(usize, 2), compaction_input.messages_count.?);
+
+    const compaction_output = agent_hook_records[3];
+    try std.testing.expectEqual(HookName.llm_output, compaction_output.event.?);
+    try std.testing.expectEqualStrings("scripted-model", compaction_output.event_data[0..compaction_output.event_data_len]);
+    try std.testing.expectEqualStrings("scripted", compaction_output.provider[0..compaction_output.provider_len]);
+    try std.testing.expectEqualStrings("scripted-model", compaction_output.model[0..compaction_output.model_len]);
+    try std.testing.expectEqualStrings("compaction", compaction_output.request_kind[0..compaction_output.request_kind_len]);
+    try std.testing.expectEqual(false, compaction_output.streaming.?);
+    try std.testing.expectEqual(true, compaction_output.success.?);
+    try std.testing.expectEqual(@as(u32, 1), compaction_output.attempt.?);
+    try std.testing.expectEqual(@as(usize, 0), compaction_output.tool_calls_count.?);
+    try std.testing.expect(compaction_output.total_tokens.? > 0);
+    try std.testing.expect(compaction_output.duration_ms.? >= 0);
+}
+
+test "Agent turn emits failed compaction llm output hook when summarizer falls back" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.llm_input, agentHookRecorder));
+    try hook_reg.register(hooks.Hook.init(.llm_output, agentHookRecorder));
+
+    var provider_impl = ScriptedProvider{
+        .steps = &.{
+            .{ .text = "Done" },
+            .{ .fail = error.ScriptedProviderFailure },
+        },
+    };
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), &.{});
+    defer agent.deinit();
+    agent.hook_registry = &hook_reg;
+    agent.token_limit = 10;
+    agent.compaction_keep_recent = 1;
+    agent.max_history_messages = 50;
+
+    try agent.history.append(allocator, .{
+        .role = .user,
+        .content = try allocator.dupe(u8, "12345678901234567890"),
+    });
+
+    resetAgentHookRecorder();
+    const response = try agent.turn("go");
+    defer allocator.free(response);
+
+    try std.testing.expectEqualStrings("Done", response);
+    try std.testing.expect(agent.last_turn_compacted);
+    try std.testing.expectEqual(@as(usize, 4), agent_hook_record_count);
+
+    const compaction_input = agent_hook_records[2];
+    try std.testing.expectEqual(HookName.llm_input, compaction_input.event.?);
+    try std.testing.expectEqualStrings("compaction", compaction_input.request_kind[0..compaction_input.request_kind_len]);
+    try std.testing.expectEqual(@as(u32, 1), compaction_input.attempt.?);
+    try std.testing.expectEqual(@as(usize, 2), compaction_input.messages_count.?);
+
+    const compaction_output = agent_hook_records[3];
+    try std.testing.expectEqual(HookName.llm_output, compaction_output.event.?);
+    try std.testing.expectEqualStrings("test-model", compaction_output.event_data[0..compaction_output.event_data_len]);
+    try std.testing.expectEqualStrings("test-model", compaction_output.model[0..compaction_output.model_len]);
+    try std.testing.expectEqualStrings("compaction", compaction_output.request_kind[0..compaction_output.request_kind_len]);
+    try std.testing.expectEqual(false, compaction_output.success.?);
+    try std.testing.expectEqualStrings("ScriptedProviderFailure", compaction_output.error_name[0..compaction_output.error_name_len]);
+    try std.testing.expectEqual(@as(u32, 1), compaction_output.attempt.?);
+    try std.testing.expect(compaction_output.duration_ms.? >= 0);
 }
 
 test "Agent turn ignores tool hook failures" {
