@@ -156,6 +156,13 @@ pub const SessionManager = struct {
         }
 
         try self.sessions.put(self.allocator, owned_key, session);
+
+        // Emit session_start hook for new sessions
+        self.emitSessionStartHook(owned_key, owned_agent_id, channel_type);
+
+        // Emit agent_start hook for the new agent
+        self.emitAgentStartHook(owned_agent_id, owned_key);
+
         return session;
     }
 
@@ -217,6 +224,57 @@ pub const SessionManager = struct {
         self.emitHookSync(.message_received, &ctx);
     }
 
+    fn emitSessionStartHook(self: *SessionManager, session_key: []const u8, agent_id: []const u8, channel_type: []const u8) void {
+        var ctx = HookContext.init(self.allocator);
+        defer ctx.deinit();
+
+        ctx.setEventData(.{ .string = session_key }) catch return;
+        ctx.setMeta("session_key", session_key) catch return;
+        ctx.setMeta("agent_id", agent_id) catch return;
+        ctx.setMeta("channel", channel_type) catch return;
+        ctx.setMeta("action", "start") catch return;
+
+        self.emitHookSync(.session_start, &ctx);
+    }
+
+    fn emitSessionEndHook(self: *SessionManager, session_key: []const u8, agent_id: []const u8, duration_secs: u64) void {
+        var ctx = HookContext.init(self.allocator);
+        defer ctx.deinit();
+
+        ctx.setEventData(.{ .string = session_key }) catch return;
+        ctx.setMeta("session_key", session_key) catch return;
+        ctx.setMeta("agent_id", agent_id) catch return;
+        ctx.setMeta("action", "end") catch return;
+        setUnsignedHookMeta(&ctx, "duration_secs", duration_secs) catch return;
+
+        self.emitHookSync(.session_end, &ctx);
+    }
+
+    fn emitAgentStartHook(self: *SessionManager, agent_id: []const u8, session_key: []const u8) void {
+        var ctx = HookContext.init(self.allocator);
+        defer ctx.deinit();
+
+        ctx.setEventData(.{ .string = agent_id }) catch return;
+        ctx.setMeta("agent_id", agent_id) catch return;
+        ctx.setMeta("session_key", session_key) catch return;
+        ctx.setMeta("action", "start") catch return;
+
+        self.emitHookSync(.agent_start, &ctx);
+    }
+
+    fn emitAgentEndHook(self: *SessionManager, agent_id: []const u8, session_key: []const u8, duration_secs: u64) void {
+        var ctx = HookContext.init(self.allocator);
+        defer ctx.deinit();
+
+        ctx.setEventData(.{ .string = agent_id }) catch return;
+        ctx.setMeta("agent_id", agent_id) catch return;
+        ctx.setMeta("session_key", session_key) catch return;
+        ctx.setMeta("action", "end") catch return;
+        setUnsignedHookMeta(&ctx, "duration_secs", duration_secs) catch return;
+
+        self.emitHookSync(.agent_end, &ctx);
+    }
+
     /// Number of active sessions.
     pub fn sessionCount(self: *SessionManager) usize {
         self.mutex.lock();
@@ -248,6 +306,13 @@ pub const SessionManager = struct {
         for (to_remove.items) |key| {
             if (self.sessions.fetchRemove(key)) |kv| {
                 const session = kv.value;
+                // Emit session_end hook before destroying the session
+                const duration_secs: u64 = @intCast(@max(0, now - session.created_at));
+                self.emitSessionEndHook(session.session_key, session.agent_id, duration_secs);
+
+                // Emit agent_end hook before destroying the agent
+                self.emitAgentEndHook(session.agent_id, session.session_key, duration_secs);
+
                 session.deinit(self.allocator);
                 self.allocator.destroy(session);
                 evicted += 1;
@@ -270,6 +335,12 @@ const SessionHookRecord = struct {
     channel_len: usize = 0,
     session_key: [64]u8 = [_]u8{0} ** 64,
     session_key_len: usize = 0,
+    agent_id: [32]u8 = [_]u8{0} ** 32,
+    agent_id_len: usize = 0,
+    action: [16]u8 = [_]u8{0} ** 16,
+    action_len: usize = 0,
+    duration_secs: [16]u8 = [_]u8{0} ** 16,
+    duration_secs_len: usize = 0,
     message: [64]u8 = [_]u8{0} ** 64,
     message_len: usize = 0,
     provider: [16]u8 = [_]u8{0} ** 16,
@@ -303,6 +374,15 @@ fn recordSessionHook(_: Allocator, event: HookName, context: *const hooks.Contex
         }
         if (context.getMeta("session_key")) |session_key| {
             record.session_key_len = copyHookField(record.session_key[0..], session_key);
+        }
+        if (context.getMeta("agent_id")) |agent_id| {
+            record.agent_id_len = copyHookField(record.agent_id[0..], agent_id);
+        }
+        if (context.getMeta("action")) |action| {
+            record.action_len = copyHookField(record.action[0..], action);
+        }
+        if (context.getMeta("duration_secs")) |duration_secs| {
+            record.duration_secs_len = copyHookField(record.duration_secs[0..], duration_secs);
         }
         if (context.getMeta("provider")) |provider| {
             record.provider_len = copyHookField(record.provider[0..], provider);
@@ -688,6 +768,245 @@ test "processMessage ignores failing llm hook when session manager has hook regi
     try testing.expectEqual(@as(usize, 1), session_hook_count);
     try testing.expectEqual(HookName.llm_output, session_hook_records[0].event.?);
     try testing.expectEqualStrings("true", session_hook_records[0].success[0..session_hook_records[0].success_len]);
+}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle hook tests
+// ---------------------------------------------------------------------------
+
+test "getOrCreate emits session_start hook when session manager has hook registry" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var hook_reg = HookRegistry.init(testing.allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.session_start, recordSessionHook));
+    ctx.sm.hook_registry = &hook_reg;
+    resetSessionHookRecords();
+
+    const session = try ctx.sm.getOrCreate("telegram", "hooks:session_start");
+    try testing.expect(session.turn_count == 0);
+
+    try testing.expectEqual(@as(usize, 1), session_hook_count);
+    try testing.expectEqual(HookName.session_start, session_hook_records[0].event.?);
+    try testing.expectEqualStrings("hooks:session_start", session_hook_records[0].session_key[0..session_hook_records[0].session_key_len]);
+    try testing.expectEqualStrings("mock_agent", session_hook_records[0].agent_id[0..session_hook_records[0].agent_id_len]);
+    try testing.expectEqualStrings("telegram", session_hook_records[0].channel[0..session_hook_records[0].channel_len]);
+    try testing.expectEqualStrings("start", session_hook_records[0].action[0..session_hook_records[0].action_len]);
+}
+
+test "getOrCreate does not emit session_start for existing session" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var hook_reg = HookRegistry.init(testing.allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.session_start, recordSessionHook));
+    ctx.sm.hook_registry = &hook_reg;
+    resetSessionHookRecords();
+
+    // First call creates session and emits session_start
+    _ = try ctx.sm.getOrCreate("telegram", "reuse:session");
+    try testing.expectEqual(@as(usize, 1), session_hook_count);
+
+    // Second call reuses session - should NOT emit session_start again
+    resetSessionHookRecords();
+    _ = try ctx.sm.getOrCreate("telegram", "reuse:session");
+    try testing.expectEqual(@as(usize, 0), session_hook_count);
+}
+
+test "getOrCreate ignores failing session_start hook" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var hook_reg = HookRegistry.init(testing.allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.session_start, failingSessionHook));
+    ctx.sm.hook_registry = &hook_reg;
+    resetSessionHookRecords();
+
+    // Should succeed despite hook failure
+    const session = try ctx.sm.getOrCreate("telegram", "hooks:failing_start");
+    try testing.expect(session.turn_count == 0);
+    try testing.expectEqual(@as(usize, 0), session_hook_count); // hook failed, not recorded
+}
+
+test "evictIdle emits session_end hook when session manager has hook registry" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var hook_reg = HookRegistry.init(testing.allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.session_end, recordSessionHook));
+    ctx.sm.hook_registry = &hook_reg;
+    resetSessionHookRecords();
+
+    const session = try ctx.sm.getOrCreate("telegram", "hooks:session_end");
+    // Force session to be old enough to evict
+    session.last_active = std.time.timestamp() - 1000;
+
+    const evicted = ctx.sm.evictIdle(500);
+    try testing.expectEqual(@as(usize, 1), evicted);
+    try testing.expectEqual(@as(usize, 0), ctx.sm.sessionCount());
+
+    try testing.expectEqual(@as(usize, 1), session_hook_count);
+    try testing.expectEqual(HookName.session_end, session_hook_records[0].event.?);
+    try testing.expectEqualStrings("hooks:session_end", session_hook_records[0].session_key[0..session_hook_records[0].session_key_len]);
+    try testing.expectEqualStrings("mock_agent", session_hook_records[0].agent_id[0..session_hook_records[0].agent_id_len]);
+    try testing.expectEqualStrings("end", session_hook_records[0].action[0..session_hook_records[0].action_len]);
+    try testing.expect(session_hook_records[0].duration_secs_len > 0);
+}
+
+test "evictIdle ignores failing session_end hook" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var hook_reg = HookRegistry.init(testing.allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.session_end, failingSessionHook));
+    ctx.sm.hook_registry = &hook_reg;
+    resetSessionHookRecords();
+
+    const session = try ctx.sm.getOrCreate("telegram", "hooks:failing_end");
+    // Force session to be old enough to evict
+    session.last_active = std.time.timestamp() - 1000;
+
+    // Should succeed and evict despite hook failure
+    const evicted = ctx.sm.evictIdle(500);
+    try testing.expectEqual(@as(usize, 1), evicted);
+    try testing.expectEqual(@as(usize, 0), ctx.sm.sessionCount());
+    try testing.expectEqual(@as(usize, 0), session_hook_count); // hook failed, not recorded
+}
+
+test "getOrCreate emits agent_start hook when session manager has hook registry" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var hook_reg = HookRegistry.init(testing.allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.agent_start, recordSessionHook));
+    ctx.sm.hook_registry = &hook_reg;
+    resetSessionHookRecords();
+
+    _ = try ctx.sm.getOrCreate("telegram", "hooks:agent_start");
+
+    try testing.expectEqual(@as(usize, 1), session_hook_count);
+    try testing.expectEqual(HookName.agent_start, session_hook_records[0].event.?);
+    try testing.expectEqualStrings("hooks:agent_start", session_hook_records[0].session_key[0..session_hook_records[0].session_key_len]);
+    try testing.expectEqualStrings("mock_agent", session_hook_records[0].agent_id[0..session_hook_records[0].agent_id_len]);
+    try testing.expectEqualStrings("start", session_hook_records[0].action[0..session_hook_records[0].action_len]);
+}
+
+test "getOrCreate does not emit agent_start hook when session already exists" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var hook_reg = HookRegistry.init(testing.allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.agent_start, recordSessionHook));
+    ctx.sm.hook_registry = &hook_reg;
+
+    // Create session first
+    _ = try ctx.sm.getOrCreate("telegram", "hooks:agent_reuse");
+    resetSessionHookRecords();
+
+    // Reuse existing session - should NOT emit agent_start again
+    _ = try ctx.sm.getOrCreate("telegram", "hooks:agent_reuse");
+
+    try testing.expectEqual(@as(usize, 0), session_hook_count);
+}
+
+test "getOrCreate ignores failing agent_start hook" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var hook_reg = HookRegistry.init(testing.allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.agent_start, failingSessionHook));
+    ctx.sm.hook_registry = &hook_reg;
+    resetSessionHookRecords();
+
+    // Should succeed despite hook failure
+    _ = try ctx.sm.getOrCreate("telegram", "hooks:failing_start");
+
+    try testing.expectEqual(@as(usize, 0), session_hook_count); // hook failed, not recorded
+}
+
+test "evictIdle emits agent_end hook when session manager has hook registry" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var hook_reg = HookRegistry.init(testing.allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.agent_end, recordSessionHook));
+    ctx.sm.hook_registry = &hook_reg;
+    resetSessionHookRecords();
+
+    const session = try ctx.sm.getOrCreate("telegram", "hooks:agent_end");
+    // Force session to be old enough to evict
+    session.last_active = std.time.timestamp() - 1000;
+
+    const evicted = ctx.sm.evictIdle(500);
+    try testing.expectEqual(@as(usize, 1), evicted);
+    try testing.expectEqual(@as(usize, 0), ctx.sm.sessionCount());
+
+    try testing.expectEqual(@as(usize, 1), session_hook_count);
+    try testing.expectEqual(HookName.agent_end, session_hook_records[0].event.?);
+    try testing.expectEqualStrings("hooks:agent_end", session_hook_records[0].session_key[0..session_hook_records[0].session_key_len]);
+    try testing.expectEqualStrings("mock_agent", session_hook_records[0].agent_id[0..session_hook_records[0].agent_id_len]);
+    try testing.expectEqualStrings("end", session_hook_records[0].action[0..session_hook_records[0].action_len]);
+    try testing.expect(session_hook_records[0].duration_secs_len > 0);
+}
+
+test "evictIdle ignores failing agent_end hook" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var hook_reg = HookRegistry.init(testing.allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.agent_end, failingSessionHook));
+    ctx.sm.hook_registry = &hook_reg;
+    resetSessionHookRecords();
+
+    const session = try ctx.sm.getOrCreate("telegram", "hooks:failing_agent_end");
+    // Force session to be old enough to evict
+    session.last_active = std.time.timestamp() - 1000;
+
+    // Should succeed and evict despite hook failure
+    const evicted = ctx.sm.evictIdle(500);
+    try testing.expectEqual(@as(usize, 1), evicted);
+    try testing.expectEqual(@as(usize, 0), ctx.sm.sessionCount());
+    try testing.expectEqual(@as(usize, 0), session_hook_count); // hook failed, not recorded
 }
 
 // ---------------------------------------------------------------------------
