@@ -25,6 +25,8 @@ const tools_mod = @import("tools/root.zig");
 const Tool = tools_mod.Tool;
 const SecurityPolicy = @import("security/policy.zig").SecurityPolicy;
 const hooks = @import("hooks/root.zig");
+const HookContext = hooks.Context;
+const HookExecutor = hooks.HookExecutor;
 const HookName = hooks.HookName;
 const HookRegistry = hooks.HookRegistry;
 
@@ -165,6 +167,7 @@ pub const SessionManager = struct {
         session.mutex.lock();
         defer session.mutex.unlock();
 
+        self.emitMessageReceivedHook(channel_type, session_key, content);
         const response = try session.agent.turn(content);
         session.turn_count += 1;
         session.last_active = std.time.timestamp();
@@ -192,6 +195,26 @@ pub const SessionManager = struct {
         }
 
         return response;
+    }
+
+    fn emitHookSync(self: *SessionManager, event: HookName, ctx: *HookContext) void {
+        const hook_registry = self.hook_registry orelse return;
+        if (!hook_registry.hasHooks(event)) return;
+
+        var executor = HookExecutor.init(self.allocator, hook_registry);
+        executor.executeSyncOnly(event, ctx);
+    }
+
+    fn emitMessageReceivedHook(self: *SessionManager, channel_type: []const u8, session_key: []const u8, content: []const u8) void {
+        var ctx = HookContext.init(self.allocator);
+        defer ctx.deinit();
+
+        ctx.setEventData(.{ .string = content }) catch return;
+        ctx.setMeta("channel", channel_type) catch return;
+        ctx.setMeta("session_key", session_key) catch return;
+        setUnsignedHookMeta(&ctx, "message_chars", content.len) catch return;
+
+        self.emitHookSync(.message_received, &ctx);
     }
 
     /// Number of active sessions.
@@ -243,6 +266,12 @@ const testing = std.testing;
 
 const SessionHookRecord = struct {
     event: ?HookName = null,
+    channel: [16]u8 = [_]u8{0} ** 16,
+    channel_len: usize = 0,
+    session_key: [64]u8 = [_]u8{0} ** 64,
+    session_key_len: usize = 0,
+    message: [64]u8 = [_]u8{0} ** 64,
+    message_len: usize = 0,
     provider: [16]u8 = [_]u8{0} ** 16,
     provider_len: usize = 0,
     request_kind: [16]u8 = [_]u8{0} ** 16,
@@ -269,6 +298,12 @@ fn recordSessionHook(_: Allocator, event: HookName, context: *const hooks.Contex
     if (session_hook_count < session_hook_records.len) {
         var record = &session_hook_records[session_hook_count];
         record.event = event;
+        if (context.getMeta("channel")) |channel| {
+            record.channel_len = copyHookField(record.channel[0..], channel);
+        }
+        if (context.getMeta("session_key")) |session_key| {
+            record.session_key_len = copyHookField(record.session_key[0..], session_key);
+        }
         if (context.getMeta("provider")) |provider| {
             record.provider_len = copyHookField(record.provider[0..], provider);
         }
@@ -278,8 +313,20 @@ fn recordSessionHook(_: Allocator, event: HookName, context: *const hooks.Contex
         if (context.getMeta("success")) |success| {
             record.success_len = copyHookField(record.success[0..], success);
         }
+        switch (context.event_data) {
+            .string => |message| {
+                record.message_len = copyHookField(record.message[0..], message);
+            },
+            else => {},
+        }
     }
     session_hook_count += 1;
+}
+
+fn setUnsignedHookMeta(ctx: *HookContext, key: []const u8, value: usize) !void {
+    var value_buf: [32]u8 = undefined;
+    const value_str = try std.fmt.bufPrint(&value_buf, "{d}", .{value});
+    try ctx.setMeta(key, value_str);
 }
 
 fn failingSessionHook(_: Allocator, _: HookName, _: *const hooks.Context) anyerror!void {
@@ -568,6 +615,30 @@ test "processMessage different keys — independent sessions" {
     try testing.expect(sa != sb);
     try testing.expectEqual(@as(u64, 1), sa.turn_count);
     try testing.expectEqual(@as(u64, 1), sb.turn_count);
+}
+
+test "processMessage emits message_received hook when session manager has hook registry" {
+    var mock = MockProvider{ .response = "hooked response" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var hook_reg = HookRegistry.init(testing.allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.message_received, recordSessionHook));
+    ctx.sm.hook_registry = &hook_reg;
+    resetSessionHookRecords();
+
+    const resp = try ctx.sm.processMessage("telegram", "hooks:message", "hello inbound");
+    defer testing.allocator.free(resp);
+
+    try testing.expectEqualStrings("hooked response", resp);
+    try testing.expectEqual(@as(usize, 1), session_hook_count);
+    try testing.expectEqual(HookName.message_received, session_hook_records[0].event.?);
+    try testing.expectEqualStrings("telegram", session_hook_records[0].channel[0..session_hook_records[0].channel_len]);
+    try testing.expectEqualStrings("hooks:message", session_hook_records[0].session_key[0..session_hook_records[0].session_key_len]);
+    try testing.expectEqualStrings("hello inbound", session_hook_records[0].message[0..session_hook_records[0].message_len]);
 }
 
 test "processMessage emits llm hooks when session manager has hook registry" {

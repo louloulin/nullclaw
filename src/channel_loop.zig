@@ -18,8 +18,15 @@ const mcp = @import("mcp.zig");
 const voice = @import("voice.zig");
 const health = @import("health.zig");
 const daemon = @import("daemon.zig");
+const hooks = @import("hooks/root.zig");
+const HookContext = hooks.Context;
+const HookExecutor = hooks.HookExecutor;
+const HookName = hooks.HookName;
+const HookRegistry = hooks.HookRegistry;
 
 const log = std.log.scoped(.channel_loop);
+
+const SendWithReplyFn = *const fn (sender_ctx: *anyopaque, target: []const u8, message: []const u8, reply_to: ?i64) anyerror!void;
 
 // ════════════════════════════════════════════════════════════════════════════
 // TelegramLoopState — shared state between supervisor and polling thread
@@ -158,6 +165,68 @@ pub const ChannelRuntime = struct {
     }
 };
 
+fn setUnsignedHookMeta(ctx: *HookContext, key: []const u8, value: usize) !void {
+    var value_buf: [32]u8 = undefined;
+    const value_str = try std.fmt.bufPrint(&value_buf, "{d}", .{value});
+    try ctx.setMeta(key, value_str);
+}
+
+fn setSignedHookMeta(ctx: *HookContext, key: []const u8, value: i64) !void {
+    var value_buf: [32]u8 = undefined;
+    const value_str = try std.fmt.bufPrint(&value_buf, "{d}", .{value});
+    try ctx.setMeta(key, value_str);
+}
+
+fn emitMessageHookSync(
+    allocator: std.mem.Allocator,
+    hook_registry: ?*HookRegistry,
+    event: HookName,
+    channel: []const u8,
+    session_key: []const u8,
+    target: []const u8,
+    message: []const u8,
+    reply_to: ?i64,
+) void {
+    const registry = hook_registry orelse return;
+    if (!registry.hasHooks(event)) return;
+
+    var ctx = HookContext.init(allocator);
+    defer ctx.deinit();
+
+    ctx.setEventData(.{ .string = message }) catch return;
+    ctx.setMeta("channel", channel) catch return;
+    ctx.setMeta("session_key", session_key) catch return;
+    ctx.setMeta("target", target) catch return;
+    setUnsignedHookMeta(&ctx, "message_chars", message.len) catch return;
+    if (reply_to) |reply_to_id| {
+        setSignedHookMeta(&ctx, "reply_to_message_id", reply_to_id) catch return;
+    }
+
+    var executor = HookExecutor.init(allocator, registry);
+    executor.executeSyncOnly(event, &ctx);
+}
+
+fn sendMessageWithHooks(
+    allocator: std.mem.Allocator,
+    hook_registry: ?*HookRegistry,
+    channel: []const u8,
+    session_key: []const u8,
+    target: []const u8,
+    message: []const u8,
+    reply_to: ?i64,
+    sender_ctx: *anyopaque,
+    send_fn: SendWithReplyFn,
+) !void {
+    emitMessageHookSync(allocator, hook_registry, .message_sending, channel, session_key, target, message, reply_to);
+    try send_fn(sender_ctx, target, message, reply_to);
+    emitMessageHookSync(allocator, hook_registry, .message_sent, channel, session_key, target, message, reply_to);
+}
+
+fn telegramSendWithReply(sender_ctx: *anyopaque, target: []const u8, message: []const u8, reply_to: ?i64) !void {
+    const tg: *telegram.TelegramChannel = @ptrCast(@alignCast(sender_ctx));
+    try tg.sendMessageWithReply(target, message, reply_to);
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // runTelegramLoop — polling thread function
 // ════════════════════════════════════════════════════════════════════════════
@@ -219,23 +288,32 @@ pub fn runTelegramLoop(
         loop_state.last_activity.store(std.time.timestamp(), .release);
 
         for (messages) |msg| {
+            var key_buf: [128]u8 = undefined;
+            const session_key = std.fmt.bufPrint(&key_buf, "telegram:{s}", .{msg.sender}) catch msg.sender;
+
             // Handle /start command
             const trimmed = std.mem.trim(u8, msg.content, " \t\r\n");
             if (std.mem.eql(u8, trimmed, "/start")) {
                 var greeting_buf: [512]u8 = undefined;
                 const name = msg.first_name orelse msg.id;
                 const greeting = std.fmt.bufPrint(&greeting_buf, "Hello, {s}! I'm nullClaw.\n\nModel: {s}\nType /help for available commands.", .{ name, model }) catch "Hello! I'm nullClaw. Type /help for commands.";
-                tg_ptr.sendMessageWithReply(msg.sender, greeting, msg.message_id) catch |err| log.err("failed to send /start reply: {}", .{err});
+                sendMessageWithHooks(
+                    allocator,
+                    runtime.session_mgr.hook_registry,
+                    "telegram",
+                    session_key,
+                    msg.sender,
+                    greeting,
+                    msg.message_id,
+                    tg_ptr,
+                    telegramSendWithReply,
+                ) catch |err| log.err("failed to send /start reply: {}", .{err});
                 continue;
             }
 
             // Reply-to logic
             const use_reply_to = msg.is_group or telegram_config.reply_in_private;
             const reply_to_id: ?i64 = if (use_reply_to) msg.message_id else null;
-
-            // Session key
-            var key_buf: [128]u8 = undefined;
-            const session_key = std.fmt.bufPrint(&key_buf, "telegram:{s}", .{msg.sender}) catch msg.sender;
 
             // Typing indicator
             typing.start(msg.sender);
@@ -248,14 +326,34 @@ pub fn runTelegramLoop(
                     error.OutOfMemory => "Out of memory.",
                     else => "An error occurred. Try again or /new for a fresh session.",
                 };
-                tg_ptr.sendMessageWithReply(msg.sender, err_msg, reply_to_id) catch |send_err| log.err("failed to send error reply: {}", .{send_err});
+                sendMessageWithHooks(
+                    allocator,
+                    runtime.session_mgr.hook_registry,
+                    "telegram",
+                    session_key,
+                    msg.sender,
+                    err_msg,
+                    reply_to_id,
+                    tg_ptr,
+                    telegramSendWithReply,
+                ) catch |send_err| log.err("failed to send error reply: {}", .{send_err});
                 continue;
             };
             defer allocator.free(reply);
 
             typing.stop();
 
-            tg_ptr.sendMessageWithReply(msg.sender, reply, reply_to_id) catch |err| {
+            sendMessageWithHooks(
+                allocator,
+                runtime.session_mgr.hook_registry,
+                "telegram",
+                session_key,
+                msg.sender,
+                reply,
+                reply_to_id,
+                tg_ptr,
+                telegramSendWithReply,
+            ) catch |err| {
                 log.warn("Send error: {}", .{err});
             };
         }
@@ -282,18 +380,95 @@ pub fn runTelegramLoop(
 // Tests
 // ════════════════════════════════════════════════════════════════════════════
 
+const testing = std.testing;
+
+const ChannelLoopHookRecord = struct {
+    event: ?HookName = null,
+    channel: [16]u8 = [_]u8{0} ** 16,
+    channel_len: usize = 0,
+    session_key: [64]u8 = [_]u8{0} ** 64,
+    session_key_len: usize = 0,
+    target: [32]u8 = [_]u8{0} ** 32,
+    target_len: usize = 0,
+    message: [64]u8 = [_]u8{0} ** 64,
+    message_len: usize = 0,
+    reply_to_message_id: [32]u8 = [_]u8{0} ** 32,
+    reply_to_message_id_len: usize = 0,
+};
+
+var channel_loop_hook_count: usize = 0;
+var channel_loop_hook_records: [4]ChannelLoopHookRecord = [_]ChannelLoopHookRecord{.{}} ** 4;
+
+fn resetChannelLoopHookRecords() void {
+    channel_loop_hook_count = 0;
+    channel_loop_hook_records = [_]ChannelLoopHookRecord{.{}} ** 4;
+}
+
+fn copyHookField(dest: []u8, src: []const u8) usize {
+    const len = @min(dest.len, src.len);
+    @memcpy(dest[0..len], src[0..len]);
+    return len;
+}
+
+fn recordChannelLoopHook(_: std.mem.Allocator, event: HookName, context: *const HookContext) anyerror!void {
+    if (channel_loop_hook_count < channel_loop_hook_records.len) {
+        var record = &channel_loop_hook_records[channel_loop_hook_count];
+        record.event = event;
+        if (context.getMeta("channel")) |channel| {
+            record.channel_len = copyHookField(record.channel[0..], channel);
+        }
+        if (context.getMeta("session_key")) |session_key| {
+            record.session_key_len = copyHookField(record.session_key[0..], session_key);
+        }
+        if (context.getMeta("target")) |target| {
+            record.target_len = copyHookField(record.target[0..], target);
+        }
+        if (context.getMeta("reply_to_message_id")) |reply_to_message_id| {
+            record.reply_to_message_id_len = copyHookField(record.reply_to_message_id[0..], reply_to_message_id);
+        }
+        switch (context.event_data) {
+            .string => |message| {
+                record.message_len = copyHookField(record.message[0..], message);
+            },
+            else => {},
+        }
+    }
+    channel_loop_hook_count += 1;
+}
+
+fn failingChannelLoopHook(_: std.mem.Allocator, _: HookName, _: *const HookContext) anyerror!void {
+    return error.TestHookFailure;
+}
+
+const SendRecorder = struct {
+    calls: usize = 0,
+    last_target: [32]u8 = [_]u8{0} ** 32,
+    last_target_len: usize = 0,
+    last_message: [64]u8 = [_]u8{0} ** 64,
+    last_message_len: usize = 0,
+    last_reply_to: ?i64 = null,
+
+    fn send(sender_ctx: *anyopaque, target: []const u8, message: []const u8, reply_to: ?i64) !void {
+        const self: *SendRecorder = @ptrCast(@alignCast(sender_ctx));
+        self.calls += 1;
+        self.last_target_len = copyHookField(self.last_target[0..], target);
+        self.last_message_len = copyHookField(self.last_message[0..], message);
+        self.last_reply_to = reply_to;
+    }
+};
+
 test "TelegramLoopState init defaults" {
     const state = TelegramLoopState.init();
-    try std.testing.expect(!state.stop_requested.load(.acquire));
-    try std.testing.expect(state.thread == null);
-    try std.testing.expect(state.last_activity.load(.acquire) > 0);
+    try testing.expect(!state.stop_requested.load(.acquire));
+    try testing.expect(state.thread == null);
+    try testing.expect(state.last_activity.load(.acquire) > 0);
 }
 
 test "TelegramLoopState stop_requested toggle" {
     var state = TelegramLoopState.init();
-    try std.testing.expect(!state.stop_requested.load(.acquire));
+    try testing.expect(!state.stop_requested.load(.acquire));
     state.stop_requested.store(true, .release);
-    try std.testing.expect(state.stop_requested.load(.acquire));
+    try testing.expect(state.stop_requested.load(.acquire));
 }
 
 test "TelegramLoopState last_activity update" {
@@ -302,16 +477,80 @@ test "TelegramLoopState last_activity update" {
     std.Thread.sleep(10 * std.time.ns_per_ms);
     state.last_activity.store(std.time.timestamp(), .release);
     const after = state.last_activity.load(.acquire);
-    try std.testing.expect(after >= before);
+    try testing.expect(after >= before);
+}
+
+test "sendMessageWithHooks emits message_sending and message_sent hooks" {
+    var hook_registry = HookRegistry.init(testing.allocator);
+    defer hook_registry.deinit();
+
+    try hook_registry.register(hooks.Hook.init(.message_sending, recordChannelLoopHook));
+    try hook_registry.register(hooks.Hook.init(.message_sent, recordChannelLoopHook));
+    resetChannelLoopHookRecords();
+
+    var sender = SendRecorder{};
+    try sendMessageWithHooks(
+        testing.allocator,
+        &hook_registry,
+        "telegram",
+        "telegram:hook-user",
+        "hook-user",
+        "outbound hello",
+        42,
+        &sender,
+        SendRecorder.send,
+    );
+
+    try testing.expectEqual(@as(usize, 1), sender.calls);
+    try testing.expectEqualStrings("hook-user", sender.last_target[0..sender.last_target_len]);
+    try testing.expectEqualStrings("outbound hello", sender.last_message[0..sender.last_message_len]);
+    try testing.expectEqual(@as(?i64, 42), sender.last_reply_to);
+    try testing.expectEqual(@as(usize, 2), channel_loop_hook_count);
+    try testing.expectEqual(HookName.message_sending, channel_loop_hook_records[0].event.?);
+    try testing.expectEqual(HookName.message_sent, channel_loop_hook_records[1].event.?);
+    try testing.expectEqualStrings("telegram", channel_loop_hook_records[0].channel[0..channel_loop_hook_records[0].channel_len]);
+    try testing.expectEqualStrings("telegram:hook-user", channel_loop_hook_records[0].session_key[0..channel_loop_hook_records[0].session_key_len]);
+    try testing.expectEqualStrings("hook-user", channel_loop_hook_records[0].target[0..channel_loop_hook_records[0].target_len]);
+    try testing.expectEqualStrings("outbound hello", channel_loop_hook_records[0].message[0..channel_loop_hook_records[0].message_len]);
+    try testing.expectEqualStrings("42", channel_loop_hook_records[0].reply_to_message_id[0..channel_loop_hook_records[0].reply_to_message_id_len]);
+}
+
+test "sendMessageWithHooks ignores failing message hook and still sends reply" {
+    var hook_registry = HookRegistry.init(testing.allocator);
+    defer hook_registry.deinit();
+
+    try hook_registry.register(hooks.Hook.init(.message_sending, failingChannelLoopHook));
+    try hook_registry.register(hooks.Hook.init(.message_sent, recordChannelLoopHook));
+    resetChannelLoopHookRecords();
+
+    var sender = SendRecorder{};
+    try sendMessageWithHooks(
+        testing.allocator,
+        &hook_registry,
+        "telegram",
+        "telegram:hook-user",
+        "hook-user",
+        "still sends",
+        null,
+        &sender,
+        SendRecorder.send,
+    );
+
+    try testing.expectEqual(@as(usize, 1), sender.calls);
+    try testing.expectEqualStrings("still sends", sender.last_message[0..sender.last_message_len]);
+    try testing.expectEqual(@as(usize, 1), channel_loop_hook_count);
+    try testing.expectEqual(HookName.message_sent, channel_loop_hook_records[0].event.?);
+    try testing.expectEqualStrings("telegram:hook-user", channel_loop_hook_records[0].session_key[0..channel_loop_hook_records[0].session_key_len]);
+    try testing.expectEqualStrings("still sends", channel_loop_hook_records[0].message[0..channel_loop_hook_records[0].message_len]);
 }
 
 test "ProviderHolder tagged union fields" {
     // Compile-time check that ProviderHolder has expected variants
-    try std.testing.expect(@hasField(ProviderHolder, "openrouter"));
-    try std.testing.expect(@hasField(ProviderHolder, "anthropic"));
-    try std.testing.expect(@hasField(ProviderHolder, "openai"));
-    try std.testing.expect(@hasField(ProviderHolder, "gemini"));
-    try std.testing.expect(@hasField(ProviderHolder, "ollama"));
-    try std.testing.expect(@hasField(ProviderHolder, "compatible"));
-    try std.testing.expect(@hasField(ProviderHolder, "openai_codex"));
+    try testing.expect(@hasField(ProviderHolder, "openrouter"));
+    try testing.expect(@hasField(ProviderHolder, "anthropic"));
+    try testing.expect(@hasField(ProviderHolder, "openai"));
+    try testing.expect(@hasField(ProviderHolder, "gemini"));
+    try testing.expect(@hasField(ProviderHolder, "ollama"));
+    try testing.expect(@hasField(ProviderHolder, "compatible"));
+    try testing.expect(@hasField(ProviderHolder, "openai_codex"));
 }
