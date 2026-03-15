@@ -861,6 +861,9 @@ fn runChannelStart(allocator: std.mem.Allocator, args: []const []const u8) !void
     const agent_reg = try allocator.create(yc.agent.registry.AgentRegistry);
     agent_reg.* = try yc.agent.registry.AgentRegistry.fromConfig(allocator, config.multi_agent, &holder);
 
+    var agent_messenger = try yc.agent.messaging.AgentMessenger.init(allocator);
+    defer agent_messenger.deinit();
+
     std.debug.print("  Tools: {d} loaded\n", .{tools.len});
     std.debug.print("  Memory: {s}\n", .{if (mem_opt != null) "enabled" else "disabled"});
 
@@ -874,6 +877,7 @@ fn runChannelStart(allocator: std.mem.Allocator, args: []const []const u8) !void
 
     var session_mgr = yc.session.SessionManager.init(allocator, &config, agent_reg, tools, mem_opt, obs);
     session_mgr.policy = &sec_policy;
+    session_mgr.agent_messenger = &agent_messenger;
     defer session_mgr.deinit();
 
     var typing = yc.channels.telegram.TypingIndicator.init(&tg);

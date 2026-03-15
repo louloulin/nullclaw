@@ -17,8 +17,10 @@ const Observer = observability.Observer;
 const ObserverEvent = observability.ObserverEvent;
 const cli_mod = @import("../channels/cli.zig");
 const security = @import("../security/policy.zig");
+const agent_messaging = @import("messaging.zig");
 
 const Agent = @import("root.zig").Agent;
+const live_agent_id = "default";
 
 /// Streaming callback that writes chunks directly to stdout.
 fn cliStreamCallback(_: *anyopaque, chunk: providers.StreamChunk) void {
@@ -28,6 +30,13 @@ fn cliStreamCallback(_: *anyopaque, chunk: providers.StreamChunk) void {
     const wr = &bw.interface;
     wr.print("{s}", .{chunk.delta}) catch {};
     wr.flush() catch {};
+}
+
+fn initLiveMessenger(allocator: std.mem.Allocator, agent_id: []const u8) !agent_messaging.AgentMessenger {
+    var messenger = try agent_messaging.AgentMessenger.init(allocator);
+    errdefer messenger.deinit();
+    try messenger.ensureRegistered(agent_id);
+    return messenger;
 }
 
 /// Run the agent in single-message or interactive REPL mode.
@@ -107,6 +116,9 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     ) catch null;
     defer if (resolved_api_key) |k| allocator.free(k);
 
+    var agent_messenger = try initLiveMessenger(allocator, live_agent_id);
+    defer agent_messenger.deinit();
+
     // Create tools (with agents config for delegate depth enforcement)
     const tools = try tools_mod.allTools(allocator, cfg.workspace_dir, .{
         .http_enabled = cfg.http_request.enabled,
@@ -119,6 +131,8 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .tools_config = cfg.tools,
         .allowed_paths = cfg.autonomy.allowed_paths,
         .policy = &policy,
+        .agent_messenger = &agent_messenger,
+        .agent_id = live_agent_id,
     });
     defer tools_mod.freeTools(allocator, tools);
 
@@ -496,6 +510,9 @@ pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void 
     else
         null;
 
+    var agent_messenger = try initLiveMessenger(allocator, live_agent_id);
+    defer agent_messenger.deinit();
+
     // Create tools (with agents config for delegate depth enforcement)
     const tools = try tools_mod.allTools(allocator, cfg.workspace_dir, .{
         .http_enabled = cfg.http_request.enabled,
@@ -508,6 +525,8 @@ pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void 
         .tools_config = cfg.tools,
         .allowed_paths = cfg.autonomy.allowed_paths,
         .policy = &policy,
+        .agent_messenger = &agent_messenger,
+        .agent_id = live_agent_id,
     });
     defer tools_mod.freeTools(allocator, tools);
 

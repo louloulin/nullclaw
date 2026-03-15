@@ -351,6 +351,14 @@ pub const AgentMessenger = struct {
         log.info("Registered agent: {s}", .{agent_id});
     }
 
+    /// Register an agent if needed, ignoring duplicate registration attempts.
+    pub fn ensureRegistered(messenger: *AgentMessenger, agent_id: []const u8) !void {
+        messenger.register(agent_id) catch |err| switch (err) {
+            error.AgentAlreadyRegistered => return,
+            else => return err,
+        };
+    }
+
     /// Unregister an agent
     pub fn unregister(messenger: *AgentMessenger, agent_id: []const u8) !void {
         // Check if agent exists

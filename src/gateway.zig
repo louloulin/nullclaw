@@ -14,6 +14,7 @@ const std = @import("std");
 const health = @import("health.zig");
 const Config = @import("config.zig").Config;
 const session_mod = @import("session.zig");
+const agent_messaging = @import("agent/messaging.zig");
 const providers = @import("providers/root.zig");
 const tools_mod = @import("tools/root.zig");
 const memory_mod = @import("memory/root.zig");
@@ -629,6 +630,7 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16) !void {
     var session_mgr_opt: ?session_mod.SessionManager = null;
     var tools_slice: []const tools_mod.Tool = &.{};
     var mem_opt: ?memory_mod.Memory = null;
+    var agent_messenger_opt: ?agent_messaging.AgentMessenger = null;
 
     if (config_opt) |*cfg| {
         state.rate_limiter = GatewayRateLimiter.init(
@@ -694,12 +696,17 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16) !void {
             // Create AgentRegistry from multi-agent config (or legacy mode if disabled)
             const agent_reg = try allocator.create(agent_registry.AgentRegistry);
             agent_reg.* = try agent_registry.AgentRegistry.fromConfig(allocator, cfg.multi_agent, h);
+            agent_messenger_opt = try agent_messaging.AgentMessenger.init(allocator);
             session_mgr_opt = session_mod.SessionManager.init(allocator, cfg, agent_reg, tools_slice, mem_opt, obs);
+            if (agent_messenger_opt) |*messenger| {
+                session_mgr_opt.?.agent_messenger = messenger;
+            }
         }
     }
     if (state.pairing_guard == null) {
         state.pairing_guard = try PairingGuard.init(allocator, true, &.{});
     }
+    defer if (agent_messenger_opt) |*messenger| messenger.deinit();
     defer if (session_mgr_opt) |*sm| sm.deinit();
     defer if (tools_slice.len > 0) allocator.free(tools_slice);
     defer if (mem_opt) |*m| m.destroy(allocator);

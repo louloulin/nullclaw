@@ -23,6 +23,7 @@ const observability = @import("observability.zig");
 const Observer = observability.Observer;
 const tools_mod = @import("tools/root.zig");
 const Tool = tools_mod.Tool;
+const agent_messaging = @import("agent/messaging.zig");
 const SecurityPolicy = @import("security/policy.zig").SecurityPolicy;
 const hooks = @import("hooks/root.zig");
 const HookContext = hooks.Context;
@@ -42,10 +43,15 @@ pub const Session = struct {
     last_consolidated: u64 = 0,
     session_key: []const u8, // owned copy
     turn_count: u64,
+    owned_tools: ?[]const Tool = null,
+    owned_tools_base_len: usize = 0,
     mutex: std.Thread.Mutex,
 
     pub fn deinit(self: *Session, allocator: Allocator) void {
         self.agent.deinit();
+        if (self.owned_tools) |tools| {
+            freeOwnedSessionTools(allocator, tools, self.owned_tools_base_len);
+        }
         allocator.free(self.agent_id);
         allocator.free(self.session_key);
     }
@@ -63,6 +69,7 @@ pub const SessionManager = struct {
     mem: ?Memory,
     observer: Observer,
     policy: ?*const SecurityPolicy = null,
+    agent_messenger: ?*agent_messaging.AgentMessenger = null,
     hook_registry: ?*HookRegistry = null,
 
     mutex: std.Thread.Mutex,
@@ -110,19 +117,26 @@ pub const SessionManager = struct {
 
         // Create new session
         const owned_key = try self.allocator.dupe(u8, session_key);
-        errdefer self.allocator.free(owned_key);
+        var owned_key_active = true;
+        errdefer if (owned_key_active) self.allocator.free(owned_key);
 
         // Select agent factory based on routing strategy
         const agent_factory = try self.agent_registry.selectAgent(channel_type, session_key);
 
         const owned_agent_id = try self.allocator.dupe(u8, agent_factory.id);
-        errdefer self.allocator.free(owned_agent_id);
+        var owned_agent_id_active = true;
+        errdefer if (owned_agent_id_active) self.allocator.free(owned_agent_id);
 
         const session = try self.allocator.create(Session);
         errdefer self.allocator.destroy(session);
 
+        const agent_toolset = try self.buildAgentTools(owned_agent_id);
+        errdefer if (agent_toolset.owned) {
+            freeOwnedSessionTools(self.allocator, agent_toolset.tools, self.tools.len);
+        };
+
         var agent = try agent_factory.createAgent(
-            self.tools,
+            agent_toolset.tools,
             self.mem,
             self.observer,
         );
@@ -137,8 +151,13 @@ pub const SessionManager = struct {
             .last_consolidated = 0,
             .session_key = owned_key,
             .turn_count = 0,
+            .owned_tools = if (agent_toolset.owned) agent_toolset.tools else null,
+            .owned_tools_base_len = if (agent_toolset.owned) self.tools.len else 0,
             .mutex = .{},
         };
+        owned_key_active = false;
+        owned_agent_id_active = false;
+        errdefer session.deinit(self.allocator);
 
         // Restore persisted conversation history from SQLite
         if (self.mem) |mem| {
@@ -202,6 +221,39 @@ pub const SessionManager = struct {
         }
 
         return response;
+    }
+
+    const AgentToolset = struct {
+        tools: []const Tool,
+        owned: bool,
+    };
+
+    fn buildAgentTools(self: *SessionManager, agent_id: []const u8) !AgentToolset {
+        const messenger = self.agent_messenger orelse return .{ .tools = self.tools, .owned = false };
+
+        try messenger.ensureRegistered(agent_id);
+
+        const combined_tools = try self.allocator.alloc(Tool, self.tools.len + 2);
+        errdefer self.allocator.free(combined_tools);
+        @memcpy(combined_tools[0..self.tools.len], self.tools);
+
+        const send_tool = try self.allocator.create(tools_mod.agent_message.AgentMessageTool);
+        errdefer self.allocator.destroy(send_tool);
+        send_tool.* = .{
+            .messenger = messenger,
+            .self_agent_id = agent_id,
+        };
+
+        const receive_tool = try self.allocator.create(tools_mod.agent_message.AgentReceiveTool);
+        errdefer self.allocator.destroy(receive_tool);
+        receive_tool.* = .{
+            .messenger = messenger,
+            .self_agent_id = agent_id,
+        };
+
+        combined_tools[self.tools.len] = send_tool.tool();
+        combined_tools[self.tools.len + 1] = receive_tool.tool();
+        return .{ .tools = combined_tools, .owned = true };
     }
 
     fn emitHookSync(self: *SessionManager, event: HookName, ctx: *HookContext) void {
@@ -323,6 +375,13 @@ pub const SessionManager = struct {
     }
 };
 
+fn freeOwnedSessionTools(allocator: Allocator, tools: []const Tool, base_len: usize) void {
+    for (tools[base_len..]) |tool| {
+        tool.deinit(allocator);
+    }
+    allocator.free(@constCast(tools));
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Tests
 // ═══════════════════════════════════════════════════════════════════════════
@@ -407,6 +466,13 @@ fn setUnsignedHookMeta(ctx: *HookContext, key: []const u8, value: usize) !void {
     var value_buf: [32]u8 = undefined;
     const value_str = try std.fmt.bufPrint(&value_buf, "{d}", .{value});
     try ctx.setMeta(key, value_str);
+}
+
+fn findToolByName(tools: []const Tool, name: []const u8) ?Tool {
+    for (tools) |tool| {
+        if (std.mem.eql(u8, tool.name(), name)) return tool;
+    }
+    return null;
 }
 
 fn failingSessionHook(_: Allocator, _: HookName, _: *const hooks.Context) anyerror!void {
@@ -604,6 +670,111 @@ test "session has correct initial state" {
     try testing.expect(!s.agent.has_system_prompt);
     try testing.expectEqual(@as(usize, 0), s.agent.historyLen());
     try testing.expectEqualStrings("mock_agent", s.agent_id);
+}
+
+test "getOrCreate injects agent messaging tools when messenger is configured" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var messenger = try agent_messaging.AgentMessenger.init(testing.allocator);
+    defer messenger.deinit();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+    ctx.sm.agent_messenger = &messenger;
+
+    const first = try ctx.sm.getOrCreate("telegram", "messaging:first");
+    _ = try ctx.sm.getOrCreate("telegram", "messaging:second");
+
+    try testing.expectEqual(@as(u32, 1), messenger.getStats().registered_agents);
+    try testing.expect(findToolByName(first.agent.tools, tools_mod.agent_message.AgentMessageTool.tool_name) != null);
+    try testing.expect(findToolByName(first.agent.tools, tools_mod.agent_message.AgentReceiveTool.tool_name) != null);
+}
+
+test "session-managed agent messaging tools send and drain routed messages" {
+    var sender_provider = MockProvider{ .response = "sender ok" };
+    var receiver_provider = MockProvider{ .response = "receiver ok" };
+    const cfg = testConfig();
+    var messenger = try agent_messaging.AgentMessenger.init(testing.allocator);
+    defer messenger.deinit();
+    var noop = observability.NoopObserver{};
+
+    var registry = AgentRegistry{
+        .alloc = testing.allocator,
+        .factories = .{},
+        .routing = @constCast(&[_]agent_registry_mod.ChannelAgentRouting{
+            .{
+                .channel_type = "telegram",
+                .mode = "round_robin",
+                .agent_ids = &[_][]const u8{ "agent-a", "agent-b" },
+            },
+        }),
+        .round_robin_counters = .{},
+    };
+    defer registry.factories.deinit(testing.allocator);
+    defer {
+        var counter_iter = registry.round_robin_counters.iterator();
+        while (counter_iter.next()) |entry| {
+            testing.allocator.free(entry.key_ptr.*);
+        }
+        registry.round_robin_counters.deinit(testing.allocator);
+    }
+    try registry.factories.put(testing.allocator, "agent-a", .{
+        .alloc = testing.allocator,
+        .id = "agent-a",
+        .provider = sender_provider.provider(),
+        .model_name = "mock_model",
+        .temperature = 0.7,
+        .max_tokens = null,
+        .system_prompt_override = null,
+        .reasoning_effort = null,
+    });
+    try registry.factories.put(testing.allocator, "agent-b", .{
+        .alloc = testing.allocator,
+        .id = "agent-b",
+        .provider = receiver_provider.provider(),
+        .model_name = "mock_model",
+        .temperature = 0.7,
+        .max_tokens = null,
+        .system_prompt_override = null,
+        .reasoning_effort = null,
+    });
+
+    var session_manager = SessionManager.init(
+        testing.allocator,
+        &cfg,
+        &registry,
+        &.{},
+        null,
+        noop.observer(),
+    );
+    defer session_manager.deinit();
+    session_manager.agent_messenger = &messenger;
+
+    const sender = try session_manager.getOrCreate("telegram", "route:one");
+    const receiver = try session_manager.getOrCreate("telegram", "route:two");
+    try testing.expectEqualStrings("agent-a", sender.agent_id);
+    try testing.expectEqualStrings("agent-b", receiver.agent_id);
+
+    const send_tool = findToolByName(sender.agent.tools, tools_mod.agent_message.AgentMessageTool.tool_name).?;
+    const send_args = try tools_mod.parseTestArgs("{\"to\":\"agent-b\",\"content\":\"hello routed agent\"}");
+    defer send_args.deinit();
+    const send_result = try send_tool.execute(testing.allocator, send_args.value.object);
+    defer send_result.deinit(testing.allocator);
+    try testing.expect(send_result.success);
+    try testing.expectEqual(@as(usize, 1), messenger.getInboxCount("agent-b"));
+
+    const receive_tool = findToolByName(receiver.agent.tools, tools_mod.agent_message.AgentReceiveTool.tool_name).?;
+    const receive_args = try tools_mod.parseTestArgs("{}");
+    defer receive_args.deinit();
+    const receive_result = try receive_tool.execute(testing.allocator, receive_args.value.object);
+    defer receive_result.deinit(testing.allocator);
+    try testing.expect(receive_result.success);
+    try testing.expect(std.mem.indexOf(u8, receive_result.output, "hello routed agent") != null);
+    try testing.expectEqual(@as(usize, 0), messenger.getInboxCount("agent-b"));
+
+    const drained_result = try receive_tool.execute(testing.allocator, receive_args.value.object);
+    defer drained_result.deinit(testing.allocator);
+    try testing.expect(drained_result.success);
+    try testing.expectEqualStrings("No messages waiting", drained_result.output);
 }
 
 // ---------------------------------------------------------------------------

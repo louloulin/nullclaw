@@ -9,6 +9,7 @@ const Config = @import("config.zig").Config;
 const telegram = @import("channels/telegram.zig");
 const session_mod = @import("session.zig");
 const providers = @import("providers/root.zig");
+const agent_messaging = @import("agent/messaging.zig");
 const agent_registry = @import("agent/registry.zig");
 const AgentRegistry = agent_registry.AgentRegistry;
 const memory_mod = @import("memory/root.zig");
@@ -64,6 +65,7 @@ pub const ChannelRuntime = struct {
     mem: ?memory_mod.Memory,
     noop_obs: *observability.NoopObserver,
     resolved_api_key: ?[]const u8, // Track API key for cleanup
+    agent_messenger: *agent_messaging.AgentMessenger,
 
     /// Initialize the runtime from config — mirrors main.zig:702-786 setup.
     pub fn init(allocator: std.mem.Allocator, config: *const Config) !*ChannelRuntime {
@@ -133,8 +135,14 @@ pub const ChannelRuntime = struct {
         noop_obs.* = .{};
         const obs = noop_obs.observer();
 
+        const messenger = try allocator.create(agent_messaging.AgentMessenger);
+        errdefer allocator.destroy(messenger);
+        messenger.* = try agent_messaging.AgentMessenger.init(allocator);
+        errdefer messenger.deinit();
+
         // Session manager — now uses AgentRegistry instead of single Provider
-        const session_mgr = session_mod.SessionManager.init(allocator, config, registry_ptr, tools, mem_opt, obs);
+        var session_mgr = session_mod.SessionManager.init(allocator, config, registry_ptr, tools, mem_opt, obs);
+        session_mgr.agent_messenger = messenger;
 
         // Self — heap-allocated so pointers remain stable
         const self = try allocator.create(ChannelRuntime);
@@ -147,6 +155,7 @@ pub const ChannelRuntime = struct {
             .mem = mem_opt,
             .noop_obs = noop_obs,
             .resolved_api_key = resolved_key, // Store for cleanup
+            .agent_messenger = messenger,
         };
         return self;
     }
@@ -154,6 +163,8 @@ pub const ChannelRuntime = struct {
     pub fn deinit(self: *ChannelRuntime) void {
         const alloc = self.allocator;
         self.session_mgr.deinit();
+        self.agent_messenger.deinit();
+        alloc.destroy(self.agent_messenger);
         if (self.tools.len > 0) alloc.free(self.tools);
         if (self.mem) |*m| m.destroy(alloc);
         alloc.destroy(self.noop_obs);
