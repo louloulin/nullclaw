@@ -358,20 +358,46 @@ pub const AgentMessenger = struct {
             return error.AgentNotFound;
         }
 
-        // Remove from registry first (this frees the key)
-        _ = messenger.registered_agents.remove(agent_id);
+        // Get the actual key pointer from the HashMap entry (for registered_agents)
+        // We need to find the key that matches and free it
+        var registry_key_to_free: ?[]const u8 = null;
+        var it = messenger.registered_agents.iterator();
+        while (it.next()) |entry| {
+            if (std.mem.eql(u8, entry.key_ptr.*, agent_id)) {
+                registry_key_to_free = entry.key_ptr.*;
+                break;
+            }
+        }
 
-        // Get inbox to cleanup its contents before removing
+        // Remove from registry
+        _ = messenger.registered_agents.remove(agent_id);
+        if (registry_key_to_free) |key| {
+            messenger.allocator.free(key);
+        }
+
+        // Get inbox entry to get the key for cleanup
+        var inbox_key_to_free: ?[]const u8 = null;
+        var inbox_it = messenger.inboxes.iterator();
+        while (inbox_it.next()) |entry| {
+            if (std.mem.eql(u8, entry.key_ptr.*, agent_id)) {
+                inbox_key_to_free = entry.key_ptr.*;
+                break;
+            }
+        }
+
+        // Cleanup inbox contents
         if (messenger.inboxes.getPtr(agent_id)) |inbox| {
-            // Free all messages in the queue
             for (inbox.messages.items) |*msg| {
                 msg.deinit(messenger.allocator);
             }
             inbox.messages.deinit(messenger.allocator);
         }
 
-        // Now remove from HashMap (this frees the key and doesn't call value deinit)
+        // Remove from inboxes HashMap
         _ = messenger.inboxes.remove(agent_id);
+        if (inbox_key_to_free) |key| {
+            messenger.allocator.free(key);
+        }
 
         messenger.stats.registered_agents -= 1;
         log.info("Unregistered agent: {s}", .{agent_id});
@@ -488,13 +514,18 @@ pub const AgentMessenger = struct {
             var msg_copy = try cloneMessage(messenger.allocator, &msg);
             errdefer msg_copy.deinit(messenger.allocator);
 
-            msg_copy.to = recipient;
+            // Must dupe the recipient string - otherwise msg_copy.to will point to
+            // memory owned by recipients array, causing double-free when both are deallocated
+            messenger.allocator.free(msg_copy.to);
+            msg_copy.to = try messenger.allocator.dupe(u8, recipient);
 
             if (messenger.send(msg_copy)) {
+                // send() clones the message internally, so we must deinit our copy
+                msg_copy.deinit(messenger.allocator);
                 sent_count += 1;
             } else |err| {
                 log.warn("Failed to send to {s}: {}", .{ recipient, err });
-                msg_copy.deinit(messenger.allocator);
+                // msg_copy already deallocated by errdefer
             }
         }
 

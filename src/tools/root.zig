@@ -89,6 +89,7 @@ pub const cron_runs = @import("cron_runs.zig");
 pub const cron_run = @import("cron_run.zig");
 pub const cron_update = @import("cron_update.zig");
 pub const message = @import("message.zig");
+pub const agent_message = @import("agent_message.zig");
 pub const pushover = @import("pushover.zig");
 pub const schema = @import("schema.zig");
 pub const web_search = @import("web_search.zig");
@@ -327,6 +328,10 @@ pub fn allTools(
         fallback_api_key: ?[]const u8 = null,
         delegate_depth: u32 = 0,
         subagent_manager: ?*@import("../subagent.zig").SubagentManager = null,
+        /// Agent messenger for inter-agent communication
+        agent_messenger: ?*@import("../agent/messaging.zig").AgentMessenger = null,
+        /// Agent ID for this agent (used for inter-agent messaging)
+        agent_id: ?[]const u8 = null,
         allowed_paths: []const []const u8 = &.{},
         tools_config: @import("../config.zig").ToolsConfig = .{},
         policy: ?*const @import("../security/policy.zig").SecurityPolicy = null,
@@ -425,6 +430,23 @@ pub fn allTools(
     const bst = try allocator.create(spawn.GetBatchStatusTool);
     bst.* = .{ .manager = opts.subagent_manager };
     try list.append(allocator, bst.tool());
+
+    // Agent messaging tools (inter-agent communication)
+    if (opts.agent_messenger != null and opts.agent_id != null) {
+        const amt = try allocator.create(agent_message.AgentMessageTool);
+        amt.* = .{
+            .messenger = opts.agent_messenger,
+            .self_agent_id = opts.agent_id,
+        };
+        try list.append(allocator, amt.tool());
+
+        const art = try allocator.create(agent_message.AgentReceiveTool);
+        art.* = .{
+            .messenger = opts.agent_messenger,
+            .self_agent_id = opts.agent_id,
+        };
+        try list.append(allocator, art.tool());
+    }
 
     if (opts.http_enabled) {
         const ht = try allocator.create(http_request.HttpRequestTool);
@@ -785,6 +807,33 @@ test "all tools excludes extras when disabled" {
     // + spawn + spawn_batch + wait_for_batch + batch_status
     // + location + device_location = 18
     try std.testing.expectEqual(@as(usize, 18), tools.len);
+}
+
+test "all tools includes agent messaging tools only when messenger and agent id are set" {
+    var messenger = try @import("../agent/messaging.zig").AgentMessenger.init(std.testing.allocator);
+    defer messenger.deinit();
+
+    const without_agent_id = try allTools(std.testing.allocator, "/tmp/yc_test", .{
+        .agent_messenger = &messenger,
+    });
+    defer freeTools(std.testing.allocator, without_agent_id);
+    try std.testing.expectEqual(@as(usize, 18), without_agent_id.len);
+
+    const with_agent_id = try allTools(std.testing.allocator, "/tmp/yc_test", .{
+        .agent_messenger = &messenger,
+        .agent_id = "agent-1",
+    });
+    defer freeTools(std.testing.allocator, with_agent_id);
+    try std.testing.expectEqual(@as(usize, 20), with_agent_id.len);
+
+    var saw_send = false;
+    var saw_receive = false;
+    for (with_agent_id) |tool| {
+        if (std.mem.eql(u8, tool.name(), "agent_message")) saw_send = true;
+        if (std.mem.eql(u8, tool.name(), "agent_receive")) saw_receive = true;
+    }
+    try std.testing.expect(saw_send);
+    try std.testing.expect(saw_receive);
 }
 
 test {
