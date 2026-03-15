@@ -716,6 +716,9 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
             state.markError("channels", @errorName(err));
             break :blk null;
         };
+        if (channel_rt) |rt| {
+            rt.session_mgr.hook_registry = &hook_registry;
+        }
     }
     defer if (channel_rt) |rt| rt.deinit();
 

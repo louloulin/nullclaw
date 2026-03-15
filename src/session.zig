@@ -24,6 +24,9 @@ const Observer = observability.Observer;
 const tools_mod = @import("tools/root.zig");
 const Tool = tools_mod.Tool;
 const SecurityPolicy = @import("security/policy.zig").SecurityPolicy;
+const hooks = @import("hooks/root.zig");
+const HookName = hooks.HookName;
+const HookRegistry = hooks.HookRegistry;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Session
@@ -58,6 +61,7 @@ pub const SessionManager = struct {
     mem: ?Memory,
     observer: Observer,
     policy: ?*const SecurityPolicy = null,
+    hook_registry: ?*HookRegistry = null,
 
     mutex: std.Thread.Mutex,
     sessions: std.StringHashMapUnmanaged(*Session),
@@ -98,6 +102,7 @@ pub const SessionManager = struct {
 
         if (self.sessions.get(session_key)) |session| {
             session.last_active = std.time.timestamp();
+            session.agent.hook_registry = self.hook_registry;
             return session;
         }
 
@@ -120,6 +125,7 @@ pub const SessionManager = struct {
             self.observer,
         );
         agent.policy = self.policy;
+        agent.hook_registry = self.hook_registry;
 
         session.* = .{
             .agent = agent,
@@ -234,6 +240,51 @@ pub const SessionManager = struct {
 // ═══════════════════════════════════════════════════════════════════════════
 
 const testing = std.testing;
+
+const SessionHookRecord = struct {
+    event: ?HookName = null,
+    provider: [16]u8 = [_]u8{0} ** 16,
+    provider_len: usize = 0,
+    request_kind: [16]u8 = [_]u8{0} ** 16,
+    request_kind_len: usize = 0,
+    success: [8]u8 = [_]u8{0} ** 8,
+    success_len: usize = 0,
+};
+
+var session_hook_count: usize = 0;
+var session_hook_records: [4]SessionHookRecord = [_]SessionHookRecord{.{}} ** 4;
+
+fn resetSessionHookRecords() void {
+    session_hook_count = 0;
+    session_hook_records = [_]SessionHookRecord{.{}} ** 4;
+}
+
+fn copyHookField(dest: []u8, src: []const u8) usize {
+    const len = @min(dest.len, src.len);
+    @memcpy(dest[0..len], src[0..len]);
+    return len;
+}
+
+fn recordSessionHook(_: Allocator, event: HookName, context: *const hooks.Context) anyerror!void {
+    if (session_hook_count < session_hook_records.len) {
+        var record = &session_hook_records[session_hook_count];
+        record.event = event;
+        if (context.getMeta("provider")) |provider| {
+            record.provider_len = copyHookField(record.provider[0..], provider);
+        }
+        if (context.getMeta("request_kind")) |request_kind| {
+            record.request_kind_len = copyHookField(record.request_kind[0..], request_kind);
+        }
+        if (context.getMeta("success")) |success| {
+            record.success_len = copyHookField(record.success[0..], success);
+        }
+    }
+    session_hook_count += 1;
+}
+
+fn failingSessionHook(_: Allocator, _: HookName, _: *const hooks.Context) anyerror!void {
+    return error.TestHookFailure;
+}
 
 // ---------------------------------------------------------------------------
 // MockProvider — returns a fixed response, no network calls
@@ -517,6 +568,55 @@ test "processMessage different keys — independent sessions" {
     try testing.expect(sa != sb);
     try testing.expectEqual(@as(u64, 1), sa.turn_count);
     try testing.expectEqual(@as(u64, 1), sb.turn_count);
+}
+
+test "processMessage emits llm hooks when session manager has hook registry" {
+    var mock = MockProvider{ .response = "hooked response" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var hook_reg = HookRegistry.init(testing.allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.llm_input, recordSessionHook));
+    try hook_reg.register(hooks.Hook.init(.llm_output, recordSessionHook));
+    ctx.sm.hook_registry = &hook_reg;
+    resetSessionHookRecords();
+
+    const resp = try ctx.sm.processMessage("telegram", "hooks:user", "hello hooks");
+    defer testing.allocator.free(resp);
+
+    try testing.expectEqualStrings("hooked response", resp);
+    try testing.expectEqual(@as(usize, 2), session_hook_count);
+    try testing.expectEqual(HookName.llm_input, session_hook_records[0].event.?);
+    try testing.expectEqualStrings("mock", session_hook_records[0].provider[0..session_hook_records[0].provider_len]);
+    try testing.expectEqualStrings("turn", session_hook_records[0].request_kind[0..session_hook_records[0].request_kind_len]);
+    try testing.expectEqual(HookName.llm_output, session_hook_records[1].event.?);
+    try testing.expectEqualStrings("true", session_hook_records[1].success[0..session_hook_records[1].success_len]);
+}
+
+test "processMessage ignores failing llm hook when session manager has hook registry" {
+    var mock = MockProvider{ .response = "still ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var hook_reg = HookRegistry.init(testing.allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.llm_input, failingSessionHook));
+    try hook_reg.register(hooks.Hook.init(.llm_output, recordSessionHook));
+    ctx.sm.hook_registry = &hook_reg;
+    resetSessionHookRecords();
+
+    const resp = try ctx.sm.processMessage("telegram", "hooks:failing", "hello hooks");
+    defer testing.allocator.free(resp);
+
+    try testing.expectEqualStrings("still ok", resp);
+    try testing.expectEqual(@as(usize, 1), session_hook_count);
+    try testing.expectEqual(HookName.llm_output, session_hook_records[0].event.?);
+    try testing.expectEqualStrings("true", session_hook_records[0].success[0..session_hook_records[0].success_len]);
 }
 
 // ---------------------------------------------------------------------------
