@@ -815,6 +815,31 @@ pub const Agent = struct {
         self.emitHookSync(event, &ctx);
     }
 
+    fn emitToolResultPersistHook(
+        self: *Agent,
+        results: []const ToolExecutionResult,
+        persisted_chars: usize,
+        history_len_after: usize,
+    ) void {
+        var ctx = HookContext.init(self.allocator);
+        defer ctx.deinit();
+
+        var success_count: usize = 0;
+        for (results) |result| {
+            if (result.success) success_count += 1;
+        }
+        const failure_count = results.len - success_count;
+
+        ctx.setEventData(.{ .string = "tool_results" }) catch return;
+        setUnsignedHookMeta(&ctx, "tool_results_count", results.len) catch return;
+        setUnsignedHookMeta(&ctx, "success_count", success_count) catch return;
+        setUnsignedHookMeta(&ctx, "failure_count", failure_count) catch return;
+        setUnsignedHookMeta(&ctx, "persisted_chars", persisted_chars) catch return;
+        setUnsignedHookMeta(&ctx, "history_len_after", history_len_after) catch return;
+
+        self.emitHookSync(.tool_result_persist, &ctx);
+    }
+
     fn emitCompactionHook(
         self: *Agent,
         event: HookName,
@@ -1579,6 +1604,7 @@ pub const Agent = struct {
                 .role = .user,
                 .content = try self.allocator.dupe(u8, with_reflection),
             });
+            self.emitToolResultPersistHook(results_buf.items, with_reflection.len, self.history.items.len);
 
             // Phase 3.6: Check for steering messages after tool execution
             // This allows users to interrupt agent execution during tool loops
@@ -2852,6 +2878,10 @@ const AgentHookRecord = struct {
     messages_count: ?usize = null,
     duration_ms: ?u64 = null,
     tool_calls_count: ?usize = null,
+    tool_results_count: ?usize = null,
+    success_count: ?usize = null,
+    failure_count: ?usize = null,
+    persisted_chars: ?usize = null,
     total_tokens: ?u64 = null,
     history_len_before: ?usize = null,
     history_len_after: ?usize = null,
@@ -2956,6 +2986,22 @@ fn agentHookRecorder(
 
     if (context.getMeta("tool_calls_count")) |tool_calls_count| {
         record.tool_calls_count = try std.fmt.parseInt(usize, tool_calls_count, 10);
+    }
+
+    if (context.getMeta("tool_results_count")) |tool_results_count| {
+        record.tool_results_count = try std.fmt.parseInt(usize, tool_results_count, 10);
+    }
+
+    if (context.getMeta("success_count")) |success_count| {
+        record.success_count = try std.fmt.parseInt(usize, success_count, 10);
+    }
+
+    if (context.getMeta("failure_count")) |failure_count| {
+        record.failure_count = try std.fmt.parseInt(usize, failure_count, 10);
+    }
+
+    if (context.getMeta("persisted_chars")) |persisted_chars| {
+        record.persisted_chars = try std.fmt.parseInt(usize, persisted_chars, 10);
     }
 
     if (context.getMeta("total_tokens")) |total_tokens| {
@@ -3081,6 +3127,50 @@ test "Agent turn emits tool hooks" {
     try std.testing.expectEqualStrings("echo", after.tool_name[0..after.tool_name_len]);
     try std.testing.expectEqualStrings("call-1", after.tool_call_id[0..after.tool_call_id_len]);
     try std.testing.expectEqual(true, after.success.?);
+}
+
+test "Agent turn emits tool result persistence hook" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.tool_result_persist, agentHookRecorder));
+
+    var provider_impl = ScriptedProvider{
+        .steps = &.{
+            .{ .tool_call = .{
+                .id = "call-1",
+                .name = "echo",
+                .arguments_json = "{\"value\":\"42\"}",
+            } },
+            .{ .text = "Final answer" },
+        },
+        .native_tools = true,
+    };
+    var tool_impl = StaticEchoTool{};
+    const tools = [_]Tool{tool_impl.tool()};
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), tools[0..]);
+    defer agent.deinit();
+    agent.hook_registry = &hook_reg;
+
+    resetAgentHookRecorder();
+    const response = try agent.turn("current request");
+    defer allocator.free(response);
+
+    try std.testing.expectEqualStrings("Final answer", response);
+    try std.testing.expectEqual(@as(usize, 1), tool_impl.calls);
+    try std.testing.expectEqual(@as(usize, 1), agent_hook_record_count);
+    try std.testing.expect(agent.last_tool_results != null);
+
+    const persist = agent_hook_records[0];
+    try std.testing.expectEqual(HookName.tool_result_persist, persist.event.?);
+    try std.testing.expectEqualStrings("tool_results", persist.event_data[0..persist.event_data_len]);
+    try std.testing.expectEqual(@as(usize, 1), persist.tool_results_count.?);
+    try std.testing.expectEqual(@as(usize, 1), persist.success_count.?);
+    try std.testing.expectEqual(@as(usize, 0), persist.failure_count.?);
+    try std.testing.expect(persist.persisted_chars.? > agent.last_tool_results.?.len);
+    try std.testing.expectEqual(@as(usize, 4), persist.history_len_after.?);
 }
 
 test "Agent turn emits compaction hooks" {
@@ -3367,6 +3457,40 @@ test "Agent turn ignores tool hook failures" {
 
     try std.testing.expectEqualStrings("Final answer", response);
     try std.testing.expectEqual(@as(usize, 1), tool_impl.calls);
+}
+
+test "Agent turn ignores tool result persistence hook failures" {
+    const allocator = std.testing.allocator;
+    var hook_reg = HookRegistry.init(allocator);
+    defer hook_reg.deinit();
+
+    try hook_reg.register(hooks.Hook.init(.tool_result_persist, failingAgentHook));
+
+    var provider_impl = ScriptedProvider{
+        .steps = &.{
+            .{ .tool_call = .{
+                .id = "call-1",
+                .name = "echo",
+                .arguments_json = "{\"value\":\"42\"}",
+            } },
+            .{ .text = "Final answer" },
+        },
+        .native_tools = true,
+    };
+    var tool_impl = StaticEchoTool{};
+    const tools = [_]Tool{tool_impl.tool()};
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), tools[0..]);
+    defer agent.deinit();
+    agent.hook_registry = &hook_reg;
+
+    const response = try agent.turn("current request");
+    defer allocator.free(response);
+
+    try std.testing.expectEqualStrings("Final answer", response);
+    try std.testing.expectEqual(@as(usize, 1), tool_impl.calls);
+    try std.testing.expect(agent.last_tool_results != null);
+    try std.testing.expectEqual(@as(usize, 5), agent.history.items.len);
 }
 
 test "Agent turn emits failed llm output hook on provider error" {
