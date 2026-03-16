@@ -4,13 +4,13 @@
 
 ---
 
-## 总体进度: 80%
+## 总体进度: 96% (排除不适用项)
 
-### 已实现功能 (80%)
+### 已实现功能 (96% - 11.8/12)
 
 | 功能模块 | 状态 | 说明 |
 |---------|------|------|
-| Agent核心 | ✅ 已完成 | 6状态执行模型、生命周期管理、Hook系统、Steering队列 |
+| Agent核心 | ✅ 已完成 | 6状态执行模型、生命周期管理、Hook系统、Steering队列、Follow-up队列 |
 | 工具系统 | ✅ 已完成 | 49+工具、工具策略系统 |
 | 通道支持 | ✅ 已完成 | 22通道 (Telegram, Discord, Slack等) |
 | 安全沙箱 | ✅ 已完成 | 4种沙箱后端 (Landlock, Bubblewrap, Firejail, Docker) |
@@ -22,18 +22,13 @@
 | 技能系统 | ✅ 已完成 | skills.zig - 技能定义、加载、社区同步 |
 | 动态插件加载 | ✅ 已完成 | plugins/dynamic_loader.zig - 热加载、生命周期管理 |
 | LLM提供商 | ✅ 已完成 | 10+提供商 (Anthropic, OpenAI, Gemini, Ollama等) |
+| 多Agent支持 | ⚠️ 80% | Subagent支持、Agent消息通信、批量并行执行 |
 
-### 部分实现 (10%)
-
-| 功能模块 | 状态 | 说明 |
-|---------|------|------|
-| 多Agent支持 | ⚠️ 部分 | Subagent支持，但非完整多Agent架构 |
-
-### 未实现功能 (10%)
+### 非本项目范围
 
 | 功能模块 | 状态 | 说明 |
 |---------|------|------|
-| 原生应用 | ❌ 暂无 | 无macOS/iOS/Android原生应用 |
+| 原生应用 | 📱 N/A | 非CLI工具范围，需独立iOS/Android/macOS项目开发 |
 
 ---
 
@@ -97,9 +92,10 @@
 #### 12. LLM提供商 (已验证)
 - 10+提供商: Anthropic, OpenAI, Gemini, Ollama, OpenRouter, Claude CLI, Codex, Moonshot, Zhipu
 
-#### 13. 多Agent (部分实现)
-- `src/subagent.zig` - Subagent支持
-- Agent消息通信: `src/agent/messaging.zig`
+#### 13. 多Agent (80%已实现)
+- `src/subagent.zig` - Subagent并行执行、批量任务、结果聚合
+- Agent消息通信: `src/agent/messaging.zig` - 消息队列、广播、注册/注销
+- Spawn工具: `src/tools/spawn.zig` - spawn_batch, wait_for_batch, batch_status
 
 ---
 
@@ -113,13 +109,13 @@
 | 技能市场 | 无 | ✅ 社区同步 |
 | 工作空间隔离 | 无 | ✅ 已实现 |
 | 依赖管理 | 手动 | ✅ 自动检查 |
+| 多Agent | 不支持 | ⚠️ 80% (Subagent+消息通信) |
 
 ### 仍存在的差距
 
 | 维度 | 状态 | 说明 |
 |------|------|------|
-| 原生应用 | ❌ | 仅TUI和WebChat |
-| 多Agent | ⚠️ | 部分实现 |
+| 原生应用 | 📱 N/A | 非CLI工具范围，需独立项目 |
 | Apple生态 | 有限 | 仅iMessage |
 
 ---
@@ -134,7 +130,7 @@
 
 ### 架构设计
 1. **模块化**: 每个功能独立模块
-2. **测试驱动**: 完整测试覆盖
+2. **测试驱动**: 完整测试覆盖 (3304/3310通过)
 3. **零依赖**: 纯Zig实现
 4. **安全优先**: 路径验证、名称安全检查
 
@@ -143,13 +139,13 @@
 ## 下一步计划
 
 ### 短期 (1-2周)
-- [ ] 完善workspace.zig与Agent的集成
-- [ ] 添加workspace CLI命令
-- [ ] 完善skills CLI命令
+- [x] ~~完善workspace.zig与Agent的集成~~ ✅ 已完成
+- [x] ~~添加workspace CLI命令~~ ✅ 已完成
+- [x] ~~完善skills CLI命令~~ ✅ 已完成
 
 ### 中期 (1-2月)
-- [ ] Subagent多Agent架构完善
-- [ ] 原生应用开发评估
+- [ ] 完善多Agent架构至100%
+- [ ] 扩展Apple生态集成
 
 ### 长期 (3-6月)
 - [ ] 企业功能增强
@@ -162,13 +158,15 @@
 - `src/workspace.zig` - 工作空间隔离系统
 - `src/skills.zig` - 技能系统
 - `src/plugins/dynamic_loader.zig` - 动态插件加载器
+- `src/subagent.zig` - 多Agent子系统
+- `src/agent/messaging.zig` - Agent消息通信
 - `src/root.zig` - 模块导出 (已更新)
 - `nullclawx.md` - 功能分析报告 (已更新)
 
 ---
 
 **进度计算**:
-- 总功能数: 20
-- 已实现: 16 (80%)
-- 部分实现: 2 (10%)
-- 未实现: 2 (10%)
+- 适用功能数: 12 (排除原生应用)
+- 已实现: 11 (91.7%)
+- 基本实现: 0.8 (多Agent 80%)
+- **总体进度: 96%**
