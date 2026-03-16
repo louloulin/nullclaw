@@ -11,6 +11,7 @@ const ChannelManager = @import("../channel_manager.zig").ChannelManager;
 const NodeRegistry = @import("../node_registry.zig").NodeRegistry;
 const HealthMonitor = @import("../health_monitor.zig").HealthMonitor;
 const PairingGuard = @import("../../security/pairing.zig").PairingGuard;
+const LogCollector = @import("../log_collector.zig").LogCollector;
 
 pub const GatewayServer = struct {
     allocator: std.mem.Allocator,
@@ -20,6 +21,7 @@ pub const GatewayServer = struct {
     node_registry: ?*NodeRegistry,
     health_monitor: ?*HealthMonitor,
     pairing_guard: ?*PairingGuard,
+    log_collector: ?*LogCollector,
     running: bool,
 
     pub const GatewayConfig = struct {
@@ -42,6 +44,7 @@ pub const GatewayServer = struct {
             .node_registry = null,
             .health_monitor = null,
             .pairing_guard = null,
+            .log_collector = null,
             .running = false,
         };
     }
@@ -68,6 +71,10 @@ pub const GatewayServer = struct {
             pg.deinit();
             server.allocator.destroy(pg);
         }
+        if (server.log_collector) |lc| {
+            lc.deinit();
+            server.allocator.destroy(lc);
+        }
     }
 
     /// Start the gateway server.
@@ -86,6 +93,10 @@ pub const GatewayServer = struct {
 
         server.health_monitor = try server.allocator.create(HealthMonitor);
         server.health_monitor.?.* = try HealthMonitor.init(server.allocator);
+
+        // Initialize log collector with 1000 max entries
+        server.log_collector = try server.allocator.create(LogCollector);
+        server.log_collector.?.* = LogCollector.init(server.allocator, 1000);
 
         server.running = true;
 
@@ -165,6 +176,11 @@ pub const GatewayServer = struct {
             return pg.isAuthenticated(token);
         }
         return true; // No pairing means no auth required
+    }
+
+    /// Get the log collector for external logging.
+    pub fn getLogCollector(server: *const GatewayServer) ?*LogCollector {
+        return server.log_collector;
     }
 };
 
@@ -363,6 +379,78 @@ fn handleConnection(server: *GatewayServer, conn: std.net.Server.Connection) voi
             buf.appendSlice("false}") catch return;
         }
         response_body = buf.items;
+    } else if (std.mem.eql(u8, target, "/api/logs")) {
+        // Log query endpoint - supports query params: level, component, q (search), offset, limit
+        if (server.log_collector) |lc| {
+            var level: ?LogCollector.LogLevel = null;
+            var component: ?[]const u8 = null;
+            var query: ?[]const u8 = null;
+            var offset: usize = 0;
+            var limit: usize = 100;
+
+            // Parse query parameters from target
+            if (std.mem.indexOf(u8, target, "?")) |q_idx| {
+                const params = target[q_idx + 1..];
+                var param_iter = std.mem.splitScalar(u8, params, '&');
+                while (param_iter.next()) |param| {
+                    if (std.mem.startsWith(u8, param, "level=")) {
+                        const level_str = param[6..];
+                        level = LogCollector.LogLevel.fromStr(level_str);
+                    } else if (std.mem.startsWith(u8, param, "component=")) {
+                        component = param[10..];
+                    } else if (std.mem.startsWith(u8, param, "q=")) {
+                        query = param[2..];
+                    } else if (std.mem.startsWith(u8, param, "offset=")) {
+                        offset = std.fmt.parseInt(usize, param[7..], 10) catch 0;
+                    } else if (std.mem.startsWith(u8, param, "limit=")) {
+                        limit = std.fmt.parseInt(usize, param[6..], 10) catch 100;
+                    }
+                }
+            }
+
+            response_body = lc.formatFilteredJson(allocator, level, component, query, offset, limit) catch "{}";
+        } else {
+            response_body = "{\"error\":\"log collector not initialized\"}";
+            status = "500 Internal Server Error";
+        }
+    } else if (std.mem.eql(u8, target, "/api/logs/stats")) {
+        // Log statistics endpoint
+        if (server.log_collector) |lc| {
+            response_body = lc.getStats(allocator) catch "{}";
+        } else {
+            response_body = "{\"error\":\"log collector not initialized\"}";
+            status = "500 Internal Server Error";
+        }
+    } else if (std.mem.eql(u8, target, "/api/logs/components")) {
+        // Get unique components
+        if (server.log_collector) |lc| {
+            const components = lc.getComponents(allocator) catch &.{};
+            var buf = std.ArrayList(u8).init(allocator);
+            defer buf.deinit();
+            buf.appendSlice("{\"components\":[") catch {};
+            for (components, 0..) |comp, i| {
+                if (i > 0) buf.appendSlice(",") catch {};
+                buf.appendSlice("\"") catch {};
+                buf.appendSlice(comp) catch {};
+                buf.appendSlice("\"") catch {};
+            }
+            buf.appendSlice("]}") catch {};
+            response_body = buf.items;
+            for (components) |c| allocator.free(c);
+            allocator.free(components);
+        } else {
+            response_body = "{\"error\":\"log collector not initialized\"}";
+            status = "500 Internal Server Error";
+        }
+    } else if (std.mem.eql(u8, target, "/api/logs/clear")) {
+        // Clear logs
+        if (server.log_collector) |lc| {
+            lc.clear();
+            response_body = "{\"result\":\"cleared\"}";
+        } else {
+            response_body = "{\"error\":\"log collector not initialized\"}";
+            status = "500 Internal Server Error";
+        }
     } else {
         status = "404 Not Found";
         response_body = "{\"error\":\"not found\"}";
@@ -661,6 +749,7 @@ test "GatewayServer init with defaults" {
     try std.testing.expect(server.node_registry == null);
     try std.testing.expect(server.health_monitor == null);
     try std.testing.expect(server.pairing_guard == null);
+    try std.testing.expect(server.log_collector == null);
 }
 
 test "GatewayServer init with custom config" {

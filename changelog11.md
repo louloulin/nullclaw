@@ -1,5 +1,44 @@
 # NullClaw Changelog 11
 
+## [v1.9] - 2026-03-16
+
+## 📊 Overview
+
+**Status**: Phase 3.4 Log Diagnostic System Complete ✅
+
+This update marks the completion of the log diagnostic system as part of the gateway's management capabilities.
+
+**Previous version**: [v1.8](changelog11.md) - Phase 3.2 Device Pairing System
+
+### 🔄 Phase 3.4 Log Diagnostic System (2026-03-16)
+
+The log diagnostic system provides centralized log collection and querying capabilities:
+
+- **Log Collector**: In-memory log storage with configurable max entries (1000)
+- **Log Levels**: Error, Warning, Info, Debug with filtering support
+- **Log Query API**: `/api/logs` endpoint with query parameters:
+  - `level`: Filter by log level (err, warn, info, debug)
+  - `component`: Filter by component name
+  - `q`: Search in message content
+  - `offset` / `limit`: Pagination support
+- **Log Statistics**: `/api/logs/stats` endpoint for log level counts
+- **Component List**: `/api/logs/components` endpoint for unique components
+- **Log Clear**: `/api/logs/clear` endpoint to clear all logs
+- **JSON Output**: All endpoints return JSON format
+
+**New Endpoints**:
+- `/api/logs` - Query logs with filtering and pagination
+- `/api/logs/stats` - Get log statistics by level
+- `/api/logs/components` - List unique components
+- `/api/logs/clear` - Clear all logs
+
+**Implementation Details**:
+- `src/gateway/log_collector.zig`: Complete LogCollector implementation
+- `src/gateway/server.zig`: Gateway integration with log endpoints
+- `LogCollector`: Supports level filtering, component filtering, text search, pagination
+
+---
+
 ## [v1.8] - 2026-03-16
 
 ## 📊 Overview
