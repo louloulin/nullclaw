@@ -124,19 +124,32 @@ pub fn validatePathContainment(
     workspace_root: []const u8,
     target_path: []const u8,
 ) ![]const u8 {
-    // Resolve the absolute paths
-    const abs_workspace = std.fs.path.resolve(allocator, &.{workspace_root}) catch |err| return err;
-    errdefer allocator.free(abs_workspace);
+    // Use a cleanup struct to track allocations
+    var to_free_workspace: ?[]const u8 = null;
+    var to_free_target: ?[]const u8 = null;
+    defer {
+        if (to_free_workspace) |p| allocator.free(p);
+        if (to_free_target) |p| allocator.free(p);
+    }
 
-    const abs_target = std.fs.path.resolve(allocator, &.{target_path}) catch |err| return err;
-    errdefer allocator.free(abs_target);
+    // Resolve the absolute paths
+    const abs_workspace = try std.fs.path.resolve(allocator, &.{workspace_root});
+    to_free_workspace = abs_workspace;
+
+    const abs_target = try std.fs.path.resolve(allocator, &.{target_path});
+    to_free_target = abs_target;
 
     // Normalize paths (handle .. and . components)
-    const normalized_workspace = normalizePath(allocator, abs_workspace) catch |err| return err;
-    errdefer allocator.free(normalized_workspace);
+    const normalized_workspace = try normalizePath(allocator, abs_workspace);
 
-    const normalized_target = normalizePath(allocator, abs_target) catch |err| return err;
-    errdefer allocator.free(normalized_target);
+    const normalized_target = try normalizePath(allocator, abs_target);
+
+    // Free intermediate absolute paths now that we have normalized versions
+    // and set tracking to normalized versions
+    allocator.free(abs_workspace);
+    allocator.free(abs_target);
+    to_free_workspace = normalized_workspace;
+    to_free_target = normalized_target;
 
     // Check if target starts with workspace path
     if (!std.mem.startsWith(u8, normalized_target, normalized_workspace)) {
@@ -144,11 +157,18 @@ pub fn validatePathContainment(
     }
 
     // Check path depth to prevent deep nesting attacks
-    const depth = countPathDepth(normalized_target) catch |err| return err;
-    const workspace_depth = countPathDepth(normalized_workspace) catch |err| return err;
+    const depth = countPathDepth(normalized_target) catch return WorkspaceError.PathEscapesWorkspace;
+    const workspace_depth = countPathDepth(normalized_workspace) catch return WorkspaceError.PathEscapesWorkspace;
     if (depth - workspace_depth > MAX_PATH_DEPTH) {
         return WorkspaceError.PathEscapesWorkspace;
     }
+
+    // Keep normalized_target, clear its tracking so defer doesn't free it
+    to_free_workspace = null;
+    to_free_target = null;
+
+    // Free normalized_workspace, return only normalized_target
+    allocator.free(normalized_workspace);
 
     // Return owned normalized path
     return normalized_target;
