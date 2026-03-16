@@ -361,24 +361,116 @@ fn handleConnection(server: *GatewayServer, conn: std.net.Server.Connection) voi
         }
         buf.appendSlice("}") catch return;
         response_body = buf.items;
-    } else if (std.mem.eql(u8, target, "/api/config")) {
-        // Configuration endpoint
-        var buf = std.ArrayList(u8).init(allocator);
-        defer buf.deinit();
+    } else if (std.mem.startsWith(u8, target, "/api/config")) {
+        // Configuration endpoint - supports GET and PUT
+        if (std.mem.eql(u8, method, "PUT")) {
+            // Update configuration from JSON body
+            var buf = std.ArrayList(u8).init(allocator);
+            defer buf.deinit();
 
-        buf.appendSlice("{\"host\":\"") catch return;
-        buf.appendSlice(server.config.host) catch return;
-        buf.appendSlice("\",\"port\":") catch return;
-        const port_str = std.fmt.allocPrint(allocator, "{d}", .{server.config.port}) catch "8080";
-        buf.appendSlice(port_str) catch return;
-        if (port_str.len > 4) allocator.free(port_str);
-        buf.appendSlice(",\"cors_enabled\":") catch return;
-        if (server.config.enable_cors) {
-            buf.appendSlice("true}") catch return;
+            var body_start: usize = 0;
+            var body: []const u8 = "";
+
+            // Extract body from raw request
+            if (n > 100) {
+                body_start = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse 0;
+                if (body_start > 0) {
+                    body = raw[body_start + 4..];
+                }
+            }
+
+            // Parse host if present
+            var new_host: ?[]const u8 = null;
+            if (std.mem.indexOf(u8, body, "\"host\"")) |idx| {
+                const after_key = body[idx + 6..];
+                const colon_idx = std.mem.indexOf(u8, after_key, ":") orelse 0;
+                const after_colon = after_key[colon_idx + 1..];
+                const end = std.mem.indexOf(u8, after_colon, ",") orelse after_colon.len;
+                const trimmed = std.mem.trim(u8, after_colon[0..end], " \"\t\r\n");
+                if (trimmed.len > 0) {
+                    new_host = allocator.dupe(u8, trimmed) catch null;
+                }
+            }
+
+            // Parse port if present
+            var new_port: ?u16 = null;
+            if (std.mem.indexOf(u8, body, "\"port\"")) |idx| {
+                const after_key = body[idx + 6..];
+                const colon_idx = std.mem.indexOf(u8, after_key, ":") orelse 0;
+                const after_colon = after_key[colon_idx + 1..];
+                const end = std.mem.indexOf(u8, after_colon, ",") orelse after_colon.len;
+                const trimmed = std.mem.trim(u8, after_colon[0..end], " \"\t\r\n");
+                new_port = std.fmt.parseInt(u16, trimmed, 10) catch null;
+            }
+
+            // Parse cors_enabled if present
+            var new_cors: ?bool = null;
+            if (std.mem.indexOf(u8, body, "\"cors_enabled\"")) |idx| {
+                const after_key = body[idx + 14..];
+                const colon_idx = std.mem.indexOf(u8, after_key, ":") orelse 0;
+                const after_colon = after_key[colon_idx + 1..];
+                const end = std.mem.indexOf(u8, after_colon, ",") orelse after_colon.len;
+                const trimmed = std.mem.trim(u8, after_colon[0..end], " \"\t\r\n");
+                new_cors = std.mem.eql(u8, trimmed, "true");
+            }
+
+            // Apply updates
+            var updated = false;
+            if (new_host) |h| {
+                if (server.config.host.len > 0) allocator.free(server.config.host);
+                server.config.host = h;
+                updated = true;
+            }
+            if (new_port) |p| {
+                server.config.port = p;
+                // Update address
+                server.address = std.net.Address.resolveIp(server.config.host, server.config.port) catch server.address;
+                updated = true;
+            }
+            if (new_cors) |c| {
+                server.config.enable_cors = c;
+                updated = true;
+            }
+
+            // Return updated config
+            buf.appendSlice("{\"host\":\"") catch {};
+            buf.appendSlice(server.config.host) catch {};
+            buf.appendSlice("\",\"port\":") catch {};
+            const port_str = std.fmt.allocPrint(allocator, "{d}", .{server.config.port}) catch "8080";
+            buf.appendSlice(port_str) catch {};
+            if (port_str.len > 4) allocator.free(port_str);
+            buf.appendSlice(",\"cors_enabled\":") catch {};
+            if (server.config.enable_cors) {
+                buf.appendSlice("true,\"updated\":") catch {};
+            } else {
+                buf.appendSlice("false,\"updated\":") catch {};
+            }
+            if (updated) {
+                buf.appendSlice("true}") catch {};
+            } else {
+                buf.appendSlice("false}") catch {};
+            }
+            response_body = buf.items;
+            status = if (updated) "200 OK" else "304 Not Modified";
         } else {
-            buf.appendSlice("false}") catch return;
+            // GET request - return current configuration
+            var buf = std.ArrayList(u8).init(allocator);
+            defer buf.deinit();
+
+            buf.appendSlice("{\"host\":\"") catch return;
+            buf.appendSlice(server.config.host) catch return;
+            buf.appendSlice("\",\"port\":") catch return;
+            const port_str = std.fmt.allocPrint(allocator, "{d}", .{server.config.port}) catch "8080";
+            buf.appendSlice(port_str) catch return;
+            if (port_str.len > 4) allocator.free(port_str);
+            buf.appendSlice(",\"cors_enabled\":") catch return;
+            if (server.config.enable_cors) {
+                buf.appendSlice("true}") catch return;
+            } else {
+                buf.appendSlice("false}") catch return;
+            }
+            response_body = buf.items;
         }
-        response_body = buf.items;
     } else if (std.mem.eql(u8, target, "/api/logs")) {
         // Log query endpoint - supports query params: level, component, q (search), offset, limit
         if (server.log_collector) |lc| {
@@ -576,6 +668,23 @@ const control_ui_html =
     \\            <div class="card">
     \\                <h2>Gateway Configuration</h2>
     \\                <div id="config-display">Loading...</div>
+    \\                <button onclick="showConfigEdit()" style="margin-top:10px;">Edit Configuration</button>
+    \\                <div id="config-edit" class="hidden" style="margin-top:15px;">
+    \\                    <form onsubmit="saveConfig(event)">
+    \\                        <div style="margin-bottom:10px;">
+    \\                            <label>Host: <input type="text" id="edit-host" style="width:200px;"></label>
+    \\                        </div>
+    \\                        <div style="margin-bottom:10px;">
+    \\                            <label>Port: <input type="number" id="edit-port" style="width:100px;"></label>
+    \\                        </div>
+    \\                        <div style="margin-bottom:10px;">
+    \\                            <label>CORS: <input type="checkbox" id="edit-cors"></label>
+    \\                        </div>
+    \\                        <button type="submit">Save</button>
+    \\                        <button type="button" onclick="hideConfigEdit()">Cancel</button>
+    \\                    </form>
+    \\                </div>
+    \\                <div id="config-message" style="margin-top:10px;"></div>
     \\            </div>
     \\        </div>
     \\
@@ -710,12 +819,57 @@ const control_ui_html =
     \\
     \\                let html = '<table>';
     \\                for (const [key, value] of Object.entries(data)) {
-    \\                    html += '<tr><td>' + key + '</td><td>' + value + '</td></tr>';
+    \\                    if (key !== 'updated') {
+    \\                        html += '<tr><td>' + key + '</td><td>' + value + '</td></tr>';
+    \\                    }
     \\                }
     \\                html += '</table>';
     \\                document.getElementById('config-display').innerHTML = html;
+    \\
+    \\                // Also populate edit form
+    \\                document.getElementById('edit-host').value = data.host || '';
+    \\                document.getElementById('edit-port').value = data.port || 8080;
+    \\                document.getElementById('edit-cors').checked = data.cors_enabled || false;
     \\            } catch (err) {
     \\                document.getElementById('config-display').textContent = 'Failed to load config';
+    \\            }
+    \\        }
+    \\
+    \\        function showConfigEdit() {
+    \\            document.getElementById('config-edit').classList.remove('hidden');
+    \\            document.getElementById('config-message').textContent = '';
+    \\        }
+    \\
+    \\        function hideConfigEdit() {
+    \\            document.getElementById('config-edit').classList.add('hidden');
+    \\            document.getElementById('config-message').textContent = '';
+    \\        }
+    \\
+    \\        async function saveConfig(e) {
+    \\            e.preventDefault();
+    \\            const host = document.getElementById('edit-host').value;
+    \\            const port = parseInt(document.getElementById('edit-port').value) || 8080;
+    \\            const cors_enabled = document.getElementById('edit-cors').checked;
+    \\
+    \\            try {
+    \\                const res = await fetch('/api/config', {
+    \\                    method: 'PUT',
+    \\                    headers: { 'Content-Type': 'application/json' },
+    \\                    body: JSON.stringify({ host, port, cors_enabled })
+    \\                });
+    \\                const data = await res.json();
+    \\                if (data.updated) {
+    \\                    document.getElementById('config-message').textContent = 'Configuration saved!';
+    \\                    document.getElementById('config-message').style.color = 'green';
+    \\                    hideConfigEdit();
+    \\                    loadConfig();
+    \\                } else {
+    \\                    document.getElementById('config-message').textContent = 'No changes detected';
+    \\                    document.getElementById('config-message').style.color = 'orange';
+    \\                }
+    \\            } catch (err) {
+    \\                document.getElementById('config-message').textContent = 'Failed to save config';
+    \\                document.getElementById('config-message').style.color = 'red';
     \\            }
     \\        }
     \\
@@ -724,6 +878,7 @@ const control_ui_html =
     \\        loadHealth();
     \\        loadChannels();
     \\        loadNodes();
+    \\        loadConfig();
     \\
     \\        // Refresh every 10 seconds
     \\        setInterval(() => {

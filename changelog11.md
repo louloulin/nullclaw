@@ -1,5 +1,45 @@
 # NullClaw Changelog 11
 
+## [v1.10] - 2026-03-16
+
+## 📊 Overview
+
+**Status**: Phase 3.5 Configuration Management UI Complete ✅
+
+This update marks the completion of the configuration management UI as part of the gateway's Web UI capabilities.
+
+**Previous version**: [v1.9](changelog11.md) - Phase 3.4 Log Diagnostic System
+
+### 🔄 Phase 3.5 Configuration Management UI (2026-03-16)
+
+The configuration management UI provides runtime configuration editing capabilities:
+
+- **PUT /api/config**: Update gateway configuration at runtime
+  - `host`: Gateway listen host (string)
+  - `port`: Gateway listen port (number)
+  - `cors_enabled`: Enable CORS (boolean)
+- **GET /api/config**: Retrieve current gateway configuration
+- **Runtime Updates**: Configuration changes take effect immediately
+- **UI Integration**: Edit form in Web UI with save/cancel functionality
+
+**New/Updated Endpoints**:
+- `PUT /api/config` - Update gateway configuration (new)
+- `GET /api/config` - Get gateway configuration (enhanced)
+
+**UI Features**:
+- Edit button to show configuration form
+- Input fields for host, port, CORS toggle
+- Save and cancel buttons
+- Success/error feedback messages
+
+**Implementation Details**:
+- `src/gateway/server.zig`: Added PUT handler for config updates
+- Dynamic config modification with immediate effect
+- Proper memory management for string allocations
+- Added edit form HTML and JavaScript in Web UI
+
+---
+
 ## [v1.9] - 2026-03-16
 
 ## 📊 Overview
