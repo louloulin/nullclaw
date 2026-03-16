@@ -1,14 +1,66 @@
 # NullClaw Changelog 11
 
+## [v1.8] - 2026-03-16
+
+## 📊 Overview
+
+**Status**: Phase 3.2 Device Pairing System Complete ✅
+
+This update marks the completion of the device pairing system as part of the gateway's Web UI integration.
+
+**Previous version**: [v1.7](changelog11.md) - Phase 3.1 Web UI & Phase 3.3 Health Monitoring
+
+### 🔄 Phase 3.2 Device Pairing System (2026-03-16)
+
+The device pairing system was implemented as part of Phase 3.1 Web UI integration:
+
+- **10-digit Pairing Codes**: Cryptographically secure one-time codes using rejection sampling
+- **Bearer Token Management**: SHA-256 hashed tokens stored securely
+- **Brute Force Protection**: 5 attempt lockout with 5-minute cooldown
+- **Gateway Integration**: `/api/pair` endpoint for device authentication
+- **Web UI Integration**: Pairing page in the control interface
+- **Constant-time Comparison**: Timing-attack resistant code verification
+
+**Implementation Details**:
+- `src/security/pairing.zig`: Complete PairingGuard implementation
+- `src/gateway/server.zig`: Gateway integration with authentication
+- Web UI: Pairing page with code display and pair button
+
+---
+
 ## [v1.7] - 2026-03-16
 
 ## 📊 Overview
 
-**Status**: Phase 3 Health Monitoring Enhancement Complete ✅
+**Status**: Phase 3.1 Web UI & Phase 3.2 Device Pairing & Phase 3.3 Health Monitoring Complete ✅
 
-This update adds enhanced health monitoring capabilities to NullClaw's gateway server.
+This update adds the Web Control UI and enhanced health monitoring capabilities to NullClaw's gateway server.
 
 **Previous version**: [v1.6](changelog11.md) - Phase 1 & Phase 2 completion
+
+### 🔄 Phase 3.1 Web Control UI (2026-03-16)
+
+Added comprehensive Web Control UI to the gateway server:
+
+- **HTML Control Interface**: Modern, responsive web UI at `/ui` and `/` endpoints
+- **Device Pairing Integration**: Wired PairingGuard into gateway with `/api/pair` endpoint
+- **Configuration API**: `/api/config` endpoint for gateway configuration
+- **Status Dashboard**: `/api/status` for comprehensive gateway status
+- **Pairing Code Display**: Shows 10-digit pairing codes for device authentication
+
+**New Endpoints**:
+- `/` - Web Control UI (HTML)
+- `/ui` - Web Control UI (HTML)
+- `/api/status` - Gateway status in JSON
+- `/api/pair` - Device pairing endpoint
+- `/api/config` - Gateway configuration
+
+**Features**:
+- Real-time status monitoring with auto-refresh
+- Dark theme with modern UI
+- Tabbed navigation (Status, Pairing, Config, Endpoints)
+- Health check display
+- Channel and node status
 
 ### 🔄 Phase 3.3 Health Monitor Enhancement (2026-03-16)
 
@@ -165,9 +217,12 @@ Advanced orchestration and observability features implemented with full test cov
 
 ## 📈 Next Steps
 
-- [ ] Phase 3: Web UI implementation
-- [ ] Phase 3: Health monitoring enhancement
-- [ ] Phase 3: Configuration management
+- [x] Phase 3.1: Web UI implementation
+- [x] Phase 3.3: Health monitoring enhancement
+- [ ] Phase 3.2: Device pairing system完善
+- [ ] Phase 3.4: 日志诊断系统
+- [ ] Phase 3.5: 配置管理 UI
+- [ ] Phase 3.6: 审计日志
 - [ ] Code execution mode exploration
 - [ ] Performance optimization
 
