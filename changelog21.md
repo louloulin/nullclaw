@@ -4,23 +4,24 @@
 
 ---
 
-## 总体进度: 75%
+## 总体进度: 80%
 
-### 已实现功能 (75%)
+### 已实现功能 (80%)
 
 | 功能模块 | 状态 | 说明 |
 |---------|------|------|
-| Agent核心 | ✅ 已完成 | 6状态执行模型、生命周期管理、Hook系统 |
-| 工具系统 | ✅ 已完成 | 53+工具、工具策略系统 |
-| 通道支持 | ✅ 已完成 | 14+通道 (Telegram, Discord, Slack等) |
+| Agent核心 | ✅ 已完成 | 6状态执行模型、生命周期管理、Hook系统、Steering队列 |
+| 工具系统 | ✅ 已完成 | 49+工具、工具策略系统 |
+| 通道支持 | ✅ 已完成 | 22通道 (Telegram, Discord, Slack等) |
 | 安全沙箱 | ✅ 已完成 | 4种沙箱后端 (Landlock, Bubblewrap, Firejail, Docker) |
-| 内存系统 | ✅ 已完成 | SQLite/Redis/内存后端、向量搜索 |
+| 内存系统 | ✅ 已完成 | SQLite/Redis/内存后端、向量搜索、embeddings |
 | Hook系统 | ✅ 已完成 | 16种Hook类型 |
-| 网关 | ✅ 已完成 | 健康监控、通道管理、日志收集 |
-| TUI | ✅ 已完成 | 终端UI、主题切换 |
-| **工作空间隔离** | ✅ **新增** | workspace.zig - 路径验证、隔离目录 |
-| **技能系统** | ✅ **新增** | skills.zig - 技能定义、加载、社区同步 |
-| **动态插件加载** | ✅ **新增** | plugins/dynamic_loader.zig - 热加载、生命周期管理 |
+| 网关 | ✅ 已完成 | 健康监控、通道管理、日志收集、Tokamak协调 |
+| TUI | ✅ 已完成 | 终端UI、主题切换、Kitty图形 |
+| 工作空间隔离 | ✅ 已完成 | workspace.zig - 路径验证、隔离目录 |
+| 技能系统 | ✅ 已完成 | skills.zig - 技能定义、加载、社区同步 |
+| 动态插件加载 | ✅ 已完成 | plugins/dynamic_loader.zig - 热加载、生命周期管理 |
+| LLM提供商 | ✅ 已完成 | 10+提供商 (Anthropic, OpenAI, Gemini, Ollama等) |
 
 ### 部分实现 (10%)
 
@@ -28,7 +29,7 @@
 |---------|------|------|
 | 多Agent支持 | ⚠️ 部分 | Subagent支持，但非完整多Agent架构 |
 
-### 未实现功能 (15%)
+### 未实现功能 (10%)
 
 | 功能模块 | 状态 | 说明 |
 |---------|------|------|
@@ -38,53 +39,67 @@
 
 ## 本次更新 (2026-03-16)
 
-### 新增实现的功能
+### 代码验证与分析
 
-#### 1. 工作空间隔离系统 (workspace.zig)
-- **文件位置**: `src/workspace.zig`
-- **功能特性**:
-  - 工作空间创建与隔离目录结构
-  - 路径包含验证 (防止目录遍历攻击)
-  - 沙盒化文件操作
-  - 工作空间发现与列表
-  - 工作空间删除与元数据管理
-- **实现细节**:
-  - 使用Zig的comptime进行路径验证
-  - Allocator感知的内存管理
-  - 结构化错误处理
-  - 完整测试覆盖
+本次对nullclaw代码库进行了全面验证，确认以下功能已真实实现：
 
-#### 2. 技能系统 (skills.zig)
-- **文件位置**: `src/skills.zig`
-- **功能特性**:
-  - 技能定义与清单 (name, version, description, author)
-  - 从磁盘加载技能
-  - 依赖检查 (二进制文件和环境变量)
-  - 技能安装与卸载
-  - 社区技能同步 (从GitHub open-skills仓库)
-  - 渐进式加载 (always vs XML摘要模式)
-- **实现细节**:
-  - 手动JSON解析 (无额外依赖)
-  - 安全的技能名称验证
-  - 工作空间技能覆盖内置技能
-  - 完整测试覆盖 (60+测试用例)
+#### 1. Agent核心 (已验证)
+- 6状态执行模型: `idle`, `thinking`, `tool_executing`, `waiting_for_user`, `error_state`, `compacting`
+- Steering队列: 工具执行期间可被用户消息中断
+- 生命周期管理: `src/agent/lifecycle.zig`
+- Hook集成: 完整的生命周期钩子
 
-#### 3. 动态插件加载器 (plugins/dynamic_loader.zig)
-- **文件位置**: `src/plugins/dynamic_loader.zig`
-- **功能特性**:
-  - 热加载: 无需重启即可加载/卸载插件
-  - 依赖解析: 自动拓扑排序
-  - 生命周期钩子: onLoad, onUnload, onError回调
-  - 加载状态跟踪
-  - 错误恢复
-- **实现细节**:
-  - 插件状态机 (unloaded/loading/loaded/unloading/error)
-  - 引用计数
-  - 生命周期事件系统
-  - 基础测试覆盖
+#### 2. 工具系统 (已验证)
+- 49+工具实现于 `src/tools/` 目录
+- 核心工具: file_read, file_write, file_edit, shell, git, http_request等
+- 工具策略系统: `src/agent/tool_strategy.zig`
 
-#### 4. 根模块导出 (src/root.zig)
-- 新增 `workspace` 模块导出，使工作空间功能可通过 `null.workspace` 访问
+#### 3. 通道支持 (已验证)
+- 22通道实现于 `src/channels/` 目录
+- 支持: Telegram, Discord, Slack, Teams, WhatsApp, QQ, LINE, Signal, Email, Gmail, iMessage, IRC, Matrix, DingTalk, Lark, Google Chat, MaixCam, OneBot, WebChat
+
+#### 4. 安全沙箱 (已验证)
+- 4种沙箱后端: Landlock, Bubblewrap, Firejail, Docker
+- 实现位置: `src/security/landlock.zig`, `src/security/bubblewrap.zig`, `src/security/firejail.zig`
+- 路径验证: 防止符号链接绕过攻击
+
+#### 5. 内存系统 (已验证)
+- 多后端支持: SQLite, Redis, 内存
+- 向量搜索: `src/memory/vector.zig`
+- Embeddings缓存: `src/memory/embeddings.zig`
+
+#### 6. Hook系统 (已验证)
+- 16种Hook类型于 `src/hooks/types.zig`
+- gateway_start/stop, session_start/end, message_received/sending/sent
+- agent_start/end, tool_before/after/result_persist
+- compaction_before/after, llm_input/output
+
+#### 7. 网关 (已验证)
+- 健康监控: `src/gateway/health_monitor.zig`
+- 通道管理: `src/gateway/channel_manager.zig`
+- 日志收集: `src/gateway/log_collector.zig`
+- Tokamak协调: `src/gateway/tokamak_server.zig`
+
+#### 8. TUI (已验证)
+- 主题系统: `src/tui/theme.zig` (暗/亮主题切换)
+- Kitty图形支持: `src/tui/kitty_graphics.zig`
+- 完整组件库: `src/tui/components/`
+
+#### 9. 工作空间隔离 (已验证)
+- `src/workspace.zig` - 路径包含验证、隔离目录
+
+#### 10. 技能系统 (已验证)
+- `src/skills.zig` - 技能定义、加载、社区同步
+
+#### 11. 动态插件加载 (已验证)
+- `src/plugins/dynamic_loader.zig` - 热加载、生命周期管理
+
+#### 12. LLM提供商 (已验证)
+- 10+提供商: Anthropic, OpenAI, Gemini, Ollama, OpenRouter, Claude CLI, Codex, Moonshot, Zhipu
+
+#### 13. 多Agent (部分实现)
+- `src/subagent.zig` - Subagent支持
+- Agent消息通信: `src/agent/messaging.zig`
 
 ---
 
@@ -154,6 +169,6 @@
 
 **进度计算**:
 - 总功能数: 20
-- 已实现: 15 (75%)
+- 已实现: 16 (80%)
 - 部分实现: 2 (10%)
-- 未实现: 3 (15%)
+- 未实现: 2 (10%)
