@@ -1,5 +1,50 @@
 # NullClaw Changelog 11
 
+## [v1.11] - 2026-03-16
+
+## 📊 Overview
+
+**Status**: Phase 3.6 Audit Log Complete ✅
+
+This update marks the completion of the audit logging system as part of the gateway's security capabilities.
+
+**Previous version**: [v1.10](changelog11.md) - Phase 3.5 Configuration Management UI
+
+### 🔄 Phase 3.6 Audit Log (2026-03-16)
+
+The audit logging system provides comprehensive security event tracking:
+
+- **Audit Event Types**:
+  - `command_execution`: Shell command execution events
+  - `file_access`: File system access events
+  - `config_change`: Configuration modification events
+  - `auth_success`: Authentication success events
+  - `auth_failure`: Authentication failure events
+  - `policy_violation`: Security policy violation events
+  - `security_event`: General security events
+
+- **Event Structure**:
+  - Timestamp (UTC epoch seconds)
+  - Unique event ID (atomic counter)
+  - Actor information (channel, user_id, username)
+  - Action details (command, risk_level, approved, allowed)
+  - Execution result (success, exit_code, duration_ms, error)
+  - Security context (policy_violation, rate_limit_remaining, sandbox_backend)
+
+- **Audit Logger Features**:
+  - JSON format output to log file
+  - Log rotation (max 10MB per file, 10 rotation files)
+  - Configurable enabled/disabled state
+  - Custom log path support
+
+**Implementation Details**:
+- `src/security/audit.zig`: Complete AuditEvent, AuditLogger implementation
+- Atomic event ID generation for uniqueness
+- JSON serialization with proper string escaping
+- File-based logging with rotation support
+
+---
+
 ## [v1.10] - 2026-03-16
 
 ## 📊 Overview
