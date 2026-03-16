@@ -157,8 +157,8 @@ pub fn validatePathContainment(
 /// Normalize a path by resolving . and .. components
 fn normalizePath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
     // Split path into components and process
-    var components = std.ArrayList(u8).init(allocator);
-    defer components.deinit();
+    var components = std.ArrayListUnmanaged(u8){};
+    defer components.deinit(allocator);
 
     var i: usize = 0;
     while (i < path.len) {
@@ -170,7 +170,7 @@ fn normalizePath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
 
         // Find next slash
         var j = i;
-        while (j < path.len and path[j] != '/' {
+        while (j < path.len and path[j] != '/') {
             j += 1;
         }
 
@@ -189,13 +189,13 @@ fn normalizePath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
             if (k > 0) {
                 k -= 1; // Remove the slash too
             }
-            components.shrinkAndFree(k);
+            components.shrinkAndFree(allocator, k);
         } else {
             // Add component
-            if (components.items.len > 0 and components.items[components.items.len - 1] != '/' {
-                try components.append('/');
+            if (components.items.len > 0 and components.items[components.items.len - 1] != '/') {
+                try components.append(allocator, '/');
             }
-            try components.appendSlice(component);
+            try components.appendSlice(allocator, component);
         }
 
         i = j;
@@ -208,10 +208,10 @@ fn normalizePath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
 
     // Ensure leading slash for absolute paths
     if (path.len > 0 and path[0] == '/' and components.items[0] != '/') {
-        var result = std.ArrayList(u8).init(allocator);
-        defer result.deinit();
-        try result.append('/');
-        try result.appendSlice(components.items);
+        var result = std.ArrayListUnmanaged(u8){};
+        defer result.deinit(allocator);
+        try result.append(allocator, '/');
+        try result.appendSlice(allocator, components.items);
         return try allocator.dupe(u8, result.items);
     }
 
@@ -313,14 +313,14 @@ pub fn listWorkspaces(
     allocator: std.mem.Allocator,
     root_dir: []const u8,
 ) ![]Workspace {
-    var workspaces = std.ArrayList(Workspace).init(allocator);
+    var workspaces = std.ArrayListUnmanaged(Workspace){};
     errdefer {
         for (workspaces.items) |*ws| ws.deinit();
-        workspaces.deinit();
+        workspaces.deinit(allocator);
     }
 
     const dir = std.fs.cwd().openDir(root_dir, .{ .iterate = true }) catch {
-        return try workspaces.toOwnedSlice();
+        return try workspaces.toOwnedSlice(allocator);
     };
     defer dir.close();
 
@@ -330,14 +330,14 @@ pub fn listWorkspaces(
 
         // Try to load workspace metadata
         if (loadWorkspaceMetadata(allocator, root_dir, entry.name)) |ws| {
-            try workspaces.append(ws);
+            try workspaces.append(allocator, ws);
         } else |_| {
             // Not a valid workspace, skip
             continue;
         }
     }
 
-    return try workspaces.toOwnedSlice();
+    return try workspaces.toOwnedSlice(allocator);
 }
 
 /// Load workspace metadata from an existing directory
@@ -539,8 +539,12 @@ test "validatePathContainment allows contained paths" {
     // Create a subdirectory in the workspace
     try tmp.dir.makePath("subdir");
 
+    // Build an absolute path within the workspace for testing
+    const relative_path = try std.fs.path.join(allocator, &.{ workspace_root, "subdir", "file.txt" });
+    defer allocator.free(relative_path);
+
     // Valid paths should succeed
-    const valid_path = try validatePathContainment(allocator, workspace_root, "subdir/file.txt");
+    const valid_path = try validatePathContainment(allocator, workspace_root, relative_path);
     defer allocator.free(valid_path);
 
     try std.testing.expect(std.mem.startsWith(u8, valid_path, workspace_root));
