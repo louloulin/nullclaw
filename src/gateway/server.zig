@@ -195,6 +195,23 @@ fn handleConnection(server: *GatewayServer, conn: std.net.Server.Connection) voi
         } else {
             response_body = "{\"nodes\":[]}";
         }
+    } else if (std.mem.eql(u8, target, "/metrics")) {
+        // Prometheus metrics endpoint
+        if (server.health_monitor) |hm| {
+            response_body = hm.getPrometheusMetrics(allocator) catch "{}";
+            status = "200 OK";
+        } else {
+            response_body = "# Health monitor not initialized\n";
+            status = "500 Internal Server Error";
+        }
+    } else if (std.mem.eql(u8, target, "/healthz")) {
+        // Detailed health monitor status
+        if (server.health_monitor) |hm| {
+            response_body = hm.getHealthJson(allocator) catch "{\"status\":\"error\"}";
+        } else {
+            response_body = "{\"error\":\"health monitor not initialized\"}";
+            status = "500 Internal Server Error";
+        }
     } else {
         status = "404 Not Found";
         response_body = "{\"error\":\"not found\"}";
