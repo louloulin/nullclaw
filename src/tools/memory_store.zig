@@ -35,13 +35,14 @@ pub const MemoryStoreTool = struct {
 
         const category_str = root.getString(args, "category") orelse "core";
         const category = MemoryCategory.fromString(category_str);
+        const session_key = root.getString(args, root.hidden_session_key_arg);
 
         const m = self.memory orelse {
             const msg = try std.fmt.allocPrint(allocator, "Memory backend not configured. Would store: {s} = {s}", .{ key, content });
             return ToolResult{ .success = true, .output = msg, .owned = true };
         };
 
-        m.store(key, content, category, null) catch |err| {
+        m.store(key, content, category, session_key) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to store memory '{s}': {s}", .{ key, @errorName(err) });
             return ToolResult{ .success = false, .output = msg };
         };
@@ -141,4 +142,23 @@ test "memory_store with daily category" {
     defer if (result.output.len > 0) std.testing.allocator.free(result.output);
     try std.testing.expect(result.success);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "daily") != null);
+}
+
+test "memory_store uses hidden session key when provided" {
+    var backend = try mem_root.SqliteMemory.init(std.testing.allocator, ":memory:");
+    defer backend.deinit();
+
+    var mt = MemoryStoreTool{ .memory = backend.memory() };
+    const t = mt.tool();
+    const parsed = try root.parseTestArgs("{\"key\": \"session_note\", \"content\": \"session scoped\", \"__session_key\": \"sess-store\"}");
+    defer parsed.deinit();
+
+    const result = try t.execute(std.testing.allocator, parsed.value.object);
+    defer if (result.owned and result.output.len > 0) std.testing.allocator.free(result.output);
+    try std.testing.expect(result.success);
+
+    const entry = (try backend.memory().get(std.testing.allocator, "session_note")).?;
+    defer entry.deinit(std.testing.allocator);
+    try std.testing.expect(entry.session_id != null);
+    try std.testing.expectEqualStrings("sess-store", entry.session_id.?);
 }

@@ -32,13 +32,14 @@ pub const MemoryRecallTool = struct {
 
         const limit_raw = root.getInt(args, "limit") orelse 5;
         const limit: usize = if (limit_raw > 0) @intCast(limit_raw) else 5;
+        const session_key = root.getString(args, root.hidden_session_key_arg);
 
         const m = self.memory orelse {
             const msg = try std.fmt.allocPrint(allocator, "Memory backend not configured. Cannot search for: {s}", .{query});
             return ToolResult{ .success = true, .output = msg, .owned = true };
         };
 
-        const entries = m.recall(allocator, query, limit, null) catch |err| {
+        const entries = m.recall(allocator, query, limit, session_key) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "Failed to recall memories for '{s}': {s}", .{ query, @errorName(err) });
             return ToolResult{ .success = false, .output = msg };
         };
@@ -144,4 +145,24 @@ test "memory_recall with custom limit" {
     const result = try t.execute(std.testing.allocator, parsed.value.object);
     defer if (result.output.len > 0) std.testing.allocator.free(result.output);
     try std.testing.expect(result.success);
+}
+
+test "memory_recall filters by hidden session key when provided" {
+    var backend = try mem_root.SqliteMemory.init(std.testing.allocator, ":memory:");
+    defer backend.deinit();
+    const m = backend.memory();
+
+    try m.store("sess_a_key", "alpha shared clue", .core, "sess-a");
+    try m.store("sess_b_key", "alpha shared clue", .core, "sess-b");
+
+    var mt = MemoryRecallTool{ .memory = m };
+    const t = mt.tool();
+    const parsed = try root.parseTestArgs("{\"query\": \"alpha\", \"__session_key\": \"sess-a\"}");
+    defer parsed.deinit();
+
+    const result = try t.execute(std.testing.allocator, parsed.value.object);
+    defer if (result.owned and result.output.len > 0) std.testing.allocator.free(result.output);
+    try std.testing.expect(result.success);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "sess_a_key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "sess_b_key") == null);
 }

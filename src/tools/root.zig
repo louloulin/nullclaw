@@ -13,6 +13,7 @@ const Memory = @import("../memory/root.zig").Memory;
 
 pub const JsonObjectMap = std.json.ObjectMap;
 pub const JsonValue = std.json.Value;
+pub const hidden_session_key_arg = "__session_key";
 
 pub fn getString(args: JsonObjectMap, key: []const u8) ?[]const u8 {
     const val = args.get(key) orelse return null;

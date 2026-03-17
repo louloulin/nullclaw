@@ -1867,7 +1867,7 @@ pub const Agent = struct {
             for (self.tools) |t| {
                 if (std.mem.eql(u8, t.name(), call.name)) {
                     // Parse arguments JSON to ObjectMap ONCE
-                    const parsed = std.json.parseFromSlice(
+                    var parsed = std.json.parseFromSlice(
                         std.json.Value,
                         self.allocator,
                         call.arguments_json,
@@ -1882,7 +1882,7 @@ pub const Agent = struct {
                     };
                     defer parsed.deinit();
 
-                    const args: std.json.ObjectMap = switch (parsed.value) {
+                    const parsed_args: std.json.ObjectMap = switch (parsed.value) {
                         .object => |o| o,
                         else => {
                             break :blk .{
@@ -1893,6 +1893,37 @@ pub const Agent = struct {
                             };
                         },
                     };
+
+                    var args = std.json.ObjectMap.init(self.allocator);
+                    defer args.deinit();
+
+                    var args_it = parsed_args.iterator();
+                    while (args_it.next()) |entry| {
+                        args.put(entry.key_ptr.*, entry.value_ptr.*) catch {
+                            break :blk .{
+                                .name = call.name,
+                                .output = "Failed to prepare tool arguments",
+                                .success = false,
+                                .tool_call_id = call.tool_call_id,
+                            };
+                        };
+                    }
+
+                    if (self.runtime_session_key) |session_key| {
+                        if (std.mem.eql(u8, call.name, "memory_store") or
+                            std.mem.eql(u8, call.name, "memory_recall") or
+                            std.mem.eql(u8, call.name, "memory_forget"))
+                        {
+                            args.put(tools_mod.hidden_session_key_arg, .{ .string = session_key }) catch {
+                                break :blk .{
+                                    .name = call.name,
+                                    .output = "Failed to attach session context",
+                                    .success = false,
+                                    .tool_call_id = call.tool_call_id,
+                                };
+                            };
+                        }
+                    }
 
                     const tool_result = t.execute(self.allocator, args) catch |err| {
                         break :blk .{
