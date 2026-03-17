@@ -321,3 +321,198 @@ Memory 最大的问题不是后端能力，而是：
 - 如果目标是“以 agent + memory + skills 为核心复刻 openclaw”，当前最缺的不是继续堆基础设施，而是把已有能力真正接到主运行路径里。
 
 下一轮再进入 `../openclaw`，做同维度实比。
+
+# nullclaw 第 2 轮对比分析（`../openclaw` 的 Agent / Memory / Skills 基线）
+
+本轮只做 `../openclaw` 的基线盘点，不做最终差距汇总。目标是把上一轮对 `nullclaw` 的判断，换成对 `openclaw` 的代码级实锤。
+
+## 一句话结论
+
+如果说 `nullclaw` 当前是“Agent 内核强，但 memory/skills 主链路接线还不完整”，那么 `openclaw` 的状态基本相反：
+
+- 它的 `Agent / Memory / Skills` 已经被明确接进同一条产品主链路。
+- `Skills` 不是单纯 prompt asset，而是带有资格过滤、环境注入、session snapshot、CLI/Gateway 管理面的真实运行时系统。
+- `Memory` 不是孤立 backend，而是被 system prompt、agent tools、CLI、Gateway doctor/status 一起消费。
+- 代价是系统明显更重，源码 checkout 不能像 `nullclaw` 一样接近零准备直接跑。
+
+## 1. Agent 基线：不是裸 loop，而是围绕 session/gateway 产品化后的 agent runtime
+
+### 1.1 `openclaw agent` 不是薄命令，而是 session-aware 的运行入口
+
+从 `src/commands/agent.ts`、`src/commands/agent/session.ts` 看，`openclaw agent` 在进入模型前会先做一层完整的会话解析：
+
+- 按 `sessionKey` / `sessionId` / `to` / `agentId` 决定复用哪个 session。
+- 持久化 `thinking` / `verbose` 等会话级偏好。
+- 给每个 session 绑定 agent id 和 workspace。
+- 首轮就把 `skillsSnapshot` 写回 session store，后续轮次直接复用。
+
+这和 `nullclaw` 里“session 有了，但 skills/memory 与 session 的耦合还不深”是明显不同的。
+
+### 1.2 Agent 主路径明确消费 skills snapshot 和 memory 提示
+
+`src/commands/agent.ts` 在 session 初始化时直接调用：
+
+- `buildWorkspaceSkillSnapshot(...)`
+- `getSkillsSnapshotVersion(workspaceDir)`
+- `resolveAgentSkillsFilter(...)`
+
+而 `src/agents/pi-embedded-runner/run/attempt.ts` 会在真实 agent 执行前：
+
+- 读取 `skillsSnapshot` 或重新加载 skill entries。
+- 通过 `applySkillEnvOverrides(...)` / `applySkillEnvOverridesFromSnapshot(...)` 注入技能所需环境变量。
+- 通过 `resolveSkillsPromptForRun(...)` 生成本轮真正进入 system prompt 的 skills block。
+
+也就是说，skills 在 openclaw 里不是“有个目录，可能会被 prompt 看见”，而是 session runtime 的一部分。
+
+### 1.3 system prompt 对 skills 和 memory 都有明确强约束
+
+`src/agents/system-prompt.ts` 很能说明 openclaw 的产品化程度：
+
+- `Skills` 部分要求模型先扫描 `<available_skills>`，必要时只读一个 `SKILL.md`。
+- `Memory Recall` 部分要求模型在涉及先前工作、决策、日期、偏好、待办时，先运行 `memory_search`，再用 `memory_get` 取局部片段。
+
+这比 `nullclaw` 当前“skills 主要是 prompt 包、memory recall 只做 enrich”更进一步，因为它把技能和记忆都写成了 agent 的强操作规范。
+
+## 2. Memory 基线：真实进入主运行链路，而不是只存在于 backend 层
+
+### 2.1 `memory_search` / `memory_get` 是真正接线的 agent tools
+
+`src/agents/tools/memory-tool.ts` 显示：
+
+- 只有当 agent 的 memorySearch 配置存在时，memory tools 才会注册。
+- `memory_search` 会调用 `getMemorySearchManager(...)`，把结果、provider/model、fallback、citation mode 一并返回。
+- `memory_get` 会安全读取 `MEMORY.md` / `memory/*.md` 的局部片段。
+
+和 `nullclaw` 当前 `memory_store/memory_recall/memory_forget` 默认没注入 backend 相比，openclaw 的 memory tool 接线是成立的。
+
+### 2.2 Memory manager 是可切换 backend，并且有失败回退
+
+`src/memory/search-manager.ts` 说明 openclaw 的 memory 不是单一实现：
+
+- 优先走配置出的 memory backend。
+- 当 backend 是 `qmd` 时，会先构建 `QmdMemoryManager`。
+- 如果 `qmd` 失败，再自动回退到内建 `MemoryIndexManager`。
+
+这比 `nullclaw` 当前的 memory 状态更像真正的运行时策略，而不是“后端能力很多，但调用方没接全”。
+
+### 2.3 内建 memory index manager 已经是完整服务，不只是数据库封装
+
+`src/memory/manager.ts` 暴露出的能力很重：
+
+- `warmSession()`、`search()`、`sync()`、`readFile()`、`status()`
+- watcher / session listener / interval sync
+- embedding provider、FTS、vector、batch indexing、readonly recovery
+- source 维度统计、fallback 原因、provider unavailable reason
+
+尤其 `search()` 的行为已经是运行时逻辑，而不是单纯 SQL：
+
+- provider 不可用时自动退化到 FTS-only。
+- provider 可用时走 hybrid 检索。
+- onSearch / onSessionStart 时机还会触发增量同步。
+
+这和 `nullclaw` 当前 `Agent.turn()` 只做基础 recall 是两个成熟度层级。
+
+### 2.4 Memory 不只被 agent 用，CLI 和 Gateway 也一起消费
+
+从文档和代码可以确认 openclaw 给 memory 做了独立运维面：
+
+- `docs/cli/memory.md` 定义了 `openclaw memory status/index/search`
+- `src/gateway/server-methods/doctor.ts` 会探测 memory manager 和 embeddings/vector 可用性
+- `src/gateway/server-startup-memory.test.ts` 说明 gateway 启动期也会考虑 memory warmup
+
+这意味着 openclaw 的 memory 已经不是“agent 内部小能力”，而是产品的一等子系统。
+
+## 3. Skills 基线：这是运行时系统，不只是提示词目录
+
+### 3.1 Skills 的加载优先级、资格过滤、命令暴露都已成体系
+
+`docs/tools/skills.md` 和 `src/agents/skills/workspace.ts` 一起看，可以确认 openclaw 的 skills 体系至少包含：
+
+- 来源优先级：`<workspace>/skills` > `~/.openclaw/skills` > bundled skills > extraDirs
+- 插件技能：plugin 可以通过 `openclaw.plugin.json` 暴露自己的 `skills` 目录
+- 资格过滤：按 `os` / `requires.bins` / `requires.env` / `requires.config` / `allowBundled`
+- 用户命令暴露：`buildWorkspaceSkillCommandSpecs(...)` 会把 eligible skills 变成 slash command 规格
+- `disable-model-invocation` / `user-invocable` / `command-dispatch` 等 frontmatter 语义
+
+这已经不是“一个技能目录 + 一段 prompt 注入”，而是能控制谁进模型、谁暴露给用户、谁只允许工具直达的系统。
+
+### 3.2 Skills 不是每轮重扫，而是按 session snapshot 复用
+
+`src/config/sessions/types.ts` 里直接定义了 `SessionSkillSnapshot`：
+
+- `prompt`
+- `skills`
+- `skillFilter`
+- `resolvedSkills`
+- `version`
+
+而 `src/commands/agent.ts`、`src/auto-reply/reply/session-updates.ts` 都会在新 session 或 snapshot version 变化时刷新它。
+
+这件事很关键，因为它说明：
+
+- openclaw 已经把 skills 当成 session runtime state。
+- watcher / remote eligibility 变化可以更新 snapshot version。
+- agent 并不需要每轮重新做完整发现和过滤。
+
+`nullclaw` 当前完全没有这一层“session 级 skills snapshot”。
+
+### 3.3 Skills 与远程节点、沙箱、环境变量也已经联动
+
+从 `docs/tools/skills.md` 和 `src/agents/pi-embedded-runner/run/attempt.ts` 看，openclaw 已经把几个难点接起来了：
+
+- 技能运行前会做按 run 级别的 env 注入，run 结束再恢复。
+- Linux Gateway 遇到可用的远程 macOS node 时，可以把 macOS-only skills 视作 eligible。
+- skills 目录会被同步进 sandbox workspace。
+
+这说明 openclaw 的 skills 已经开始承担“能力调度”的职责，而不只是“告诉模型怎么做”。
+
+### 3.4 CLI 和 Gateway 都暴露了 skills 管理面
+
+文档和实现都指向这一点：
+
+- `docs/cli/skills.md` 定义 `openclaw skills list/info/check`
+- `src/gateway/server-methods/skills.ts` 暴露 `skills.status` / `skills.bins` / `skills.install` / `skills.update`
+
+也就是说，skills 不只是 agent 私有 prompt 资源，而是外部界面可见、可检查、可配置、可安装的子系统。
+
+## 4. 本轮真实验证结果与边界
+
+本轮我做了两类真实验证，结果要和代码证据分开看：
+
+### 4.1 已确认的真实入口行为
+
+- 直接运行 `node openclaw.mjs --help`，当前 sibling checkout 明确失败，报错：
+  `openclaw: missing dist/entry.(m)js (build output).`
+- 这说明当前 `../openclaw` 仓库在未构建状态下不能像 `nullclaw` 一样直接从源码 checkout 进入 CLI 使用。
+
+### 4.2 本轮未完成的执行验证
+
+- 我尝试在 `../openclaw` 下执行 `pnpm install --frozen-lockfile`，但安装过程中拉起了大量原生/大体积依赖：
+  `node-llama-cpp`、`lancedb`、`@napi-rs/canvas`、`@typescript/native-preview`、`@oxlint-tsgolint` 等。
+- 在多次长下载和重试后，我主动中止了安装，因为它已经超出“本轮只做能力基线分析”的范围。
+- 随后尝试跑最小测试集时，`pnpm exec vitest` 直接报 `Command "vitest" not found`，说明本轮安装并没有完成到可执行测试的程度。
+
+所以本轮对 openclaw 的结论分成两层：
+
+- “已实锤运行”的只有源码 checkout 下的入口失败面。
+- “能力存在且已接线”的判断主要来自源码、文档和测试语料，而不是本轮完成的完整运行验证。
+
+## 5. 对下一轮差距汇总最有价值的锚点
+
+本轮做完后，下一轮可以围绕下面几个锚点直接汇总差距，而不用再重新考古 openclaw：
+
+- `openclaw` 的 skills 已经是 session-aware runtime system；`nullclaw` 还主要是 prompt asset。
+- `openclaw` 的 memory 已真实进入 tool path、system prompt 规范、CLI/Gateway 运维面；`nullclaw` 的 memory 主链路仍偏局部。
+- `openclaw` 通过 snapshot/version/filter/watcher/remote eligibility 解决了“技能怎么稳定进入 agent runtime”的问题；`nullclaw` 还没走到这一步。
+- `openclaw` 的系统重量和依赖复杂度明显更高；`nullclaw` 复刻时不能简单照搬整套供应链设计。
+
+## 6. 本轮结论
+
+如果只回答“`../openclaw` 在 Agent / Memory / Skills 这三个核心面上，真实处于什么成熟度”，我的结论是：
+
+- `Agent`：已经是围绕 session、gateway、delivery、skills snapshot 做完产品化封装的 runtime。
+- `Memory`：已经是被 agent/tool/CLI/Gateway 共同消费的一等能力，不是独立 backend 实验。
+- `Skills`：已经是带资格过滤、session snapshot、env wiring、CLI/Gateway 管理面、插件接入和远程节点联动的运行时系统。
+- 但 `openclaw` 的代价也很明确：依赖、构建和原生包链路明显更重，源码 checkout 的即用性远弱于 `nullclaw`。
+
+下一轮再把这套基线与上一轮的 `nullclaw` 基线逐项对齐，专门输出差距和复刻路线。
