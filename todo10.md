@@ -25,6 +25,12 @@
 - 注入隐藏的 __session_key 字段供 memory 工具使用
 - memory_forget 需要先 list() 当前 session 的 keys 再删除
 
+### 实现步骤
+1. 修改 src/agent/root.zig 的 executeTool 方法
+2. 传递 runtime_session_key 到工具调用上下文
+3. 修改 memory tools 使用传入的 session_key
+4. 更新测试验证会话隔离
+
 ---
 
 ## 核心结论
@@ -228,6 +234,21 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 | P1-9 | Webchat 接入 SessionManager | ⏳ 待实现 | P1 |
 | P1-10 | Webchat 并发修复 | ⏳ 待实现 | P1 |
 
+### 立即执行任务 (Next Actions)
+基于最新分析，需要优先处理以下任务：
+
+1. **[P0-FIX]** 修复 memory tools session key 传播 (阻塞测试)
+   - 位置: src/agent/root.zig executeTool()
+   - 验证: 2个失败的 session 测试需要通过
+
+2. **[P1-5]** Skills eligibility 运行时检查
+   - 位置: src/skills.zig
+   - 验证: 缺少依赖的 skill 标记为 unavailable
+
+3. **[P1-9]** Webchat 接入 SessionManager
+   - 位置: src/channels/webchat.zig + src/daemon.zig
+   - 验证: WebSocket chat 消息触发 agent turn
+
 ### 新增 Pattern 发现
 | Pattern ID | 描述 | 状态 |
 |------------|------|------|
@@ -240,6 +261,13 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 | mem-1773729243-e527 | memory tools 需要在 runtime 创建时注入 backend | ✅ 已修复 |
 | mem-1773727338-6bcd | TUI handleKey(.enter) 保持 UI-only 信号 | ✅ 已修复 |
 | mem-1773727337-fbb6 | CLI 必须在 --tui 之前解析所有 agent flags | ✅ 已修复 |
+
+### 新增修复 Pattern (2026-03-17)
+| Pattern ID | 描述 | 状态 |
+|------------|------|------|
+| mem-1773730103-f9bf | 需要 borrowed Agent.runtime_session_key 传入 Session 以实现 autosave/recall session 隔离 | ✅ 已修复 |
+| mem-1773731376-b4a7 | Ralph task start 命令不存在，使用 task add 代替 | 🔴 已知限制 |
+| mem-1773729206-57d1 | git index.lock 冲突，需要移除锁文件 | 🔴 已知限制 |
 
 ---
 
