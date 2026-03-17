@@ -3208,3 +3208,216 @@ pub fn takePendingPromptArtifacts(self: *Agent) ?prompt.PromptArtifacts
 这四个点里，真正不该再绕开的结论只有一个：**不要把 session 级 snapshot 误塞进现有 `AgentFactory.system_prompt_override`。它既不是 session 级事实来源，当前也根本没接进 live `Agent` 创建路径。**
 
 这也解释了为什么第 19 节虽然已经把 schema 边界说清楚了，但如果不继续拆这 4 个 seam，真正写代码时还是会卡在“列加上了，runtime 却没人吃”。
+
+## 21. `session_meta` 一旦开始落代码，验证/回归矩阵必须把“写入成功”和“runtime 真的消费”分开锁死
+
+前面第 19、20 节已经把最小 schema 和 seam 边界拆出来了，但如果只停在“SQLite 里有列、首轮能写进去”，这个改动仍然很容易退化成假持久化。
+
+这一轮我专门把 `openclaw` 那边已经被测试锁死的 contract 对照回来，目的是回答：`nullclaw` 真开始实现 `session_meta` 后，哪些验证是 merge gate，哪些只是锦上添花。
+
+对照证据很清楚：
+
+- `../openclaw/src/commands/agent/session-store.test.ts` 锁死了 `systemPromptReport` 必须被持久化并回流到下一轮 warning dedupe
+- `../openclaw/src/agents/skills.resolveskillspromptforrun.test.ts` 锁死了 snapshot prompt 优先于 live rebuild
+- `../openclaw/src/agents/pi-embedded-runner/skills-runtime.test.ts` 锁死了有 resolved snapshot 时要跳过 workspace skills 重新加载
+- `../openclaw/src/memory/index.test.ts` 锁死了 session source 打开后的 source counts、post-compaction targeted session sync、以及其他 dirty session 不能被误清
+
+反过来看 `nullclaw` 当前覆盖面：
+
+- `src/memory/sqlite.zig` 只测了 `session_id`、`messages` 和 `clearAutoSaved`
+- `src/agent/prompt.zig` 只测 system prompt 基本 section 是否出现
+- `src/agent/root.zig` 只测 `has_system_prompt` / `clearHistory` / tool loop 等 agent 内部状态
+- `src/session.zig` 只测 transcript/session identity/hook，不测任何 runtime metadata
+- `src/tools/memory_store.zig`、`src/tools/memory_recall.zig`、`src/tools/memory_forget.zig` 只测“有无 backend”两种降级分支，不测 session propagation
+
+所以 `session_meta` 这轮真正需要补的不是“再多加几个 happy path”，而是**补一套能证明 metadata 已经成为 runtime 事实来源的回归矩阵**。
+
+### 21.1 P0：SQLite / migration 层必须先锁死的 5 个单元测试
+
+这部分最适合继续放在 `src/memory/sqlite.zig`，因为它本质上还是 row contract，不应该被 gateway/CLI 集成链路代替。
+
+最小必须有：
+
+1. `load/save/clearSessionMeta` round-trip
+   - 同一个 `session_key` 写入 `provider/model/skills_snapshot_json/system_prompt_report_json`
+   - 再读回时字段完整一致
+   - 第二次保存是 upsert，而不是 duplicate row
+
+2. migration idempotence + old DB fallback
+   - 旧库只有 `sessions(id, provider, model, created_at, updated_at)` 时，新增列迁移可重复执行
+   - 迁移后原有 transcript `messages` 仍能正常读取
+
+3. `clearSessionMeta(session_key)` 只清 metadata，不清 transcript
+   - `clearSessionMeta("sess-a")` 后，`messages` 表里 `sess-a` 的历史仍在
+   - 这是为了防止 `/new` 以外的 metadata refresh/repair 路径误删 transcript
+
+4. scoped clear，不许误伤其他 session
+   - `sess-a` 的 metadata 清掉时，`sess-b` 的 row 必须完整保留
+   - 这对应 `openclaw` 的 targeted session sync 思路：操作目标 session 时，不应顺手把别的 session 一起抹掉
+
+5. malformed JSON 降级
+   - `skills_snapshot_json` / `system_prompt_report_json` 若损坏，读取侧必须降级成“忽略 snapshot、回退 live build”，而不是 crash 或把坏数据继续写回
+
+如果这一层不先锁死，后面任何“session restore 成功”的集成测试都可能只是吃到了进程内缓存，而不是稳定的持久化 contract。
+
+### 21.2 P0：prompt / artifacts 层要锁死“snapshot 优先于 live scan”
+
+这部分应落在 `src/agent/prompt.zig` 和 `src/agent/root.zig`，因为真实风险不在 SQLite，而在 prompt builder 仍然偷偷 live 读磁盘。
+
+最小应该补四类测试：
+
+1. `buildSystemPromptArtifacts(...)` 无 override
+   - 返回完整 prompt 文本
+   - 同时返回最小 `skills_snapshot_json`
+   - 同时返回最小 `system_prompt_report_json`
+   - report 至少能覆盖 `AGENTS.md` 注入状态、skills prompt chars、tools chars、warning signatures
+
+2. `buildSystemPromptArtifacts(...)` 有 `skills_prompt_override`
+   - skills section 必须直接吃 snapshot prompt
+   - 但 `AGENTS.md`、tools、workspace/runtime section 仍然保留
+   - 这样才能证明 override 只替换 skills contract，而不是把整段 system prompt 粗暴短路
+
+3. 首轮才产出 artifacts，后续 turn 不重复产出
+   - 对应 `Agent.turn()` 当前 `has_system_prompt` 语义
+   - `takePendingPromptArtifacts()` 之类的新 seam 应该只在第一次构建 system prompt 后返回一次
+   - 第二轮同 session 再调不应重复生成、重复持久化
+
+4. `clearHistory()` / `/new` 后重新进入“需要首轮 artifacts”的状态
+   - 否则同进程内 reset 后可能继续沿用旧 snapshot
+
+这组测试，本质上就是 `nullclaw` 版本的：
+
+- `resolveSkillsPromptForRun` snapshot 优先级测试
+- `resolveEmbeddedRunSkillEntries` 跳过 live reload 测试
+
+如果没有它，`session_meta` 最终很可能只是“把 live scan 结果顺手存了一份”，下轮还是继续扫盘。
+
+### 21.3 P0：`SessionManager` 必须证明“恢复的是 transcript + metadata 一起组成的 runtime”
+
+这一层建议直接放在 `src/session.zig`，因为 `session_meta` 真正是否成为事实来源，关键不在 `Agent` 单体，而在 `SessionManager.getOrCreate/processMessage`。
+
+我认为至少要补下面 6 条：
+
+1. 新 session 首轮非 slash turn 会同时写 transcript 和 metadata
+   - 现在已有 `saveMessage(...)` 的覆盖
+   - 新增断言：同一轮之后还能从 SQLite 读到对应 `skills_snapshot_json/system_prompt_report_json`
+
+2. 恢复 session 时优先加载 persisted snapshot
+   - 第一次 turn 后写出 metadata
+   - 然后修改 workspace skills 文件
+   - 再新建一个 `SessionManager` 恢复同一 `session_key`
+   - 预期第二次 turn 仍优先用旧 snapshot，而不是吃到修改后的 live skills
+
+3. provider/LLM 失败时不写半成品 metadata
+   - 如果首轮 prompt 构建后 provider 调用失败，不能留下“看似完整但其实没有成功 run”的脏 metadata
+   - 否则下一轮恢复会把失败 run 的 prompt artifacts 当成事实来源
+
+4. `/new` 同时清 4 个面
+   - `messages`
+   - 当前 session 的 autosave memory
+   - 当前 session 的持久态 metadata row
+   - 当前进程内 `Session.meta`
+
+5. `/new` 只清当前 session，不清其他 session
+   - 这是这一轮必须额外强调的回归点
+   - `src/session.zig` 现在调用的 `clearAutoSaved()` 是全局删 `autosave_%`
+   - 一旦 `session_meta` 和 session-aware autosave 落地，这里必须补测试防止 `sess-a` 的 `/new` 把 `sess-b` 的 autosave/snapshot 一起抹掉
+
+6. 不同 `session_key` 的 metadata 和 memory 彻底隔离
+   - `sess-a` 的 snapshot/memory 不应影响 `sess-b`
+   - 这要覆盖同 channel 不同 key，也要覆盖不同 channel 不同 key
+
+这里的目标不是测“SQLite 有数据”，而是测：**`SessionManager` 恢复出来的 runtime 是否真的优先消费 session state。**
+
+### 21.4 P1：memory/tool propagation 要补“同一条 session key 贯穿三条路径”
+
+这是 `session_meta` 落地后最容易漏掉、也最值得单独成组测试的地方。
+
+因为现在 `nullclaw` 的 memory 分裂成三条路径：
+
+1. `Agent.turn()` autosave
+2. `memory_loader` recall enrichment
+3. `memory_store` / `memory_recall` / `memory_forget` tool path
+
+这三条路径今天都没有共享同一条 runtime session contract。
+
+因此回归矩阵里至少要有：
+
+1. `tools.allTools()` 或 session-owned tool builder 真的注入 backend
+   - 不能再让 memory tools 只测 “backend not configured”
+
+2. autosave / recall / tool path 使用同一个 `session_key`
+   - 同一 session 内，tool store 的内容能被 recall enrichment 命中
+   - 跨 session 时同一 query 不能看到别人的 autosave/tool memory
+
+3. 当前 turn 的用户消息不会再因 `session_id = null` 被错误回灌为 `[Memory context]`
+   - 这条是之前真实运行里已经出现过的 self-echo
+
+4. `/new` 只清当前 session memory，不影响其他 session
+   - 这条要和上面的 `SessionManager` reset 测试配套
+
+如果这些测试不补，`session_meta` 只是把 prompt provenance 修好了，memory 仍然会继续 split-session 污染。
+
+### 21.5 P1：必须有两条真实入口 harness，证明不是只有单元测试假通过
+
+只靠 `src/session.zig` 的单元测试还不够，因为 `nullclaw` 现在最大的结构性风险，本来就在“入口没统一走 SessionManager”。
+
+所以我认为最小必须补两条真实 harness：
+
+1. CLI harness
+   - 用隔离 `HOME` + 临时 workspace + 可控 fake provider
+   - 第一次 `nullclaw agent -s sess-a -m ...` 生成 snapshot
+   - 然后删除/修改 skill 文件
+   - 第二次同 `-s sess-a` 继续跑，预期仍看到旧 snapshot
+   - 再发 `/new` 后第三次运行，才允许看到新的 live skills 状态
+
+   这条测试真正回答的是：
+   - CLI `-s` 是否已经不再只是打印出来
+   - 而是真的进入了 `SessionManager` + persisted metadata contract
+
+2. gateway harness
+   - 用临时 workspace + SQLite memory + 两个 bearer token
+   - token A 先写 memory + snapshot
+   - token B 再问同一 query，不能看到 A 的内容
+   - token A 发送 `/new` 后，只能清 A，不得影响 B
+
+   这条测试对应 `openclaw` memory/session contract 的最小现实版：
+   - 同一个 runtime session key 既决定 transcript，也决定 memory 和 metadata
+
+这两条 harness 才是“这个功能真的上线可用”的证据。否则很容易出现：文件级测试全绿，但 CLI 仍绕过 `SessionManager`。
+
+### 21.6 P2：诊断/observability 回归可以放第二波，但最好在矩阵里先占位
+
+如果最小 `system_prompt_report_json` 已经落库，那第二波最好继续补两条诊断回归：
+
+1. warning signature dedupe
+   - 上一轮 report 里的 `warningSignaturesSeen` 能被下一轮恢复
+   - 否则 bootstrap warning 会每次重放
+
+2. 诊断视图优先使用 persisted report
+   - 如果未来 `nullclaw` 也补 `/context` 或类似调试输出
+   - 应优先显示 session store 里的 report，而不是临时估算
+
+这两条不是第一版 `session_meta` 的 merge blocker，但它们正是 `openclaw` 已经把 session metadata 当事实来源的地方，所以应该提前占位，而不是等忘了再补。
+
+### 21.7 我会把第一版 merge gate 收敛成下面这组
+
+如果要把这轮分析压成真正可执行的 merge gate，我现在的建议是：
+
+1. **单元/模块级必须过**
+   - `src/memory/sqlite.zig`
+   - `src/agent/prompt.zig`
+   - `src/agent/root.zig`
+   - `src/session.zig`
+
+2. **真实入口必须过**
+   - CLI 单 session resume + `/new` reset
+   - gateway 双 token 隔离 + `/new` scoped clear
+
+3. **最终回归口径**
+   - 不是“metadata 写进库里了”
+   - 而是“恢复 session 后，runtime 优先消费同一份 persisted snapshot/report/session-key memory contract”
+
+换句话说，`session_meta` 真落地后，最关键的验收问题不再是“有没有新增列”，而是：
+
+**同一个 `session_key` 是否终于同时成为 transcript、prompt provenance、skills snapshot、memory isolation 的事实来源。**
