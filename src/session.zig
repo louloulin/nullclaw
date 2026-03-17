@@ -57,6 +57,24 @@ pub const Session = struct {
     }
 };
 
+pub const FrontendTurnOptions = struct {
+    stream_callback: ?providers.StreamCallback = null,
+    stream_ctx: ?*anyopaque = null,
+};
+
+pub const FrontendSessionState = struct {
+    session_key: []const u8,
+    agent_session_id: ?[]const u8 = null,
+    parent_agent_session_id: ?[]const u8 = null,
+    turn_count: u64,
+
+    pub fn deinit(self: *FrontendSessionState, allocator: Allocator) void {
+        allocator.free(self.session_key);
+        if (self.agent_session_id) |sid| allocator.free(sid);
+        if (self.parent_agent_session_id) |sid| allocator.free(sid);
+    }
+};
+
 // ═══════════════════════════════════════════════════════════════════════════
 // SessionManager
 // ═══════════════════════════════════════════════════════════════════════════
@@ -188,10 +206,77 @@ pub const SessionManager = struct {
     /// Process a message within a session context.
     /// Finds or creates the session, locks it, runs agent.turn(), returns owned response.
     pub fn processMessage(self: *SessionManager, channel_type: []const u8, session_key: []const u8, content: []const u8) ![]const u8 {
+        return self.processMessageInternal(channel_type, session_key, content, null);
+    }
+
+    /// Process a frontend turn while temporarily overriding the session agent's
+    /// streaming callback for just this turn.
+    pub fn processFrontendTurn(
+        self: *SessionManager,
+        channel_type: []const u8,
+        session_key: []const u8,
+        content: []const u8,
+        opts: FrontendTurnOptions,
+    ) ![]const u8 {
+        if (opts.stream_callback != null and opts.stream_ctx == null) {
+            return error.InvalidStreamContext;
+        }
+        return self.processMessageInternal(channel_type, session_key, content, opts);
+    }
+
+    /// Return the durable session key together with the current agent lineage
+    /// metadata used by local frontends for headers and tree/fork affordances.
+    pub fn getFrontendSessionState(
+        self: *SessionManager,
+        channel_type: []const u8,
+        session_key: []const u8,
+    ) !FrontendSessionState {
         const session = try self.getOrCreate(channel_type, session_key);
 
         session.mutex.lock();
         defer session.mutex.unlock();
+
+        try session.agent.ensureSessionId();
+        const info = session.agent.getSessionInfo();
+
+        var state = FrontendSessionState{
+            .session_key = try self.allocator.dupe(u8, session.session_key),
+            .turn_count = session.turn_count,
+        };
+        errdefer state.deinit(self.allocator);
+
+        if (info.session_id) |sid| {
+            state.agent_session_id = try self.allocator.dupe(u8, sid);
+        }
+        if (info.parent_session_id) |sid| {
+            state.parent_agent_session_id = try self.allocator.dupe(u8, sid);
+        }
+
+        return state;
+    }
+
+    fn processMessageInternal(
+        self: *SessionManager,
+        channel_type: []const u8,
+        session_key: []const u8,
+        content: []const u8,
+        frontend_opts: ?FrontendTurnOptions,
+    ) ![]const u8 {
+        const session = try self.getOrCreate(channel_type, session_key);
+
+        session.mutex.lock();
+        defer session.mutex.unlock();
+
+        if (frontend_opts) |opts| {
+            const previous_stream_callback = session.agent.stream_callback;
+            const previous_stream_ctx = session.agent.stream_ctx;
+            session.agent.stream_callback = opts.stream_callback;
+            session.agent.stream_ctx = opts.stream_ctx;
+            defer {
+                session.agent.stream_callback = previous_stream_callback;
+                session.agent.stream_ctx = previous_stream_ctx;
+            }
+        }
 
         self.emitMessageReceivedHook(channel_type, session_key, content);
         const response = try session.agent.turn(content);
@@ -479,12 +564,17 @@ fn failingSessionHook(_: Allocator, _: HookName, _: *const hooks.Context) anyerr
     return error.TestHookFailure;
 }
 
+fn frontendStreamCallbackOne(_: *anyopaque, _: providers.StreamChunk) void {}
+
+fn frontendStreamCallbackTwo(_: *anyopaque, _: providers.StreamChunk) void {}
+
 // ---------------------------------------------------------------------------
 // MockProvider — returns a fixed response, no network calls
 // ---------------------------------------------------------------------------
 
 const MockProvider = struct {
     response: []const u8,
+    fail: bool = false,
 
     const vtable = Provider.VTable{
         .chatWithSystem = mockChatWithSystem,
@@ -507,6 +597,7 @@ const MockProvider = struct {
         _: f64,
     ) anyerror![]const u8 {
         const self: *MockProvider = @ptrCast(@alignCast(ptr));
+        if (self.fail) return error.MockFailure;
         return self.response;
     }
 
@@ -518,6 +609,7 @@ const MockProvider = struct {
         _: f64,
     ) anyerror!providers.ChatResponse {
         const self: *MockProvider = @ptrCast(@alignCast(ptr));
+        if (self.fail) return error.MockFailure;
         return .{ .content = try allocator.dupe(u8, self.response) };
     }
 
@@ -866,6 +958,83 @@ test "processMessage different keys — independent sessions" {
     try testing.expect(sa != sb);
     try testing.expectEqual(@as(u64, 1), sa.turn_count);
     try testing.expectEqual(@as(u64, 1), sb.turn_count);
+}
+
+test "processFrontendTurn restores prior stream callback after success" {
+    var mock = MockProvider{ .response = "frontend ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    const session = try ctx.sm.getOrCreate("telegram", "frontend:stream");
+    var previous_ctx: u8 = 1;
+    var injected_ctx: u8 = 2;
+    session.agent.stream_callback = frontendStreamCallbackOne;
+    session.agent.stream_ctx = @ptrCast(&previous_ctx);
+
+    const resp = try ctx.sm.processFrontendTurn("telegram", "frontend:stream", "hello", .{
+        .stream_callback = frontendStreamCallbackTwo,
+        .stream_ctx = @ptrCast(&injected_ctx),
+    });
+    defer testing.allocator.free(resp);
+
+    try testing.expectEqualStrings("frontend ok", resp);
+    try testing.expect(session.agent.stream_callback == frontendStreamCallbackOne);
+    try testing.expect(session.agent.stream_ctx == @as(?*anyopaque, @ptrCast(&previous_ctx)));
+}
+
+test "processFrontendTurn rejects missing stream context and preserves callback" {
+    var mock = MockProvider{ .response = "frontend ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    const session = try ctx.sm.getOrCreate("telegram", "frontend:invalid-stream");
+    var previous_ctx: u8 = 7;
+    session.agent.stream_callback = frontendStreamCallbackOne;
+    session.agent.stream_ctx = @ptrCast(&previous_ctx);
+
+    try testing.expectError(error.InvalidStreamContext, ctx.sm.processFrontendTurn("telegram", "frontend:invalid-stream", "hello", .{
+        .stream_callback = frontendStreamCallbackTwo,
+        .stream_ctx = null,
+    }));
+    try testing.expect(session.agent.stream_callback == frontendStreamCallbackOne);
+    try testing.expect(session.agent.stream_ctx == @as(?*anyopaque, @ptrCast(&previous_ctx)));
+}
+
+test "processFrontendTurn restores prior stream callback after provider error" {
+    var mock = MockProvider{ .response = "unused", .fail = true };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    const session = try ctx.sm.getOrCreate("telegram", "frontend:error");
+    var previous_ctx: u8 = 3;
+    var injected_ctx: u8 = 4;
+    session.agent.stream_callback = frontendStreamCallbackOne;
+    session.agent.stream_ctx = @ptrCast(&previous_ctx);
+
+    try testing.expectError(error.MockFailure, ctx.sm.processFrontendTurn("telegram", "frontend:error", "hello", .{
+        .stream_callback = frontendStreamCallbackTwo,
+        .stream_ctx = @ptrCast(&injected_ctx),
+    }));
+    try testing.expect(session.agent.stream_callback == frontendStreamCallbackOne);
+    try testing.expect(session.agent.stream_ctx == @as(?*anyopaque, @ptrCast(&previous_ctx)));
+}
+
+test "getFrontendSessionState returns durable key and agent lineage" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    var state = try ctx.sm.getFrontendSessionState("telegram", "frontend:state");
+    defer state.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("frontend:state", state.session_key);
+    try testing.expect(state.agent_session_id != null);
+    try testing.expect(state.parent_agent_session_id == null);
+    try testing.expectEqual(@as(u64, 0), state.turn_count);
 }
 
 test "processMessage emits message_received hook when session manager has hook registry" {
