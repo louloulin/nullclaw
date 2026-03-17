@@ -3421,3 +3421,150 @@ pub fn takePendingPromptArtifacts(self: *Agent) ?prompt.PromptArtifacts
 换句话说，`session_meta` 真落地后，最关键的验收问题不再是“有没有新增列”，而是：
 
 **同一个 `session_key` 是否终于同时成为 transcript、prompt provenance、skills snapshot、memory isolation 的事实来源。**
+
+## 22. `openclaw` 的 persisted report 已经有真实消费者，`nullclaw` 还没有 session-scoped diagnostics surface
+
+第 21 节把 `warning dedupe / persisted report diagnostics` 放进了 P2 占位；这一轮再往前拆一步，会发现 `openclaw` 这里其实已经不是“以后也许会用到”的 debug 附件，而是有两类明确消费者的 runtime contract。
+
+### 22.1 `openclaw` 现在已经有两条真实消费链
+
+第一条是 **run 前消费旧 report**。
+
+- `../openclaw/src/commands/agent.ts` 在真正发起下一轮 run 之前，会先对 `params.sessionEntry?.systemPromptReport` 调 `resolveBootstrapWarningSignaturesSeen(...)`
+- 取回来的 `bootstrapPromptWarningSignaturesSeen` 和最后一条 `bootstrapPromptWarningSignature` 会继续传进 `runCliAgent(...)` / embedded runner
+- 这意味着上一轮持久化下来的 `warningSignaturesSeen`，会直接决定下一轮 bootstrap truncation warning 是不是还要再播一次
+
+第二条是 **诊断命令优先消费上次真实 run 的 report**。
+
+- `../openclaw/src/auto-reply/reply/commands-context-report.ts` 的 `resolveContextReport(...)` 会先看 `params.sessionEntry?.systemPromptReport`
+- 只有当这份 report 不存在，或者它不是 `source: "run"` 时，才退回去重新拼一份 `estimate`
+- 所以 `/context` 展示的不是“当前 workspace 估出来的大概值”，而是优先展示上一次真实 prompt 构建时用过的事实
+
+这两条链再和上一轮已经看过的 `session-store.ts` / `session-store.test.ts` 拼起来，闭环就很清楚了：
+
+1. run 前回读旧 report 的 dedupe state
+2. run 中基于真实 prompt inputs 生成新 report
+3. run 后把 report 写回 session store
+4. `/context` 之类的诊断路径优先消费已持久化的 run report
+
+所以 `systemPromptReport` 在 `openclaw` 里已经是 **runtime carry-forward fact + operator diagnostics fact**，而不是日志附件。
+
+### 22.2 这也把 persisted report 的最小“事实边界”压得更窄了
+
+如果只看真实消费者，而不是看 `openclaw` 的完整字段表，那么第一版真正必须持久化的 report 事实，实际上可以拆成两类：
+
+1. **下一轮 runtime 会继续消费的 carry-forward facts**
+   - `bootstrapTruncation.warningMode`
+   - `bootstrapTruncation.warningShown`
+   - `bootstrapTruncation.promptWarningSignature`
+   - `bootstrapTruncation.warningSignaturesSeen`
+
+2. **人工诊断要复述的 prompt provenance facts**
+   - `source` / `generatedAt`
+   - `provider` / `model` / `workspaceDir`
+   - `systemPrompt` 聚合字符数
+   - `injectedWorkspaceFiles` 的 raw/injected/truncated 状态
+   - `skills` 的 prompt chars 与 entry breakdown
+   - `tools` 的 list/schema chars 与 entry breakdown
+
+反过来说，**不必第一版就持久化的** 是：
+
+- 漂亮的文字排版
+- top-N 排序结果
+- `/context detail` 那种已经格式化好的最终展示文本
+
+这些都可以继续 live render；真正需要稳定落库的是“下一轮和诊断命令会不会用到的事实”。
+
+### 22.3 `nullclaw` 现在的问题不是“没有漂亮界面”，而是根本没有这份事实的消费出口
+
+对照 `nullclaw` 当前代码，缺口比 `openclaw` 还要基础：
+
+1. `src/agent/root.zig` 的 `handleSlashCommand()` 只有 `/new`、`/help`、`/status`、`/model`
+   - `/status` 也只会输出 `model/history/tokens/tools`
+   - 没有任何 bootstrap truncation、skills prompt、tool schema、workspace injection 的 session 级诊断口
+
+2. `src/agent/prompt.zig` 仍然只返回一整段字符串
+   - 没有 `PromptArtifacts`
+   - 也没有 `SystemPromptReport`
+   - 所以即使今天想做 `/context`，也没有结构化 provenance 可读
+
+3. `src/session.zig` 仍然只读写 transcript
+   - `getOrCreate()` 只恢复 `messages`
+   - `processMessage()` 只写 `messages`
+   - `/new` 时还会调用全局 `clearAutoSaved()`
+   - 没有任何 session-scoped persisted report 的读取、写回、诊断消费
+
+4. `src/agent/cli.zig` 的 `-s/--session` 还没有进入统一 session runtime
+   - 单次消息模式只是把 `Session: <id>` 打印出来
+   - REPL/TUI 也没有走 `SessionManager`
+   - `runTuiMode(..., _session_id)` 甚至明确把这个参数丢掉了
+
+5. `src/gateway.zig` 虽然已经走 `SessionManager`
+   - 但也只是把用户文本送进 `processMessage()`
+   - 没有 `/context` 或等价 diagnostics endpoint
+   - 也没有“优先读 persisted report、缺失时再 estimate”的消费路径
+
+所以 `nullclaw` 当前缺的不是 `openclaw` 那种复杂的 context UI，而是 **连一条 session-scoped persisted diagnostics surface 都没有**。
+
+### 22.4 因此 `nullclaw` 的最小 P2 seam，不该是“全量复刻 UI”，而该是“先补一个会消费 persisted report 的入口”
+
+我现在更倾向把最小复刻边界收成下面这组：
+
+1. `Session.meta.system_prompt_report` 只保存会被消费的事实
+   - 先覆盖 bootstrap warning dedupe 所需字段
+   - 再覆盖 diagnostics 要展示的聚合统计与 breakdown
+
+2. 新增一个 **session-scoped `/context`-style 命令** 或同等级 diagnostics 入口
+   - 优先读取 `Session.meta.system_prompt_report`
+   - 只有在 report 缺失时，才退回 live estimate
+   - 输出里要明确标记这是 `run` 还是 `estimate`
+
+3. 不要把这件事塞进现有 `/status`
+   - `/status` 现在描述的是 live agent state
+   - prompt provenance / skills snapshot / bootstrap truncation 属于另一层 contract
+   - 混在一起只会让“实时状态”和“持久化 run 事实”边界更模糊
+
+4. 也不要先做 gateway-only diagnostics endpoint
+   - 否则只会复制现在已经存在的入口分裂
+   - gateway 能看 persisted report，CLI/TUI 看不到，还是两套事实来源
+
+换句话说，`nullclaw` 这一层最小要补的不是 “漂亮的 context breakdown 页面”，而是：
+
+**至少有一个入口，能证明已持久化的 report 会被下一轮 runtime 和人工诊断共同消费。**
+
+### 22.5 实现顺序上，warning dedupe 比 diagnostics 文本更靠前，但两者应该读同一份 report
+
+如果把这层 contract 再压成一个现实的实现顺序，我会建议：
+
+1. 先在 `session_meta` 里写出最小 `system_prompt_report`
+2. 先接入下一轮 bootstrap warning dedupe
+   - 因为这是最直接的 runtime consumer
+   - 也最容易证明 persisted report 不是“存着看看”
+3. 再补 `/context`-style diagnostics surface
+   - 先做短版 summary 就够了
+   - 不需要第一版就复刻 `openclaw` 的 `detail/json`
+4. 最后才扩展更丰富的 breakdown 展示
+
+关键点在于：
+
+- warning dedupe 和 diagnostics 应该共用 **同一份 persisted report**
+- 不能一个走 persisted facts，一个继续 live 拼字符串
+- 否则 session metadata 还是没真正成为事实来源
+
+### 22.6 这也解释了为什么 CLI/TUI 入口统一，仍然是这条线的前置条件
+
+这一轮还有个容易被忽略的结论：
+
+即便 `nullclaw` 明天把 `system_prompt_report_json` 写进 SQLite，如果 CLI/TUI 继续绕过 `SessionManager`，那 persisted diagnostics contract 仍然只会在 gateway/channel path 生效。
+
+结果会变成：
+
+- gateway session 能做 warning dedupe / `/context`
+- `nullclaw agent -s ...` 仍然只是 live prompt + live skills
+- TUI 更是连 session label 都没接进去
+
+这不是功能完成，只是把 split-brain 从 memory/skills 延伸到 diagnostics。
+
+所以这轮分析后，我会把 P2 的真正要求收束成一句话：
+
+**`nullclaw` 的 persisted `system_prompt_report` 只有在“下一轮 warning dedupe”和“至少一个统一 session 入口的 diagnostics 命令”都开始消费它时，才算真正进入 runtime contract。**
