@@ -1723,3 +1723,200 @@ autosave_assistant_1773713486|daily|<null>|gateway-probe-ok-3
 - memory 和 skills 还没有被统一收束成 session-aware product contract
 
 这正是它和 `openclaw` 当前最核心、也最可操作的差距。
+
+## 14. 第 9 轮：`daemon/webchat` 真实入口验证，确认同一进程内仍然是“gateway 已接线、webchat 断链”
+
+这一轮我不再只看 `gateway`，而是专门验证 `nullclaw daemon` 里另外一个用户可见入口：`webchat`。
+
+目标很明确：
+
+- 证明 `daemon` 里的 `gateway` 是否继续复用 `SessionManager`
+- 证明 `webchat` 是否也真的进入同一条 agent/session 主链路
+- 给出至少一条对抗路径，避免把“同一进程启动了多个入口”误判成“多个入口都已统一接线”
+
+### 14.1 先看代码：`daemon` 确实同时起了 `gateway` 和 `webchat`，但只有前者能直接看到 `SessionManager`
+
+先把代码链路拆开：
+
+- `src/daemon.zig` 会同时：
+  - 起一个 `gatewayThread(...)`，实际执行 `gateway.run(...)`
+  - 起一个 `webchat.WebChatChannel`
+  - 再额外起 `runWebchatLoop(...)`
+- `src/gateway.zig` 内部会直接创建 `session_mod.SessionManager`
+  - `/webhook` 路径上明确调用 `sm.processMessage(...)`
+- 但 `src/channels/webchat.zig` 虽然定义了：
+  - `setMessageCallback(...)`
+  - `WebClient.handleMessage(...)`
+  - 收到 `{"type":"chat"}` 后调用 `on_message_fn`
+- 整个仓库里并没有任何地方真正调用 `webchat.setMessageCallback(...)`
+
+这意味着从代码静态接线看，`webchat` 当前更像是：
+
+- 能接收浏览器连接
+- 能生成一个 `session_id`
+- 能给客户端发 `connected`
+
+但浏览器发来的 `chat` 消息，并没有被真正转发到 `SessionManager.processMessage()`。
+
+所以这一轮最值得验证的不是“它会不会有小 bug”，而是“它是不是根本没接到 agent runtime 上”。
+
+### 14.2 真实运行：同一个 `daemon` 进程里的 `gateway` 仍然是活的 session runtime
+
+我用隔离 HOME 跑了真实 `nullclaw daemon`：
+
+- gateway：`127.0.0.1:3102`
+- webchat：`127.0.0.1:3103`
+- provider：本地假 OpenAI-compatible 服务 `127.0.0.1:4317`
+
+这里还要记一个真实验证时暴露出来的小坑：
+
+- `models.providers.<name>.base_url` 对 `lmstudio` 这类 compatible provider 现在并不会进入 `ProviderHolder.fromConfig(...)`
+- 所以本轮验证不能直接写 `default_provider = "lmstudio"` + `models.providers.lmstudio.base_url`
+- 必须改成 `default_provider = "custom:http://127.0.0.1:4317/v1"` 才能让 `daemon` 真打到本地假服务
+
+在这个前提下，对 `daemon` 内嵌的 `gateway` 发两次同 bearer 的 `/webhook`：
+
+- 第 1 次 provider 请求只有：
+  - system
+  - `daemon gateway turn one alpha`
+- 第 2 次 provider 请求变成：
+  - system
+  - `daemon gateway turn one alpha`
+  - assistant `daemon-gateway-ok`
+  - `daemon gateway turn two beta`
+
+也就是说，在 `daemon` 进程里，`gateway` 那条入口仍然和上一轮单独跑 `nullclaw gateway` 一样：
+
+- 会命中 `SessionManager`
+- 会保留 transcript
+- 会把同一 bearer 视为同一 session
+
+所以“daemon 里完全没有 session runtime”这个说法是不对的。
+
+### 14.3 真实运行：`webchat` 只返回 `connected`，发 `chat` 后没有任何 agent/provider 后续
+
+接着我对同一个 `daemon` 进程里的 `webchat` 做了更低层的真实验证。
+
+我没有只停留在浏览器页面，而是直接做了原始 WebSocket 握手和帧发送，这样更容易把问题切干净：
+
+1. 向 `ws://127.0.0.1:3103/ws` 发标准 WebSocket upgrade
+2. 收到了服务端的 `101 Switching Protocols`
+3. 收到了第一条 text frame：
+
+```json
+{"type":"connected","session_id":"sess_1773714422_b878130f","server_version":"2026.2.21"}
+```
+
+4. 紧接着发一条真实 `chat` 帧：
+
+```json
+{"type":"chat","content":"webchat raw probe epsilon unique"}
+```
+
+5. 之后 2.5 秒内，服务端没有再返回任何 frame
+6. 本地 fake provider 的请求计数仍然停留在 gateway 产生的 `2` 条，没有新增第 3 条请求
+
+这一点非常关键，因为它把问题定性得很清楚：
+
+- `webchat` 不是“进了 agent 但失败了”
+- 不是“provider 调用了但报错了”
+- 而是“浏览器 chat message 根本没有进入 provider/agent 主链路”
+
+这和前面的代码阅读完全对上：
+
+- `WebClient.handleMessage()` 确实能解析 `chat`
+- 但 `on_message_fn` 没有人注入
+- 所以收到 `chat` 之后，实际什么都不会发生
+
+换句话说，`webchat` 当前连“CLI 那种空壳 session flag”都不是，它是一个更前面的断点：
+
+- 能建连接
+- 但消息还没进 runtime
+
+### 14.4 对抗路径：单个 WebSocket 连接会占住 accept loop，连静态页面请求都能被拖死
+
+这一轮最有价值的对抗路径不是 provider 错误，而是 `webchat` 本身的并发模型。
+
+`src/daemon.zig` 里的 `runWebchatLoop(...)` 是：
+
+- `while (webchat_ch.running) webchat_ch.acceptAndHandle()`
+
+而 `src/channels/webchat.zig` 里的 `acceptAndHandle()` 在拿到 WebSocket 后会直接进入：
+
+- `handleWebSocket(...)`
+- 内部一直 `readFrame()` 循环到客户端断开
+
+也就是说：
+
+- accept loop 是串行的
+- 一个活着的 WebSocket 连接，会长期占住整条 accept 线程
+
+这个点我也做了真实运行对抗验证：
+
+1. 先建立一个 WebSocket 连接并保持 10 秒不关闭
+2. 在这 10 秒内，从另一个客户端请求 `http://127.0.0.1:3103/index.html`
+3. `curl --max-time 2` 在 2 秒后直接超时，0 字节返回
+
+这说明当前 `webchat` 还有第二层真实缺陷：
+
+- 它不只是“chat 没接进 agent”
+- 它连 server accept 模型都是单连接占用式
+
+所以现在的 `webchat` 真实状态更接近：
+
+- demo 级单连接 socket 入口
+- 不是可以稳定承载浏览器会话的产品入口
+
+### 14.5 这一轮对 `openclaw` 对照的推进：差距不再只是 session contract，而是“入口是否真正接到统一 runtime”
+
+前几轮已经确认 `openclaw` 的 CLI/agent 主入口会先 `resolveSession(...)`，再把：
+
+- `sessionKey`
+- `sessionStore`
+- `SessionEntry`
+- `skillsSnapshot`
+
+收束到统一的 `agentCommandInternal(...)` 执行路径里。
+
+这一轮把 `nullclaw` 的状态又收紧了一层：
+
+- `daemon` 进程里并不是“所有聊天入口都共享同一 runtime”
+- 真实状态是：
+  - `gateway`：已经接到 `SessionManager`
+  - `webchat`：连接层存在，但消息没有接到 agent runtime
+  - `CLI agent -s`：单消息路径仍然没有复用 session runtime
+
+所以和 `openclaw` 的差距，现在应该更准确地写成两层：
+
+1. **统一入口层差距**
+   - `openclaw`：主要 agent 入口都先进入统一 session contract
+   - `nullclaw`：只有部分入口接线，另一些入口还停在 transport 层
+2. **统一 runtime state 差距**
+   - 即便进入了 `SessionManager` 的入口，`memory` 和 `skills` 也还没有统一成 session-aware contract
+
+这比之前“gateway/daemon 已有 transcript-aware runtime”那个表述更精确，因为现在已经能确认：
+
+- 不能把 `daemon` 整体视作“已经接好 session runtime”
+- 只能说 `daemon` 里有一部分入口接好了，另一部分还没接
+
+### 14.6 对复刻路线的含义：下一步优先级继续前移到“入口统一”
+
+这一轮之后，复刻 `openclaw` 的优先级又更明确了。
+
+现在最先要解决的，不是先加更多 manager UI，而是先把所有用户可见聊天入口真正收束到同一条 runtime contract：
+
+1. 先修 `webchat`
+   - 把 `chat` 消息真正接到 `SessionManager.processMessage()`
+   - 把 accept loop 从“单连接阻塞”改成可并发连接处理
+2. 再统一 CLI / REPL / TUI / gateway / webchat 的 session 入口
+   - 至少不要再出现“同一产品里不同入口一半进 runtime，一半停在 transport 层”的状态
+3. 然后才是 memory / skills
+   - `memory` 带上真实 `session_id`
+   - `skills` 带上 session snapshot / version contract
+
+所以这一轮最重要的收敛结论是：
+
+- `nullclaw` 不是简单地“有 gateway session runtime”
+- 而是“同一 daemon 进程里，不同聊天入口的 runtime 接线程度仍然完全不一致”
+
+这正是它在产品完成度上和 `openclaw` 的又一个核心差距。
