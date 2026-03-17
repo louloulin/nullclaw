@@ -2232,3 +2232,140 @@ autosave_assistant_1773713486|daily|<null>|gateway-probe-ok-3
 - `nullclaw` 复刻 `openclaw` 的关键，不是先补更多 feature surface
 - 而是先让所有入口共享一条真实的 session runtime
 - 在这个前提下，`memory` 和 `skills` 才值得被提升成 session-aware state，而不是继续挂在 prompt 或临时 backend 旁路上
+
+## 16. 再补一刀：`openclaw` 的 `session store + skills snapshot` 持久化 contract，为什么比 `nullclaw` 更完整
+
+前面我已经确认过：`openclaw` 会把 `skills` 当成 session snapshot，而 `nullclaw` 还是每轮 live 扫盘。
+
+这一轮继续往下拆后，差距已经可以更精确地描述为：
+
+- `openclaw` 不只是“有一个 snapshot 概念”
+- 而是把它写进 session store，并让 runtime 的 prompt / env / skill loading 三条分支都优先消费这个持久化状态
+- `nullclaw` 目前缺的也不只是一个 `skills_snapshot` 字段名，而是整条“保存什么、何时保存、后续谁来消费”的 contract
+
+### 16.1 `openclaw` 的 session store 不是单纯的 transcript 索引，而是 session runtime metadata 的主账本
+
+从 `../openclaw/src/commands/agent/session.ts`、`../openclaw/src/config/sessions/types.ts`、`../openclaw/src/config/sessions/store.ts` 连起来看，`openclaw` 的 session 流程不是“先有 agent，再顺手记一点 session 信息”，而是：
+
+1. 先按 `sessionKey` / `sessionId` 解析会话身份
+2. 读取对应 agent store 下的 `sessions.json`
+3. 拿到 `SessionEntry`
+4. 后续所有运行时恢复都从这个 `SessionEntry` 出发
+
+这里的 `SessionEntry` 不只放 `sessionId` 和时间戳，它还持续承载：
+
+- `sessionFile`
+- `skillsSnapshot`
+- `systemPromptReport`
+- `thinkingLevel` / `verboseLevel`
+- `model` / `modelProvider`
+- `authProfileOverride`
+- `deliveryContext` / `channel` / `thread`
+
+也就是说，`openclaw` 的 session store 本质上是“会话级 runtime state 的持久化索引”，而不是只给 transcript 文件找个指针。
+
+对照 `nullclaw`：
+
+- `src/session.zig` 的 `SessionManager` 目前只把 SQLite `messages` 恢复回 `Agent.history`
+- `Session` 结构里没有 `skills_snapshot`、`system_prompt_report`、`session_meta` 一类字段
+- 所以它现在恢复的是 transcript，不是完整 runtime state
+
+### 16.2 `skillsSnapshot` 保存的也不只是 prompt 文本，而是可被 runtime 继续消费的技能元数据
+
+`../openclaw/src/config/sessions/types.ts` 里的 `SessionSkillSnapshot` 很关键，它不是一段字符串，而是：
+
+- `prompt`
+- `skills[]`
+- `skillFilter`
+- `resolvedSkills`
+- `version`
+
+其中 `skills[]` 里每项至少保留：
+
+- `name`
+- `primaryEnv`
+- `requiredEnv`
+
+这意味着 `openclaw` 存下来的不是“这轮 prompt 长什么样”，而是“这轮 skills runtime 选择了哪些技能，以及这些技能对应的 env contract 是什么”。
+
+这点从 `../openclaw/src/agents/skills/workspace.ts` 也能看得更清楚：
+
+- `buildWorkspaceSkillSnapshot(...)` 会同时生成 prompt 和 skills 列表
+- snapshot 还会保存 `skillFilter` 与 `snapshotVersion`
+- `buildWorkspaceSkillSnapshot` 的测试明确验证了 prompt 截断、过滤、嵌套 skills root 限制等行为都会进入 snapshot 结果，而不是临时只在当轮内有效
+
+对照 `nullclaw`：
+
+- `src/agent/prompt.zig` 每次都重新 `listSkillsMerged/listSkills`
+- 然后把 `always=true` 直接内嵌，把其余 skill 渲染成 `<available_skills>`
+- 这条链路没有任何 session 级结构来记住“当时看到了哪些 skills、用了什么 filter、版本是多少、哪些 env 要求已经声明过”
+
+所以 `nullclaw` 现在丢掉的并不是一段 prompt 缓存，而是整份 skills runtime 选择结果。
+
+### 16.3 更关键的是：`openclaw` 后续运行真的优先消费 snapshot，而不是只是“存着好看”
+
+这一点是这轮最重要的新增判断。
+
+`../openclaw/src/commands/agent.ts` 的真实顺序是：
+
+1. 新 session 或旧 entry 没有 `skillsSnapshot` 时，调用 `buildWorkspaceSkillSnapshot(...)`
+2. 立刻把 `skillsSnapshot` 写回 `SessionEntry` 并持久化到 store
+3. 后续 run 直接把 `skillsSnapshot` 传进 `runEmbeddedPiAgent(...)`
+
+之后 runtime 至少有三条分支会优先消费这份 snapshot：
+
+1. **Prompt 分支**
+   - `resolveSkillsPromptForRun(...)` 优先返回 `skillsSnapshot.prompt`
+   - 对应测试 `skills.resolveskillspromptforrun.test.ts` 明确断言 snapshot prompt 优先于重新构建
+2. **Env 分支**
+   - `applySkillEnvOverridesFromSnapshot(...)` 根据 snapshot 里保留的 `primaryEnv/requiredEnv` 回放 env override
+   - `skills.test.ts` 也明确测了“env overrides from snapshots”
+3. **Skill loading 分支**
+   - `resolveEmbeddedRunSkillEntries(...)` 在 `skillsSnapshot.resolvedSkills` 存在时直接跳过 workspace skill 重新加载
+   - `skills-runtime.test.ts` 也直接断言了这一点
+
+这三条分支合起来，才叫真正的 session-aware skills runtime。
+
+对照 `nullclaw`，当前只有：
+
+- “每轮重建 prompt” 这一条
+- 且这条链路还是 live filesystem 优先，而不是 session state 优先
+
+所以它和 `openclaw` 的差距不是“少一个缓存层”，而是“没有让 session state 成为 runtime 的事实来源”。
+
+### 16.4 `openclaw` 的持久化 contract 还把 transcript 文件和 session store 绑在了一起，跨进程恢复更完整
+
+这一轮顺手再看 `../openclaw/src/config/sessions/session-file.ts` 与 `transcript.ts`，可以看到它做的是两层持久化：
+
+- `sessions.json` 里存 `SessionEntry`
+- `SessionEntry.sessionFile` 指向真正的 transcript 文件
+
+`resolveSessionTranscriptFile(...)` 会在需要时反向把 `sessionFile` 写回 store；也就是说，session store、session file、skills snapshot 三者是互相对齐的。
+
+这和 `nullclaw` 当前的状态有本质区别：
+
+- `messages` 表里有 transcript
+- `memories` 表里有 autosave/recall 数据
+- 但没有一张“按 `session_key` 持久化 runtime metadata”的主表来把 transcript、skills、memory contract 收到一起
+
+所以 `nullclaw` 现在即使把 `Session` 里先加一个内存态 `skills_snapshot`，也只解决“同进程内不漂移”；跨进程恢复仍然会回到 live scan。
+
+### 16.5 这轮之后，可以把复刻边界再收紧一点：`nullclaw` 真正该补的是 `session_meta contract`
+
+这轮读完后，我会把“复刻 `openclaw` 的 skills session 能力”收敛成下面这个更具体的判断：
+
+1. 第一层不是重做 skills 文件格式
+   - `nullclaw` 现有 `skill.json + SKILL.md` 已经足够支撑最小 snapshot
+2. 第二层不是先做 watcher
+   - watcher/version 只是 snapshot 的更新机制，不是 contract 本身
+3. 真正要先补的是一份 session 级 metadata contract
+   - 至少能按 `session_key` 持久化 `skills_snapshot`
+   - 最好顺手预留 `system_prompt_report` 一类字段
+4. 只有这层补上之后，`prompt`、`memory`、`tools`、`webchat` 等入口才能共享同一份 runtime 事实源
+
+所以这一轮新增的最终结论是：
+
+- `openclaw` 比 `nullclaw` 更完整的地方，不只是“skills 比较高级”
+- 而是它已经把 `skills` 变成 session store 里的持久化 runtime state
+- `nullclaw` 下一步若真要向它收敛，最小正确动作不是继续增强 `prompt.zig`
+- 而是补出一层轻量但真实存在的 `session_meta / skills_snapshot` contract
