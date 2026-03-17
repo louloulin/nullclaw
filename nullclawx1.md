@@ -1920,3 +1920,315 @@ autosave_assistant_1773713486|daily|<null>|gateway-probe-ok-3
 - 而是“同一 daemon 进程里，不同聊天入口的 runtime 接线程度仍然完全不一致”
 
 这正是它在产品完成度上和 `openclaw` 的又一个核心差距。
+
+## 15. `nullclaw` 统一 session runtime 的最小改造路线
+
+前面几轮已经把问题跑实了，所以这一节不再重复“有没有 gap”，而是直接回答一个更工程化的问题：
+
+- 如果目标是围绕 `agent + memory + skills` 尽快收敛到接近 `openclaw` 的统一 session contract
+- 又不想把 `nullclaw` 现有 Zig runtime 整体推倒重来
+
+那最小可行路线到底应该怎么拆。
+
+我的结论是：**最值得复用的核心不是 `Agent` 单体，而是 `src/session.zig` 里的 `SessionManager`；最小改造的关键不是继续加功能，而是先让所有用户入口真正复用同一份 session runtime。**
+
+### 15.1 先定边界：哪些东西已经够用，哪些才是缺口
+
+先把边界讲清楚，否则很容易误判成“要重写半个项目”。
+
+已经足够复用的部分：
+
+1. `src/session.zig`
+   - 已经能按 `session_key` 复用 `Agent`
+   - 已经能从 SQLite `messages` 表恢复 transcript
+   - 已经能持久化 user/assistant message
+   - 已经能给每个 session 追加 per-agent messaging tools
+2. `src/memory/root.zig`
+   - `Memory.store(...)` / `Memory.recall(...)` / `Memory.list(...)` 的 vtable 本身已经支持 `session_id`
+   - `sqlite` / `redis` / `lucid` 后端也已经实现了 session 过滤
+3. `src/channels/webchat.zig`
+   - 浏览器入口不是完全空白
+   - 它已经能生成 `session_id`、解析 `chat` frame，并暴露 `setMessageCallback(...)`
+
+真正的缺口反而集中在三层：
+
+1. **入口层没有统一**
+   - `src/agent/cli.zig` 直接 `Agent.fromConfig(...)`
+   - `src/gateway.zig` 自己建一套 `SessionManager`
+   - `src/channel_loop.zig` 又自己建一套 `ChannelRuntime + SessionManager`
+   - `src/daemon.zig` 的 `webchat` 甚至没把 callback 接进去
+2. **session state contract 没统一**
+   - transcript 只在部分入口里走 `SessionManager`
+   - memory autosave/recall 仍然用 `session_id = null`
+   - skills 仍然是 live-from-disk prompt asset，不是 session snapshot
+3. **部分入口连 runtime 都还没接上**
+   - `webchat` 现在还停在 transport 层
+
+所以“最小改造”不应该是：
+
+- 先重做 provider 抽象
+- 先新增更多 config key
+- 先扩 memory vtable
+- 先重写 prompt builder
+
+而应该是：**先统一入口 contract，再把 memory / skills 绑定到这个 contract 上。**
+
+### 15.2 和 `openclaw` 的最小对照：它真正比 `nullclaw` 多的不是 manager 数量，而是统一 contract
+
+这轮重新读 `../openclaw` 之后，我觉得最值得抄的不是它庞大的 TS 代码量，而是它把 session state 收束到一条主线的方式。
+
+`openclaw` 的关键组合是：
+
+1. `src/commands/agent/session.ts`
+   - 统一解析 `sessionId / sessionKey / sessionStore / SessionEntry / isNewSession`
+2. `src/config/sessions/types.ts`
+   - 用 `SessionEntry` 承载跨入口共享的 runtime state
+   - 包括 `skillsSnapshot`、model/runtime override、usage、delivery context 等
+3. `src/commands/agent.ts`
+   - 无论 CLI、gateway 还是其他 agent 入口，都会先做 `resolveSession(...)`
+   - 然后才进入真正的 agent run
+4. `src/agents/skills/workspace.ts` + `env-overrides.ts`
+   - skills snapshot 不只是 prompt 文本
+   - 还保存 skill 名称、所需 env 元数据，并在运行时优先消费 snapshot
+
+这和 `nullclaw` 当前状态的差别，不是“有没有 SessionManager”这么简单，而是：
+
+- `openclaw`：先 resolve session，再运行 agent
+- `nullclaw`：不同入口各自决定要不要建 agent、要不要建 SessionManager、要不要走 transcript persistence
+
+所以 `nullclaw` 的最小路线也应该模仿这个顺序：
+
+1. 先统一 resolve/build runtime
+2. 再往 session state 里塞 memory / skills
+3. 最后才谈更高层的能力表面
+
+### 15.3 Phase A：先把所有聊天入口收束到同一个 runtime builder
+
+这是最优先、也是最应该先做的一刀。
+
+当前重复构建 runtime 的位置至少有三处：
+
+- `src/agent/cli.zig`
+- `src/gateway.zig`
+- `src/channel_loop.zig`
+
+最小改造建议不是“把所有逻辑都搬进 `SessionManager`”，而是**抽一层非常薄的统一 runtime builder**，例如：
+
+- `src/session_runtime.zig`
+- 或者把 `src/channel_loop.zig` 里的 `ChannelRuntime` 提升成通用 runtime，不再局限于 channel loop
+
+这一层只做四件事：
+
+1. 从 `Config` 解析 provider / `AgentRegistry`
+2. 初始化共享 `tools`
+3. 初始化可选 `Memory`
+4. 创建 `SessionManager`
+
+也就是说，它的职责应该是：
+
+- 建 runtime 依赖
+- 暴露一个共享的 `session_mgr`
+- 统一生命周期与释放顺序
+
+而不应该：
+
+- 重新发明 agent 调度
+- 重新包装 provider vtable
+- 引入新的 session schema
+
+为什么这一步必须最先做：
+
+1. 它直接消掉当前最明显的产品不一致
+   - CLI 直接建 `Agent`
+   - gateway 走 `SessionManager`
+   - daemon 里的 webchat 没接进去
+2. 它能让后续 memory / skills 的修复只改一处 runtime 装配点
+3. 它不会碰 `Provider` / `Tool` / `Memory` 的 vtable 形状，风险最小
+
+这一阶段落地后，最小接线路径应该是：
+
+- `nullclaw agent -m ... -s ...` -> `runtime.session_mgr.processMessage("cli", session_key, message)`
+- REPL -> 同上，只是复用同一个 `session_key`
+- TUI -> 不再丢弃 `_session_id`，而是也走同一个 session 入口
+- `gateway /webhook` -> 继续走 `SessionManager`，但改成复用统一 builder
+- `daemon` 的 supervised channels -> 继续走 `SessionManager`，但也复用统一 builder
+
+这一步完成之后，`nullclaw` 才算真正拥有了“统一 session runtime 的壳”。
+
+### 15.4 Phase B：在统一 runtime 上修 memory contract，而不是重做 memory backend
+
+这一步其实比表面上轻，因为 backend 早就支持 session 了。
+
+真实缺口只有两类：
+
+1. `src/agent/root.zig`
+   - autosave user / assistant 时传的是 `null`
+2. `src/agent/memory_loader.zig`
+   - recall 时也传的是 `null`
+
+所以最小路线不是改 `src/memory/*`，而是**把“runtime session key”从入口传到 turn path**。
+
+这里我反而不建议直接复用 `Agent.session_id`，原因有两个：
+
+1. `Agent.session_id` 现在更像 agent 内部/fork lineage 标识
+2. `SessionManager` 使用的 `session_key` 是外部路由身份（例如 `webhook:<token>`、`telegram:<chat>`），语义和内部 session id 不是一回事
+
+更稳的最小改法是：
+
+1. 给 `Agent.turn(...)` 增加一个可选 runtime session key 形参
+   - 或者增加一个单独字段，例如 `runtime_session_key`
+2. `SessionManager.processMessage(...)` 把它传下去
+3. CLI/TUI 统一走 `SessionManager` 后自然也能拿到同样的 key
+4. `memory_loader.loadContext(...)` / autosave 调用点改为使用这个 runtime session key
+
+这样做的直接收益是：
+
+- transcript session 与 memory session 开始对齐
+- 之前验证出来的 cross-session memory pollution 会直接消失
+- “先 autosave 当前消息再把自己搜回来”的 self-echo 行为也可以顺手改顺序解决
+
+这一阶段还应该顺手补一刀：
+
+- `src/tools/root.zig` 的 `memory_store` / `memory_recall` / `memory_forget` 不要再用 `.{}`
+  初始化
+- 统一 runtime builder 在建 base tools 时就把 `mem_opt` 注进去
+
+这同样不需要改 vtable，也不需要改 tool schema，只是把已有 backend 真正传到 runtime。
+
+### 15.5 Phase C：skills 先做 session snapshot，再谈更复杂的 skill runtime
+
+`nullclaw` 当前 skills 的问题不是“完全不可用”，而是它只存在于 prompt build 阶段：
+
+- `src/agent/prompt.zig` 每次按磁盘实时扫描 skills
+- session 没有冻结后的 snapshot
+- 所以同一 session 下一次 turn 看到的 skills，取决于磁盘此刻长什么样
+
+`openclaw` 这件事做得更完整：
+
+- session 初建时生成 `skillsSnapshot`
+- run-time 优先消费 snapshot prompt
+- env override 也基于 snapshot 元数据生效
+
+对 `nullclaw` 来说，最小路线不应该一步冲到 `openclaw` 的完整 shape，而应该分成两小步。
+
+第一小步，先拿到行为上的 session-aware：
+
+1. 在 `Session` 里增加一个 `skills_snapshot` 字段
+2. session 初建时扫描当前 workspace/community skills，保存：
+   - prompt 文本
+   - skill name/version/always/path 之类最小必要元数据
+3. 后续 turn 构建 system prompt 时优先使用 snapshot，而不是再去 live scan
+
+这样做的好处是：
+
+- 同一会话内 skills 不再随磁盘实时漂移
+- diff 范围只在 `session.zig` + `agent/prompt.zig` 附近
+
+第二小步，才是跨进程持久化：
+
+1. 给 SQLite 增加一张轻量 `session_meta` / `sessions` 表
+2. 按 `session_key` 保存 `skills_snapshot_json`
+3. `SessionManager.getOrCreate(...)` 在恢复 transcript 时一并恢复 snapshot
+
+为什么我把持久化放第二小步：
+
+- 它是和 `openclaw` 靠齐必须要有的能力
+- 但它比“先让同一进程里的 session 稳定”多了一层 schema 迁移与 JSON 存储风险
+
+也就是说，**最小可落地顺序应该先拿 session 内一致性，再拿跨进程一致性。**
+
+### 15.6 Phase D：webchat 的修复要拆成“接线”和“并发”两刀，不能只补 callback
+
+`webchat` 很容易让人误以为只要在 `daemon` 里补一个 callback 就完事，但真实运行已经证明这不够。
+
+它至少有两个独立问题：
+
+1. 没接 runtime
+   - `setMessageCallback(...)` 暴露出来了
+   - 但 `daemon` 没有注入 callback
+2. accept loop 是串行阻塞
+   - 一个活跃 WebSocket 就能占住整条 accept 线程
+
+所以最小路线应该写成两刀：
+
+第一刀：先把消息接进统一 runtime
+
+- 在 `daemon` 创建 webchat channel 后注入 callback
+- callback 内部直接调用统一 runtime 的 `session_mgr.processMessage("webchat", session_id, content)`
+- 收到回复后通过现有 client map 回发 `message` / `token`
+
+第二刀：再把 accept 模型从“单连接阻塞”改成“accept 与 handle 分离”
+
+最小实现不一定要上复杂 reactor，可以先用：
+
+- accept 一个连接
+- 为每个连接 spawn 一个处理线程
+- accept loop 继续返回监听
+
+只要线程模型和清理顺序控制好，这已经足够把当前“单连接拖死整个 webchat”从产品级 blocker 降掉。
+
+也就是说，webchat 不是 Phase A 之前就能单独修好的点；它应该挂在统一 runtime 之后，因为它的 callback 最终也该落到同一份 `SessionManager`。
+
+### 15.7 推荐实施顺序：一条尽量短、但能持续收敛到 `openclaw` 的路线
+
+把上面几段收束成真正可执行的顺序，我会给出下面这条路线：
+
+1. **先抽统一 runtime builder**
+   - 复用 `SessionManager`
+   - 让 CLI / REPL / TUI / gateway / daemon channels 不再各自建 runtime
+2. **让 CLI `-s` / TUI / REPL 真正走 `SessionManager`**
+   - 先把 transcript session 对齐
+   - 这是用户最先能感知到的行为改进
+3. **把 memory session key 接通**
+   - 修 autosave / recall 的 `session_id`
+   - 同时把 `memory_*` tools 注入真实 backend
+4. **给 session 增加 skills snapshot（先内存内，后持久化）**
+   - 先修“同 session 漂移”
+   - 再修“跨进程恢复”
+5. **最后补 webchat callback + 并发 accept**
+   - 让浏览器入口终于接到统一 runtime
+
+这个顺序背后的原则很简单：
+
+- 先修入口一致性
+- 再修 session state 一致性
+- 最后补还没接上的表面入口
+
+### 15.8 哪些东西现在不要动
+
+如果目标是“最小改造”，有几类东西这轮不应该先碰：
+
+1. 不要先加新的 config flag
+   - 当前问题不是“缺可配置性”，而是默认主链路没统一
+2. 不要先改 memory vtable
+   - session_id 已经在接口里
+3. 不要先重做 skills 文件格式
+   - 先补 snapshot contract，比换 manifest 形状更重要
+4. 不要先重写 `Agent.turn` 的大循环
+   - 真正需要改的是 turn 的入参与调用位置，不是整个推理/tool loop 结构
+5. 不要把 `webchat` 的修复误写成纯前端问题
+   - 它首先是 runtime 接线问题，其次才是并发模型问题
+
+### 15.9 这一轮之后，对后续实现任务的最小拆分建议
+
+如果把后续实现任务继续拆成原子 patch，我会建议按下面的粒度切：
+
+1. 抽共享 `SessionRuntime`/通用 runtime builder，并让 gateway/channel runtime 复用它
+2. 让 CLI 单消息/REPL/TUI 改走 `SessionManager`
+3. 修 `Agent.turn` 的 memory session key 与 autosave/recall 顺序
+4. 给 `tools.allTools(...)` 增加 memory backend 注入
+5. 给 `Session` 增加 skills snapshot，并先在进程内生效
+6. 给 SQLite 增加 session metadata 持久化 skills snapshot
+7. 给 webchat 注入 callback 并拆 accept/handle 并发模型
+
+这条拆法的好处是：
+
+- 每一步都能单独验证
+- 每一步都能直接对应前面已经跑实的一个 gap
+- 每一步都能在不引入新依赖的前提下，把 `nullclaw` 向 `openclaw` 的统一 session contract 拉近一点
+
+所以这一轮最终要落下来的判断就是：
+
+- `nullclaw` 复刻 `openclaw` 的关键，不是先补更多 feature surface
+- 而是先让所有入口共享一条真实的 session runtime
+- 在这个前提下，`memory` 和 `skills` 才值得被提升成 session-aware state，而不是继续挂在 prompt 或临时 backend 旁路上
