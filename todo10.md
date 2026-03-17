@@ -1,16 +1,17 @@
 # nullclaw 后续计划 (todo10.md)
 
 **生成日期**: 2026-03-17
-**基于分析**: PROMPT.md 第1-8轮全面分析
+**基于分析**: PROMPT.md 第1-8轮全面分析 + 实跑验证
 
 ---
 
 ## 核心结论
 
 nullclaw 当前最关键的问题是 **"已实现但未接线"**：
-- Agent 内核已经很强
-- Memory 后端能力不弱
-- Skills 有基础设施但未形成运行时
+- Agent 内核已经很强（有完整 tool-use loop、retry、compaction、session）
+- Memory 后端能力不弱（SQLite/FTS5/vector/embedding cache 都有）
+- Skills 有基础设施但未形成运行时（主要是 prompt asset，不是 runtime）
+- 真正该做的是把已有能力接入主运行路径，而不是继续堆新基础设施
 
 ---
 
@@ -18,6 +19,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ### [P0-1] 修复 same-turn memory self-echo 问题
 - **问题**: Agent.turn() 先 autosave 当前用户消息，再立刻 recall，导致 self-echo
+- **证据**: 实跑验证显示 autosave_user_<ts> 已写入 memory，但 recall 会把当前消息也召回
 - **修复**: 调整 autosave/recall 顺序，或在 recall 时排除当前 turn 的内容
 - **验证**: 用假 provider 抓包确认不再出现 `[Memory context]` 包含当前消息
 
@@ -28,6 +30,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ### [P0-3] 把 mem_opt 注入 memory tools
 - **问题**: `memory_store/memory_recall/memory_forget` 在 `tools.allTools()` 中创建时是 `.{}`，没有 backend
+- **证据**: 源码 `src/tools/root.zig:388-399` 确认 mst/mrt/mft 都是空状态创建
 - **修复**: 在 `allTools()` 之前创建 memory backend 并注入
 - **验证**: 强制 tool loop 调用 memory_recall，确认返回真实结果而非 "not configured"
 
@@ -99,11 +102,13 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ### [P2-4] 修复顶层 default_model 解析
 - **问题**: 配置的顶层 `default_model` 被忽略
+- **证据**: 实跑验证显示配置了 top-level default_model 但 /status 显示不同模型
 - **修复**: 让 `config_parse.zig` 也解析顶层字段
 - **验证**: 设置后 `/status` 显示正确模型
 
 ### [P2-5] 修复 codex-cli provider 协议适配
 - **问题**: 当前调用 `--quiet` 但本机 CLI 不支持
+- **证据**: 本机 codex-cli 0.114.0 拒绝 --quiet 参数
 - **修复**: 更新 provider 代码适配新 CLI 协议
 - **验证**: 本地 codex-cli provider 能正常响应
 
@@ -134,11 +139,27 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ---
 
+## 实跑验证关键发现
+
+### 已确认成立
+1. Agent CLI 能启动，memory backend 会在主链路初始化
+2. `memory.db` 会创建，包含 memories/messages/sessions 等表
+3. autosave 逻辑在 provider 失败时也执行（user message 已写入 memory）
+
+### 已确认失败
+1. memory tools 未注入 backend，模型调用时返回 "not configured"
+2. TUI 模式 memory 默认关闭
+3. codex-cli provider 因 CLI 协议变动已失配
+4. 顶层 default_model 配置被忽略
+
+---
+
 ## 执行策略
 
 1. **先接线，后扩面**: 先修复 P0 阶段的核心运行时问题
 2. **先 session runtime，再供应链**: 先统一 session 再扩展 skills/memory 功能
 3. **保持 Zig 极简**: 不照搬 openclaw 的 Node 重量依赖
+4. **每轮验证**: 用隔离 HOME + 临时 workspace 做真机测试
 
 ---
 
