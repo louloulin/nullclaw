@@ -516,3 +516,261 @@ Memory 最大的问题不是后端能力，而是：
 - 但 `openclaw` 的代价也很明确：依赖、构建和原生包链路明显更重，源码 checkout 的即用性远弱于 `nullclaw`。
 
 下一轮再把这套基线与上一轮的 `nullclaw` 基线逐项对齐，专门输出差距和复刻路线。
+
+# nullclaw 第 3 轮对比分析（差距汇总、实跑证据与复刻路线）
+
+本轮开始把前两轮基线收敛成最终可执行结论：`nullclaw` 和 `openclaw` 到底差在哪，哪些差距是“代码还没写”，哪些是“已经写了但没接进主链路”，以及如果目标是 **以 agent + memory + skills 为核心复刻 openclaw**，路线应该怎么排。
+
+## 一句话结论
+
+`nullclaw` 当前离 `openclaw` 最近的地方，不是技能系统，而是 **Agent 内核**；离得最远的地方，不是后端存储，而是 **Memory / Skills 的产品化接线**。
+
+更具体地说：
+
+- `Agent`：`nullclaw` 已经有强 runtime 骨架，但外围编排和产品化弱于 `openclaw`。
+- `Memory`：`nullclaw` 后端实现不少，但主链路、工具链路、CLI 管理面明显落后。
+- `Skills`：`nullclaw` 现在主要还是 prompt asset；`openclaw` 已经是 session-aware runtime system。
+- 真正该做的不是继续堆新基础设施，而是把已有 memory/skills/plugin/skillforge 统一接入同一条 agent runtime。
+
+## 1. 本轮新增的真实验证证据
+
+为了避免“路线结论只来自读代码”，本轮我补了 `nullclaw` 的真实 CLI 验证，使用隔离的临时 `HOME` 和临时 workspace：
+
+### 1.1 已确认成立的 `skills` 成功链路
+
+实际执行 `./zig-out/bin/nullclaw skills ...` 后，下面这条本地路径链路是成立的：
+
+- `skills list`：空 workspace 下返回 `No skills installed.`
+- `skills install <local-path>`：能把本地目录安装到 `~/.nullclaw/workspace/skills/<name>/`
+- `skills info demo-skill`：能正确显示 `name/version/description/author/instructions bytes`
+- `skills remove demo-skill`：能正确删除已安装技能
+
+这说明 `nullclaw` 的 skills 至少具备一个真实可用的 **本地目录安装 + 元数据读取 + 删除** 闭环。
+
+### 1.2 已确认不成立的两条文案/产品承诺
+
+同一轮验证里，我还实测了两条失败路径：
+
+- `nullclaw skills install https://github.com/example/repo`
+  - 实际结果：`Failed to install skill: ManifestNotFound`
+  - 含义：当前 CLI help 里的“Install from GitHub URL or path”并不成立，真正实现的只有 `installSkillFromPath()`
+
+- `nullclaw memory list`
+  - 实际结果：顶层返回 `Unknown command: memory`
+  - 含义：文档里有完整 memory CLI 章节，但当前主 CLI 并没有 `memory` 子命令
+
+这两个失败面都很关键，因为它们不是内部实现细节，而是 **用户会直接撞上的产品缺口**。
+
+## 2. 能力差距总表：不是“有没有”，而是“接没接进主链路”
+
+如果只比较核心三件套，我认为两边的真实差距可以归纳成下面这张表：
+
+| 维度 | nullclaw 当前状态 | openclaw 当前状态 | 真实差距 |
+|---|---|---|---|
+| Agent loop | 已有完整 tool-use loop、retry、compaction、native/XML tools、session、subagent | 已围绕 session/gateway/skills snapshot/memory prompt 做完产品化 | `nullclaw` 核心不弱，差在外围主链路整合 |
+| Memory backend | SQLite/Markdown/Lucid/Redis/none，FTS5、embedding cache、vector、snapshot 都有 | 内建/外置 backend + search manager + warmup + watcher + CLI/Gateway 状态面 | `nullclaw` 后端不差，差在 runtime 接线和运维入口 |
+| Memory in agent | autosave + enrich recall，偏基础 | system prompt、memory_search/memory_get、session warmup、gateway/doctor 都会消费 | `nullclaw` 没把 memory 变成一等 runtime 能力 |
+| Skills model | `skill.json + SKILL.md`，主要通过 prompt 注入 | 资格过滤、frontmatter、session snapshot、watcher/version、slash command、env wiring | `nullclaw` 还是 prompt skill，`openclaw` 已是 skill runtime |
+| Skills delivery | 本地 path 安装/删除/信息查看可用 | CLI/Gateway 管理面、插件技能、remote eligibility、sandbox sync | `nullclaw` 缺完整供应链和主链路接入 |
+| Plugin / SkillForge | 基础设施存在，但主 CLI/Agent 几乎不消费 | 已和 skills/runtime 管理面耦合 | `nullclaw` 缺“最后一公里” |
+| 会话状态 | session 复用和 SQLite 历史恢复已存在 | session 内直接持有 skills snapshot、memory/runtime 偏好 | `nullclaw` session 还没成为 memory/skills 的统一承载层 |
+
+核心判断是：
+
+- `nullclaw` 的问题不是“没有 memory / skill / plugin 代码”。
+- `nullclaw` 的问题是这些能力 **没有像 `openclaw` 那样在 session -> agent -> tools -> CLI/Gateway 之间形成闭环**。
+
+## 3. 最关键的三条能力差距
+
+### 3.1 差距一：`nullclaw` 还没有把 Memory 做成主产品面
+
+这条差距最容易被低估，因为 `src/memory/` 本身已经很厚了。但和 `openclaw` 相比，`nullclaw` 当前至少还缺：
+
+- `memory_*` 工具默认接线到真实 backend
+- session-aware recall 策略，而不是 `mem.recall(user_message, 5, null)`
+- CLI memory 管理面
+- gateway/doctor/status 对 memory 健康与索引状态的显式暴露
+- 把 vector / hybrid recall 真正接入 agent runtime
+
+所以对用户来说，`nullclaw` 现在更像“agent 内部悄悄在用一点 memory”，不是“memory 是一个看得见、管得住、能调试的一等子系统”。
+
+### 3.2 差距二：`nullclaw` 的 Skills 还不是运行时系统
+
+`openclaw` 最强的一点不是“技能多”，而是它解决了四个 runtime 问题：
+
+- 哪些技能有资格进入当前环境
+- 本轮/本 session 实际启用了哪些技能
+- 技能需要哪些环境变量或运行前注入
+- 技能变化时如何稳定刷新，而不是每轮重扫
+
+`nullclaw` 目前只有其中最前面的半步：
+
+- 能发现技能
+- 能读取 manifest
+- 能把说明文本塞进 prompt
+
+但它还没有：
+
+- session 级 `skills snapshot`
+- 版本/变更检测后的稳定刷新机制
+- 技能资格过滤后的运行时视图
+- 统一的 skill command / tool dispatch / env wiring
+
+因此现在的 `nullclaw skill` 更接近“知识包”，而不是“运行单元”。
+
+### 3.3 差距三：已有基础设施没有统一收口到 Session
+
+这是我认为最该优先修的架构点。
+
+`openclaw` 的 memory 和 skills 之所以能形成产品能力，本质上是它们都被 session state 承接了：
+
+- 新 session 时构建 snapshot
+- session 运行时复用 snapshot
+- version 变化时刷新 snapshot
+- gateway/CLI 也围绕 session/runtime 暴露状态
+
+而 `nullclaw` 当前还是分散状态：
+
+- agent 有 history
+- SQLite session 有 messages
+- memory backend 自己有 session_id
+- skill loader 自己在扫目录
+- skillforge/plugins 又是另一套基础设施
+
+缺的是一个统一的 `session runtime state`，把这些拼回一条主链路。
+
+## 4. 复刻 openclaw 的正确方式：不要从“功能清单”开始，要从“主链路接线”开始
+
+如果目标是复刻 `openclaw` 的核心体验，我不建议从“做一个更复杂的 skill marketplace”或者“继续扩更多 memory backend”开始。正确顺序应该是：
+
+### Phase 1：先把现有能力接通，形成最小闭环
+
+目标：让 `nullclaw` 已有的 Agent + Memory + Skills 真正协同工作。
+
+优先项：
+
+1. 在 `tools.allTools()` 里把 `mem_opt` 注入 `memory_store` / `memory_recall` / `memory_forget`
+2. 把 TUI 路径的 memory backend 初始化补齐，不再默认 `null`
+3. 新增最小 `memory` CLI 管理面，至少覆盖：
+   - `memory list`
+   - `memory search`
+   - `memory get`
+   - `memory forget`
+4. 统一 `skills` CLI 文案与实现，明确：
+   - 只支持本地 path
+   - 或真正补 GitHub URL 安装链路
+5. 给 session/runtime 引入一个最小的 `skills_state`
+   - 至少能记录本 session 已解析技能集合
+   - 避免每轮重复扫描和重复 prompt 拼接
+
+这一阶段做完，`nullclaw` 才会从“基础设施丰富”变成“核心体验闭环”。
+
+### Phase 2：把 Skills 从 prompt asset 升级为 session runtime
+
+目标：复刻 `openclaw` 最核心的那层 skills runtime，而不是先做外壳。
+
+优先项：
+
+1. 为 skill 增加 eligibility 视图
+   - `requires_bins`
+   - `requires_env`
+   - 平台限制
+   - workspace 级开关
+2. 给 session 增加 `skills_snapshot`
+   - 已解析技能
+   - 可见 prompt 摘要
+   - 当前过滤条件
+   - snapshot version
+3. 引入 skills watcher/version
+   - skills 目录变化时刷新 snapshot
+4. 设计最小 env wiring
+   - 技能声明依赖的 env 可以在 agent run 前注入，只在本轮可见
+
+到这里，`nullclaw` 才算真正开始接近 `openclaw` 的 skills 运行时，而不是只复刻了目录结构。
+
+### Phase 3：把 Memory 从“底层库”升级为“一等运行时能力”
+
+目标：让 memory 不只被 agent 暗中使用，而是进入工具、提示词、管理面和诊断面。
+
+优先项：
+
+1. 给 memory recall 引入 session-aware 查询
+2. 在 `memory_loader` 里支持 vector / hybrid recall 策略切换
+3. 给 agent system prompt 增加显式 memory 使用规范
+4. 给 gateway/doctor/status 暴露 memory backend、FTS/vector、索引健康状态
+5. 把 session message persistence 和 memory recall 策略统一起来，而不是两条并行逻辑
+
+### Phase 4：最后再收敛 Plugin / SkillForge / 社区技能供应链
+
+目标：让技能供应链为主链路服务，而不是先做一套孤立基础设施。
+
+优先项：
+
+1. 明确 `plugins` 和 `skills` 的关系
+   - plugin 是否只提供代码扩展
+   - skill 是否只提供 prompt/runtime 资产
+   - 哪一层负责 tool 注册
+2. 让 `skillforge` 真正进入 CLI 和 runtime
+   - scout 结果可安装
+   - integrate 结果可进入 skills snapshot
+3. 在不破坏 Zig 极简目标的前提下，再考虑社区仓库同步、更新策略和签名/校验
+
+## 5. 哪些 openclaw 设计不应该直接照搬
+
+复刻不等于照抄。`openclaw` 有几类能力值得借鉴，但不适合原样搬进 `nullclaw`：
+
+### 5.1 不要先复制它的重量级依赖和供应链
+
+`openclaw` 当前一大现实代价就是：
+
+- 源码 checkout 不能即跑
+- 构建依赖重
+- 原生扩展和平台差异明显
+
+`nullclaw` 的价值恰恰在：
+
+- Zig 单二进制
+- 低内存
+- 少依赖
+
+所以复刻时要学的是它的 **runtime state 设计**，不是它的 Node/原生包生态体量。
+
+### 5.2 不要过早做复杂市场和远程节点联动
+
+`openclaw` 的 remote eligibility、sandbox skill sync、Gateway 安装面确实成熟，但这些都依赖于它已经有完整的 skills runtime。
+
+`nullclaw` 现在如果直接追这些高级形态，风险是：
+
+- 主链路仍然没闭环
+- 代码量暴涨
+- 最终只得到更多“已存在但未接线”的基础设施
+
+先把本地 session runtime 跑通，收益远大于先做分布式技能供应链。
+
+## 6. 最终优先级判断
+
+如果只能给一个实现顺序，我建议是：
+
+1. `P0`：打通 memory tools、TUI memory、最小 memory CLI、修正文案与实现不一致
+2. `P1`：给 session 增加 skills snapshot 和 eligibility 视图
+3. `P1`：把 skillforge/plugins/skills 收敛到统一 runtime 入口
+4. `P2`：把 memory recall 升级为 session-aware hybrid recall
+5. `P2`：补 gateway/doctor/status 的 memory/skills 管理面
+6. `P3`：再考虑 GitHub 安装、社区同步、远程节点、沙箱同步等高级分发能力
+
+这条路线的核心思路是：
+
+- **先接线，再扩面**
+- **先 session runtime，再供应链**
+- **先复刻 `openclaw` 的核心体验，再决定是否复刻它的产品重量**
+
+## 7. 本轮结论
+
+到第 3 轮为止，我对这次对比的最终判断是：
+
+- `nullclaw` 已经具备复刻 `openclaw` 核心体验所需的大部分底层积木，尤其是 agent loop 和 memory backend。
+- 但它还没有把这些积木收敛成 `openclaw` 那种以 session 为中心的 runtime 主链路。
+- 最大短板不是“没有技能”，而是“技能不是 runtime”；不是“没有记忆”，而是“记忆不是产品面”。
+- 最有效的复刻路线，不是继续发明更多 subsystem，而是把现有 `agent + memory + skills + session + plugin/skillforge` 统一接线。
+
+如果下一轮继续推进，最合适的原子任务应该不是再做大而全分析，而是开始把上面 `P0/P1` 路线拆成可验证的小改动项，逐个补主链路。
