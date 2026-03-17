@@ -18,9 +18,17 @@ const ObserverEvent = observability.ObserverEvent;
 const cli_mod = @import("../channels/cli.zig");
 const security = @import("../security/policy.zig");
 const agent_messaging = @import("messaging.zig");
+const session_mod = @import("../session.zig");
+const agent_registry_mod = @import("registry.zig");
 
 const Agent = @import("root.zig").Agent;
 const live_agent_id = "default";
+const local_channel_type = "local";
+
+const LocalSessionMode = enum {
+    single_message,
+    repl,
+};
 
 /// Streaming callback that writes chunks directly to stdout.
 fn cliStreamCallback(_: *anyopaque, chunk: providers.StreamChunk) void {
@@ -37,6 +45,77 @@ fn initLiveMessenger(allocator: std.mem.Allocator, agent_id: []const u8) !agent_
     errdefer messenger.deinit();
     try messenger.ensureRegistered(agent_id);
     return messenger;
+}
+
+fn createLocalSessionKey(
+    allocator: std.mem.Allocator,
+    mode: LocalSessionMode,
+    session_label: ?[]const u8,
+) ![]u8 {
+    if (session_label) |label| {
+        return std.fmt.allocPrint(allocator, "local:{s}", .{label});
+    }
+
+    const ts: u64 = @intCast(@max(0, std.time.nanoTimestamp()));
+    const random_suffix = std.crypto.random.int(u64);
+    const mode_tag = switch (mode) {
+        .single_message => "message",
+        .repl => "repl",
+    };
+    return std.fmt.allocPrint(allocator, "local:{s}:{x}-{x}", .{ mode_tag, ts, random_suffix });
+}
+
+fn formatFrontendSessionTree(
+    allocator: std.mem.Allocator,
+    state: session_mod.FrontendSessionState,
+) ![]u8 {
+    if (state.agent_session_id) |sid| {
+        if (state.parent_agent_session_id) |psid| {
+            return std.fmt.allocPrint(allocator, "Session Tree:\n├── Current: {s}\n└── Parent: {s}\n", .{ sid, psid });
+        }
+        return std.fmt.allocPrint(allocator, "Session Tree:\n├── Current: {s}\n└── (root session)\n", .{sid});
+    }
+    return allocator.dupe(u8, "No active session\n");
+}
+
+fn forkLocalSession(
+    allocator: std.mem.Allocator,
+    session_mgr: *session_mod.SessionManager,
+    session_key: []const u8,
+) !session_mod.FrontendSessionState {
+    const session = try session_mgr.getOrCreate(local_channel_type, session_key);
+
+    session.mutex.lock();
+    defer session.mutex.unlock();
+
+    try session.agent.ensureSessionId();
+
+    const forked_agent = try session.agent.fork();
+    errdefer {
+        forked_agent.deinit();
+        allocator.destroy(forked_agent);
+    }
+
+    session.agent.deinit();
+    session.agent = forked_agent.*;
+    allocator.destroy(forked_agent);
+    session.last_active = std.time.timestamp();
+
+    const info = session.agent.getSessionInfo();
+    var state = session_mod.FrontendSessionState{
+        .session_key = try allocator.dupe(u8, session.session_key),
+        .turn_count = session.turn_count,
+    };
+    errdefer state.deinit(allocator);
+
+    if (info.session_id) |sid| {
+        state.agent_session_id = try allocator.dupe(u8, sid);
+    }
+    if (info.parent_session_id) |sid| {
+        state.parent_agent_session_id = try allocator.dupe(u8, sid);
+    }
+
+    return state;
 }
 
 /// Run the agent in single-message or interactive REPL mode.
@@ -151,26 +230,39 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 
     const supports_streaming = provider_i.supportsStreaming();
 
+    const agent_reg = try allocator.create(agent_registry_mod.AgentRegistry);
+    agent_reg.* = try agent_registry_mod.AgentRegistry.fromConfig(allocator, cfg.multi_agent, &holder);
+    defer {
+        agent_reg.deinit();
+        allocator.destroy(agent_reg);
+    }
+
+    var session_mgr = session_mod.SessionManager.init(allocator, &cfg, agent_reg, tools, mem_opt, obs);
+    session_mgr.policy = &policy;
+    session_mgr.agent_messenger = &agent_messenger;
+    defer session_mgr.deinit();
+
     // Single message mode: nullclaw agent -m "hello"
     if (message_arg) |message| {
+        const local_session_key = try createLocalSessionKey(allocator, .single_message, session_id);
+        defer allocator.free(local_session_key);
+
         try w.print("Sending to {s}...\n", .{cfg.default_provider});
         if (session_id) |sid| {
             try w.print("Session: {s}\n", .{sid});
         }
         try w.flush();
 
-        var agent = try Agent.fromConfig(allocator, &cfg, provider_i, tools, mem_opt, obs);
-        agent.policy = &policy;
-        defer agent.deinit();
-
-        // Enable streaming if provider supports it
         var stream_ctx: u8 = 0;
-        if (supports_streaming) {
-            agent.stream_callback = cliStreamCallback;
-            agent.stream_ctx = @ptrCast(&stream_ctx);
-        }
+        const frontend_opts: session_mod.FrontendTurnOptions = if (supports_streaming)
+            .{
+                .stream_callback = cliStreamCallback,
+                .stream_ctx = @ptrCast(&stream_ctx),
+            }
+        else
+            .{};
 
-        const response = try agent.turn(message);
+        const response = try session_mgr.processFrontendTurn(local_channel_type, local_session_key, message, frontend_opts);
         defer allocator.free(response);
 
         // Check response content to handle both streaming and blocking modes
@@ -233,27 +325,23 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         try w.flush();
     }
 
-    var agent = try Agent.fromConfig(allocator, &cfg, provider_i, tools, mem_opt, obs);
-    agent.policy = &policy;
-    defer agent.deinit();
+    const local_session_key = try createLocalSessionKey(allocator, .repl, session_id);
+    defer allocator.free(local_session_key);
 
-    // Ensure session ID is initialized
-    agent.ensureSessionId() catch {
-        log.warn("Failed to initialize session ID", .{});
-    };
-
-    // Show session info
-    const init_session_info = agent.getSessionInfo();
-    if (init_session_info.session_id) |sid| {
+    var init_state = try session_mgr.getFrontendSessionState(local_channel_type, local_session_key);
+    defer init_state.deinit(allocator);
+    if (init_state.agent_session_id) |sid| {
         try w.print("[Session: {s}]\n", .{sid});
     }
 
-    // Enable streaming if provider supports it
     var stream_ctx: u8 = 0;
-    if (supports_streaming) {
-        agent.stream_callback = cliStreamCallback;
-        agent.stream_ctx = @ptrCast(&stream_ctx);
-    }
+    const frontend_opts: session_mod.FrontendTurnOptions = if (supports_streaming)
+        .{
+            .stream_callback = cliStreamCallback,
+            .stream_ctx = @ptrCast(&stream_ctx),
+        }
+    else
+        .{};
 
     const stdin = std.fs.File.stdin();
     var line_buf: [4096]u8 = undefined;
@@ -277,14 +365,14 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 
         // Handle /tree command - display session tree
         if (std.mem.startsWith(u8, line, "/tree")) {
-            // Ensure session ID is initialized
-            agent.ensureSessionId() catch {
-                try w.print("Error: Failed to initialize session\n", .{});
+            var state = session_mgr.getFrontendSessionState(local_channel_type, local_session_key) catch {
+                try w.print("Error: Failed to load session state\n", .{});
                 try w.flush();
                 continue;
             };
+            defer state.deinit(allocator);
 
-            const tree_str = agent.formatSessionTree(allocator) catch {
+            const tree_str = formatFrontendSessionTree(allocator, state) catch {
                 try w.print("Error: Failed to format session tree\n", .{});
                 try w.flush();
                 continue;
@@ -297,43 +385,26 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 
         // Handle /fork command - create a new branch
         if (std.mem.startsWith(u8, line, "/fork")) {
-            // Ensure session ID is initialized before forking
-            agent.ensureSessionId() catch {
-                try w.print("Error: Failed to initialize session\n", .{});
-                try w.flush();
-                continue;
-            };
-
             try w.print("\nForking session...\n", .{});
             try w.flush();
 
-            // Fork the agent - this creates a new agent with inherited history
-            const forked_agent = agent.fork() catch |err| {
+            // Keep the existing local branch affordance until the durable
+            // session-level fork helper lands in a follow-up task.
+            var forked_state = forkLocalSession(allocator, &session_mgr, local_session_key) catch |err| {
                 try w.print("Error: Failed to fork session: {}\n", .{err});
                 try w.flush();
                 continue;
             };
+            defer forked_state.deinit(allocator);
 
-            // Display the fork info before switching
-            const forked_info = forked_agent.getSessionInfo();
-            if (forked_info.session_id) |sid| {
+            if (forked_state.agent_session_id) |sid| {
                 try w.print("Created new branch: {s}\n", .{sid});
             }
-            if (forked_info.parent_session_id) |psid| {
+            if (forked_state.parent_agent_session_id) |psid| {
                 try w.print("Parent session: {s}\n", .{psid});
             }
             try w.print("\n", .{});
             try w.flush();
-
-            // Deallocate the old agent's heap-allocated resources
-            agent.deinit();
-
-            // Replace the agent with the forked one
-            agent = forked_agent.*;
-
-            // Free the forked agent's heap allocation (we moved ownership)
-            allocator.destroy(forked_agent);
-
             continue;
         }
 
@@ -344,7 +415,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 
             // Check if plan exists
             const plan_file = std.fs.openFileAbsolute(
-                try std.fs.path.join(allocator, &.{ agent.workspace_dir, plan_path }),
+                try std.fs.path.join(allocator, &.{ cfg.workspace_dir, plan_path }),
                 .{},
             ) catch |err| {
                 if (err == error.FileNotFound) {
@@ -378,7 +449,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         // Append to history
         repl_history.append(allocator, allocator.dupe(u8, line) catch continue) catch {};
 
-        const response = agent.turn(line) catch |err| {
+        const response = session_mgr.processFrontendTurn(local_channel_type, local_session_key, line, frontend_opts) catch |err| {
             try w.print("Error: {}\n", .{err});
             try w.flush();
             continue;
@@ -782,6 +853,36 @@ test "cliStreamCallback text delta chunk" {
     try std.testing.expectEqualStrings("hello", chunk.delta);
     try std.testing.expect(!chunk.is_final);
     try std.testing.expectEqual(@as(u32, 2), chunk.token_count);
+}
+
+test "createLocalSessionKey prefixes explicit label" {
+    const key = try createLocalSessionKey(std.testing.allocator, .repl, "sticky");
+    defer std.testing.allocator.free(key);
+
+    try std.testing.expectEqualStrings("local:sticky", key);
+}
+
+test "createLocalSessionKey generates repl-scoped fallback key" {
+    const key = try createLocalSessionKey(std.testing.allocator, .repl, null);
+    defer std.testing.allocator.free(key);
+
+    try std.testing.expect(std.mem.startsWith(u8, key, "local:repl:"));
+}
+
+test "formatFrontendSessionTree renders parent lineage" {
+    const allocator = std.testing.allocator;
+    var state = session_mod.FrontendSessionState{
+        .session_key = try allocator.dupe(u8, "local:demo"),
+        .agent_session_id = try allocator.dupe(u8, "child"),
+        .parent_agent_session_id = try allocator.dupe(u8, "parent"),
+        .turn_count = 2,
+    };
+    defer state.deinit(allocator);
+
+    const tree = try formatFrontendSessionTree(allocator, state);
+    defer allocator.free(tree);
+
+    try std.testing.expectEqualStrings("Session Tree:\n├── Current: child\n└── Parent: parent\n", tree);
 }
 
 test "toggleTuiThemeCommand switches to light theme and marks redraw" {
