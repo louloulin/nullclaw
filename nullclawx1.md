@@ -774,3 +774,183 @@ Memory 最大的问题不是后端能力，而是：
 - 最有效的复刻路线，不是继续发明更多 subsystem，而是把现有 `agent + memory + skills + session + plugin/skillforge` 统一接线。
 
 如果下一轮继续推进，最合适的原子任务应该不是再做大而全分析，而是开始把上面 `P0/P1` 路线拆成可验证的小改动项，逐个补主链路。
+
+## 8. 第 4 轮补证：`nullclaw` 的 agent + memory 主链路已经部分可跑，但 memory tools 和本地 codex provider 都有真实断点
+
+这一轮我不再只看源码，而是在隔离 `HOME` 下给 `nullclaw` 准备了最小配置：
+
+```json
+{
+  "default_provider": "codex-cli",
+  "default_model": "codex-mini-latest",
+  "memory": {
+    "backend": "sqlite",
+    "auto_save": true
+  }
+}
+```
+
+然后直接跑真实二进制 `./zig-out/bin/nullclaw agent` 做两类验证。
+
+### 8.1 成功链路：agent CLI 能启动，memory backend 也会在主链路被真正初始化
+
+实跑结果：
+
+- `HOME=$PWD/.tmp/t5-home ./zig-out/bin/nullclaw agent` 可以成功进入 REPL
+- 输入 `/status` 后，程序返回：
+
+```text
+Model: anthropic/claude-sonnet-4
+History: 0 messages
+Tokens used: 0
+Tools: 21 available
+```
+
+- 退出后，`.tmp/t5-home/.nullclaw/workspace/memory.db` 已实际生成
+- 用 `sqlite3` 查看，库中已经包含 `memories`、`messages`、`sessions`、`memories_fts*`、`memory_embeddings`、`embedding_cache` 等表
+
+这说明此前的静态判断是对的，但也需要细化：
+
+- `src/agent/cli.zig` 的主链路确实会初始化 memory backend，不只是“代码里有接口”
+- SQLite/FTS5/session message schema 也确实会在真实 agent 启动时落盘创建
+- 所以 `nullclaw` 的 memory 底层不是假的，主问题不在 backend，而在 runtime 接线层
+
+对应源码位置：
+
+- `src/agent/cli.zig:123-146` 先构造 tools，再创建 `mem_opt`
+- `src/agent/root.zig:1120-1137` 与 `src/agent/root.zig:1540-1546` 会在 turn 内 autosave user/assistant 内容
+
+### 8.2 失败链路一：真实消息会在 provider 层失败，但 user message 已被 memory autosave
+
+继续实跑：
+
+```bash
+HOME=$PWD/.tmp/t5-home ./zig-out/bin/nullclaw agent -m "Say exactly ping"
+```
+
+实际行为是：
+
+- agent 启动后进入 `thinking`
+- 发生两次 retry
+- 最终报 `CliProcessFailed`
+
+失败后再直接查 SQLite：
+
+```text
+autosave_user_1773711044|conversation|Say exactly ping
+```
+
+这条证据很关键，因为它证明了：
+
+1. `Agent.turn()` 的 autosave 逻辑是真正在主链路执行的
+2. 即使 provider 失败，user message 也已经写入 memory
+3. 因此 `nullclaw` 当前并不是“没有 memory runtime”，而是 memory runtime 与 provider/tool runtime 解耦且接线不完整
+
+### 8.3 失败链路二：`codex-cli` provider 在当前本机环境下已实际失配
+
+本机安装的 CLI 是：
+
+```text
+codex-cli 0.114.0
+```
+
+但 `src/providers/codex_cli.zig:84-89` 仍然调用：
+
+```zig
+const argv = [_][]const u8{
+    CLI_NAME,
+    "--quiet",
+    prompt,
+};
+```
+
+而直接运行 `codex --help` 可见当前 CLI 入口已经是：
+
+- `codex [OPTIONS] [PROMPT]`
+- `codex exec ...`
+
+并且本机直接执行 `codex --quiet "Reply with exactly: OK"` 会返回 `unexpected argument '--quiet'`。
+
+这意味着：
+
+- `nullclaw` 当前的 `codex-cli` provider 不是“理论上可能有问题”，而是已被真实运行证实与当前本机 Codex CLI 协议失配
+- 任何把 `codex-cli` 当作本地离线/近离线验证入口的路径，当前都会在 provider 层失败
+
+### 8.4 真实运行再结合源码后，memory 主链路的断点更清楚了
+
+本轮最重要的新结论不是“memory 不工作”，而是它分成了两层：
+
+#### 1. Agent 自身持有的 memory 是活的
+
+- `src/agent/cli.zig:139-146` 会创建 `mem_opt`
+- `src/agent/root.zig` 在 enrich/autosave 路径会直接用这个 `mem`
+- 真实运行已经证明 `memory.db` 落盘、autosave 入库都成立
+
+#### 2. 暴露给模型的 memory tools 仍然是未注线状态
+
+`src/tools/root.zig:388-399` 里：
+
+```zig
+const mst = try allocator.create(memory_store.MemoryStoreTool);
+mst.* = .{};
+
+const mrt = try allocator.create(memory_recall.MemoryRecallTool);
+mrt.* = .{};
+
+const mft = try allocator.create(memory_forget.MemoryForgetTool);
+mft.* = .{};
+```
+
+也就是：
+
+- agent 的内部 memory backend 已创建
+- 但 `memory_store / memory_recall / memory_forget` 没拿到 backend
+- 所以模型即使看到这些工具，运行时拿到的也是 “not configured” 语义
+
+这正是 `nullclaw` 和 `openclaw` 当前最本质的差异之一：
+
+- `nullclaw` 的 memory 已经进入 agent internals
+- 但还没有完整进入 agent-visible tools/runtime product surface
+
+### 8.5 顺手暴露出的另一个配置面问题：顶层 `default_model` 文案与解析不一致
+
+我这次隔离配置明确写了：
+
+```json
+"default_model": "codex-mini-latest"
+```
+
+但真实 REPL `/status` 仍显示：
+
+```text
+Model: anthropic/claude-sonnet-4
+```
+
+原因从源码也能直接对上：
+
+- `src/config_parse.zig:30-33` 只解析了顶层 `default_provider`
+- 注释明确写着 `default_model parsed below from agents.defaults.model.primary`
+- `src/config_parse.zig:79-90` 只有 `agents.defaults.model.primary` 会写入 `self.default_model`
+
+所以当前产品面还存在一个真实的不一致：
+
+- 配置结构和用户直觉会以为顶层 `default_model` 生效
+- 但运行时实际读取的是另一套更深的字段路径
+
+这个问题虽然不是 memory 本身，但它会直接影响任何基于本地 provider 做 agent/runtime 验证的人。
+
+## 9. 第 4 轮结论
+
+这一轮把此前“memory 接线不完整”的判断，从静态阅读推进到了真实运行证据：
+
+- `nullclaw` 的 agent 主链路确实会初始化并使用 memory backend
+- `memory.db`、FTS5 表、autosave user message 都已经真实工作
+- 但 memory tools 仍未与这个 backend 接通，所以 memory 还不是完整的 agent-visible runtime
+- 同时，本地 `codex-cli` provider 当前也因为 CLI 协议变动而失效，削弱了 `nullclaw` 用本地 provider 做真实 agent 验证的可用性
+
+如果继续下一轮，最值得做的不是重复证明 memory backend 很强，而是继续补下面两个最短闭环：
+
+1. 把 `mem_opt` 注入 `memory_store / memory_recall / memory_forget`
+2. 修复 `codex-cli` provider 对当前 Codex CLI 协议的适配
+
+只有这两步做完，`nullclaw` 才会从“agent internals 有 memory”前进到“agent runtime 真的能稳定使用 memory”。
