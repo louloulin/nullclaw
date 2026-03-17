@@ -1,8 +1,11 @@
 # nullclaw 后续计划 (todo10.md)
 
 **生成日期**: 2026-03-17
-**基于分析**: PROMPT.md 第1-27轮全面分析 + 实跑验证 (含12轮Runtime验证)
+**基于分析**: PROMPT.md 第1-27轮全面分析 + 实跑验证 (含12轮Runtime验证) + 第14-27轮深度分析 + 第25-27轮 session/frontend helper seam 分析
 **当前状态**: P0 全部完成，P1-4 skills_snapshot 已完成，P1-5~P1-10 待处理，测试有2个失败
+**最新更新**: 补充第25-27轮关于 session/frontend helper seam 和 memory session key 传播的深度分析
+
+
 
 ---
 
@@ -240,6 +243,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 1. **[P0-FIX]** 修复 memory tools session key 传播 (阻塞测试)
    - 位置: src/agent/root.zig executeTool()
    - 验证: 2个失败的 session 测试需要通过
+   - 方案: 在 Agent.executeTool() 中将 runtime_session_key 注入临时 ObjectMap
 
 2. **[P1-5]** Skills eligibility 运行时检查
    - 位置: src/skills.zig
@@ -248,6 +252,17 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 3. **[P1-9]** Webchat 接入 SessionManager
    - 位置: src/channels/webchat.zig + src/daemon.zig
    - 验证: WebSocket chat 消息触发 agent turn
+
+4. **[P1-6]** 统一 skills CLI 文案与实现
+   - 位置: src/main.zig + src/skills.zig
+   - 验证: help 与实际行为一致
+
+### 最新 Pattern 追踪
+| Pattern ID | 描述 | 状态 | 优先级 |
+|------------|------|------|--------|
+| mem-1773731266-fa9c | memory tools 需要 session key 传播 | 🔴 阻塞测试 | P0 |
+| mem-1773714539-1332 | webchat 未接入 SessionManager | ⏳ 待实现 | P1 |
+| mem-1773720458-a8ea | /fork 导致 double-free | 🔴 待修复 | P1 |
 
 ### 新增 Pattern 发现
 | Pattern ID | 描述 | 状态 |
@@ -268,6 +283,40 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 | mem-1773730103-f9bf | 需要 borrowed Agent.runtime_session_key 传入 Session 以实现 autosave/recall session 隔离 | ✅ 已修复 |
 | mem-1773731376-b4a7 | Ralph task start 命令不存在，使用 task add 代替 | 🔴 已知限制 |
 | mem-1773729206-57d1 | git index.lock 冲突，需要移除锁文件 | 🔴 已知限制 |
+
+---
+
+## 第14轮深度分析：核心发现总结
+
+基于 PROMPT.md 第10-14轮实跑验证，nullclaw vs openclaw 的核心差异：
+
+### 1. Skills 运行验证 ✅ 已修复
+- **验证方法**: 假 provider 抓包 + 真实 skills install
+- **发现**: `always=true` skill 完整注入 prompt，`always=false` 以 XML 摘要出现
+- **差距**: nullclaw 是 "prompt asset"，openclaw 是 "session-aware runtime snapshot"
+- **修复**: P1-4 skills_snapshot 已完成
+
+### 2. Memory Self-Echo 问题 ✅ 已修复
+- **验证方法**: 假 provider 抓包 request body
+- **发现**: autosave → recall 顺序导致当前消息被回灌为 [Memory context]
+- **根因**: `src/agent/root.zig` 先 store 再 recall
+- **修复**: P0-1 已完成 - 调整 autosave/recall 顺序
+
+### 3. Session 隔离问题 ✅ 已修复
+- **验证方法**: `-s left` / `-s right` 分别运行 + SQLite 查询
+- **发现**: autosave 用 session_id=null，跨 session 污染
+- **根因**: `-s` 只是显示标签，未传入 memory 调用
+- **修复**: P0-2 已完成 - session_id 注入
+
+### 4. Memory Tools 未接线 ✅ 已修复
+- **验证方法**: 强制 tool loop 调用 memory_recall
+- **发现**: 返回 "Memory backend not configured"
+- **根因**: `tools.allTools()` 用 `.{}` 创建，未注入 mem_opt
+- **修复**: P0-3 已完成 - backend 注入
+
+### 5. TUI Memory 路径 ⏳ 部分修复
+- **发现**: TUI 路径 mem_opt 默认为 null
+- **修复**: P0-4 已完成 - SessionManager 统一初始化
 
 ---
 
