@@ -16,6 +16,7 @@ pub const PromptContext = struct {
     workspace_dir: []const u8,
     model_name: []const u8,
     tools: []const Tool,
+    skills_snapshot_json: ?[]const u8 = null, // cached skills snapshot
 };
 
 /// Build the full system prompt from workspace identity files, tools, and runtime context.
@@ -37,7 +38,7 @@ pub fn buildSystemPrompt(
     try buildPlanningSection(w);
 
     // Skills section
-    try appendSkillsSection(allocator, w, ctx.workspace_dir);
+    try appendSkillsSection(allocator, w, ctx.workspace_dir, ctx.skills_snapshot_json);
 
     // Workspace section
     try std.fmt.format(w, "## Workspace\n\nWorking directory: `{s}`\n\n", .{ctx.workspace_dir});
@@ -97,11 +98,22 @@ fn buildPlanningSection(w: anytype) !void {
 /// - always=true skills: full instruction text in the prompt
 /// - always=false skills: XML summary only (agent must use read_file to load)
 /// - unavailable skills: marked with available="false" and missing deps
+/// If skills_snapshot_json is provided, use it instead of rescanning disk.
 fn appendSkillsSection(
     allocator: std.mem.Allocator,
     w: anytype,
     workspace_dir: []const u8,
+    skills_snapshot_json: ?[]const u8,
 ) !void {
+    // If we have a cached snapshot, use it
+    if (skills_snapshot_json) |snapshot| {
+        if (snapshot.len > 0 and !std.mem.eql(u8, snapshot, "[]")) {
+            try renderSkillsFromSnapshot(w, snapshot, workspace_dir);
+            return;
+        }
+    }
+
+    // Fallback: load from disk
     // Two-source loading: workspace skills + ~/.nullclaw/skills/community/
     const home_dir = platform.getHomeDir(allocator) catch null;
     defer if (home_dir) |h| allocator.free(h);
@@ -177,6 +189,117 @@ fn appendSkillsSection(
     if (has_summary) {
         try w.writeAll("</available_skills>\n\n");
     }
+}
+
+/// Render skills from a cached snapshot JSON instead of rescanning disk.
+fn renderSkillsFromSnapshot(w: anytype, snapshot_json: []const u8, workspace_dir: []const u8) !void {
+    // Parse the JSON skills array and render them
+    // Format: [{"name":"...","version":"...","description":"...","always":true,"enabled":true,"available":true,"missing_deps":"","path":"...","instructions":"..."},...]
+
+    // Simple JSON parsing - look for skill objects
+    var pos: usize = 0;
+    while (pos < snapshot_json.len) {
+        // Find next skill object start
+        const obj_start = std.mem.indexOf(u8, snapshot_json[pos..], "{") orelse break;
+        pos += obj_start;
+
+        // Find the matching closing brace
+        var depth: usize = 0;
+        var obj_end = pos;
+        for (snapshot_json[pos..], 0..) |ch, i| {
+            if (ch == '{') depth += 1;
+            if (ch == '}') {
+                depth -= 1;
+                if (depth == 0) {
+                    obj_end = pos + i + 1;
+                    break;
+                }
+            }
+        }
+
+        const skill_obj = snapshot_json[pos..obj_end];
+
+        // Extract fields from the skill object
+        const name = extractJsonString(skill_obj, "name") orelse continue;
+        const description = extractJsonString(skill_obj, "description") orelse "";
+        const instructions = extractJsonString(skill_obj, "instructions") orelse "";
+        const always = extractJsonBool(skill_obj, "always");
+        const available = extractJsonBool(skill_obj, "available");
+        const enabled = extractJsonBool(skill_obj, "enabled");
+        const missing_deps = extractJsonString(skill_obj, "missing_deps") orelse "";
+        const path = extractJsonString(skill_obj, "path") orelse "";
+
+        // Skip disabled skills
+        if (!enabled) continue;
+
+        // Render always=true skills with full instructions
+        if (always and available) {
+            try w.writeAll("## Skills\n\n");
+            try std.fmt.format(w, "### Skill: {s}\n\n", .{name});
+            if (description.len > 0) {
+                try std.fmt.format(w, "{s}\n\n", .{description});
+            }
+            if (instructions.len > 0) {
+                try w.writeAll(instructions);
+                try w.writeAll("\n\n");
+            }
+        } else {
+            // Render summary for always=false or unavailable skills
+            try w.writeAll("## Available Skills\n\n");
+            try w.writeAll("Use the read_file tool to load full skill instructions when needed.\n\n");
+            try w.writeAll("<available_skills>\n");
+
+            if (!available) {
+                try std.fmt.format(
+                    w,
+                    "  <skill name=\"{s}\" description=\"{s}\" available=\"false\" missing=\"{s}\"/>\n",
+                    .{ name, description, missing_deps },
+                );
+            } else {
+                const skill_path = if (path.len > 0) path else workspace_dir;
+                try std.fmt.format(
+                    w,
+                    "  <skill name=\"{s}\" description=\"{s}\" path=\"{s}/SKILL.md\"/>\n",
+                    .{ name, description, skill_path },
+                );
+            }
+
+            try w.writeAll("</available_skills>\n\n");
+            break; // Only render the summary section once
+        }
+
+        pos = obj_end;
+    }
+}
+
+/// Extract a string value from a JSON object.
+fn extractJsonString(json: []const u8, key: []const u8) ?[]const u8 {
+    // Build search pattern at runtime
+    var pattern_buf: [256]u8 = undefined;
+    const pattern = std.fmt.bufPrint(&pattern_buf, "\"{s}\":\"", .{key}) catch return null;
+    const key_pos = std.mem.indexOf(u8, json, pattern) orelse return null;
+    const value_start = key_pos + pattern.len;
+    if (value_start >= json.len) return null;
+
+    var value_end = value_start;
+    while (value_end < json.len) : (value_end += 1) {
+        if (json[value_end] == '"' and (value_end == 0 or json[value_end - 1] != '\\')) {
+            break;
+        }
+    }
+    return json[value_start..value_end];
+}
+
+/// Extract a boolean value from a JSON object.
+fn extractJsonBool(json: []const u8, key: []const u8) bool {
+    // Build search patterns at runtime
+    var true_buf: [256]u8 = undefined;
+    var false_buf: [256]u8 = undefined;
+    const true_pattern = std.fmt.bufPrint(&true_buf, "\"{s}\":true", .{key}) catch return false;
+    const false_pattern = std.fmt.bufPrint(&false_buf, "\"{s}\":false", .{key}) catch return false;
+    if (std.mem.indexOf(u8, json, true_pattern) != null) return true;
+    if (std.mem.indexOf(u8, json, false_pattern) != null) return false;
+    return false;
 }
 
 /// Append a human-readable UTC date/time section derived from the system clock.
@@ -289,7 +412,7 @@ test "appendSkillsSection with no skills produces nothing" {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(allocator);
     const w = buf.writer(allocator);
-    try appendSkillsSection(allocator, w, "/tmp/nullclaw-prompt-test-no-skills");
+    try appendSkillsSection(allocator, w, "/tmp/nullclaw-prompt-test-no-skills", null);
 
     try std.testing.expectEqual(@as(usize, 0), buf.items.len);
 }
@@ -315,7 +438,7 @@ test "appendSkillsSection renders summary XML for always=false skill" {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(allocator);
     const w = buf.writer(allocator);
-    try appendSkillsSection(allocator, w, base);
+    try appendSkillsSection(allocator, w, base, null);
 
     const output = buf.items;
     // Summary skills should appear as self-closing XML tags
@@ -355,7 +478,7 @@ test "appendSkillsSection renders full instructions for always=true skill" {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(allocator);
     const w = buf.writer(allocator);
-    try appendSkillsSection(allocator, w, base);
+    try appendSkillsSection(allocator, w, base, null);
 
     const output = buf.items;
     // Full instructions should be in the output
@@ -400,7 +523,7 @@ test "appendSkillsSection renders mixed always=true and always=false" {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(allocator);
     const w = buf.writer(allocator);
-    try appendSkillsSection(allocator, w, base);
+    try appendSkillsSection(allocator, w, base, null);
 
     const output = buf.items;
     // Full skill should be in ## Skills section
@@ -434,7 +557,7 @@ test "appendSkillsSection renders unavailable skill with missing deps" {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(allocator);
     const w = buf.writer(allocator);
-    try appendSkillsSection(allocator, w, base);
+    try appendSkillsSection(allocator, w, base, null);
 
     const output = buf.items;
     // Should render as unavailable in XML
@@ -472,7 +595,7 @@ test "appendSkillsSection unavailable always=true skill renders in XML not full"
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(allocator);
     const w = buf.writer(allocator);
-    try appendSkillsSection(allocator, w, base);
+    try appendSkillsSection(allocator, w, base, null);
 
     const output = buf.items;
     // Even though always=true, since unavailable it should render as XML summary

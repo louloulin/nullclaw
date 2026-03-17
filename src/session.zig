@@ -30,6 +30,8 @@ const HookContext = hooks.Context;
 const HookExecutor = hooks.HookExecutor;
 const HookName = hooks.HookName;
 const HookRegistry = hooks.HookRegistry;
+const skills_mod = @import("skills.zig");
+const platform = @import("platform.zig");
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Session
@@ -45,12 +47,16 @@ pub const Session = struct {
     turn_count: u64,
     owned_tools: ?[]const Tool = null,
     owned_tools_base_len: usize = 0,
+    skills_snapshot_json: ?[]const u8 = null, // cached skills snapshot
     mutex: std.Thread.Mutex,
 
     pub fn deinit(self: *Session, allocator: Allocator) void {
         self.agent.deinit();
         if (self.owned_tools) |tools| {
             freeOwnedSessionTools(allocator, tools, self.owned_tools_base_len);
+        }
+        if (self.skills_snapshot_json) |snapshot| {
+            allocator.free(snapshot);
         }
         allocator.free(self.agent_id);
         allocator.free(self.session_key);
@@ -130,6 +136,10 @@ pub const SessionManager = struct {
         if (self.sessions.get(session_key)) |session| {
             session.last_active = std.time.timestamp();
             session.agent.hook_registry = self.hook_registry;
+            // Load skills snapshot if not already loaded
+            if (session.skills_snapshot_json == null) {
+                self.loadSkillsSnapshot(session, session_key) catch {};
+            }
             return session;
         }
 
@@ -161,6 +171,7 @@ pub const SessionManager = struct {
         agent.policy = self.policy;
         agent.hook_registry = self.hook_registry;
         agent.runtime_session_key = owned_key;
+        agent.skills_snapshot_json = session.skills_snapshot_json;
 
         session.* = .{
             .agent = agent,
@@ -172,11 +183,15 @@ pub const SessionManager = struct {
             .turn_count = 0,
             .owned_tools = if (agent_toolset.owned) agent_toolset.tools else null,
             .owned_tools_base_len = if (agent_toolset.owned) self.tools.len else 0,
+            .skills_snapshot_json = null,
             .mutex = .{},
         };
         owned_key_active = false;
         owned_agent_id_active = false;
         errdefer session.deinit(self.allocator);
+
+        // Build and persist skills snapshot for new session
+        try self.persistSkillsSnapshot(session, owned_key);
 
         // Restore persisted conversation history from SQLite
         if (self.mem) |mem| {
@@ -280,6 +295,7 @@ pub const SessionManager = struct {
         }
 
         session.agent.runtime_session_key = session.session_key;
+        session.agent.skills_snapshot_json = session.skills_snapshot_json;
 
         self.emitMessageReceivedHook(channel_type, session_key, content);
         const response = try session.agent.turn(content);
@@ -386,6 +402,44 @@ pub const SessionManager = struct {
         setUnsignedHookMeta(&ctx, "duration_secs", duration_secs) catch return;
 
         self.emitHookSync(.session_end, &ctx);
+    }
+
+    /// Build and persist skills snapshot for a new session.
+    fn persistSkillsSnapshot(self: *SessionManager, session: *Session, session_key: []const u8) !void {
+        // Only persist if we have memory backend
+        if (self.mem == null) return;
+
+        const mem = self.mem.?;
+
+        // Get workspace directory from config
+        const workspace_dir = self.config.workspace_dir;
+
+        // Build skills snapshot
+        const snapshot = skills_mod.buildSkillsSnapshot(self.allocator, null, workspace_dir) catch return;
+        defer snapshot.deinit(self.allocator);
+
+        // Store in session
+        session.skills_snapshot_json = try self.allocator.dupe(u8, snapshot.skills_json);
+
+        // Persist to SQLite
+        if (mem.asSqlite()) |sqlite_mem| {
+            sqlite_mem.saveSkillsSnapshot(session_key, snapshot.skills_json) catch {};
+        }
+    }
+
+    /// Load skills snapshot from SQLite for an existing session.
+    fn loadSkillsSnapshot(self: *SessionManager, session: *Session, session_key: []const u8) !void {
+        // Only load if we have memory backend
+        if (self.mem == null) return;
+
+        const mem = self.mem.?;
+
+        if (mem.asSqlite()) |sqlite_mem| {
+            const snapshot_json = sqlite_mem.loadSkillsSnapshot(self.allocator, session_key) catch null;
+            if (snapshot_json) |json| {
+                session.skills_snapshot_json = json;
+            }
+        }
     }
 
     fn emitAgentStartHook(self: *SessionManager, agent_id: []const u8, session_key: []const u8) void {

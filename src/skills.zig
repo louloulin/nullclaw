@@ -44,6 +44,148 @@ pub const SkillManifest = struct {
     requires_env: []const []const u8 = &.{},
 };
 
+/// A serialized snapshot of skills for a session.
+/// This avoids rescanning disk on every prompt construction.
+pub const SkillsSnapshot = struct {
+    skills_json: []const u8, // JSON array of skill data
+    created_at: i64,
+
+    pub fn deinit(self: *const SkillsSnapshot, allocator: std.mem.Allocator) void {
+        allocator.free(self.skills_json);
+    }
+};
+
+/// Build a skills snapshot from the current skills on disk.
+/// This captures the state of skills at session creation time.
+pub fn buildSkillsSnapshot(
+    allocator: std.mem.Allocator,
+    community_base: ?[]const u8,
+    workspace_dir: []const u8,
+) !SkillsSnapshot {
+    const home_dir = platform.getHomeDir(allocator) catch null;
+    defer if (home_dir) |h| allocator.free(h);
+
+    const comm_base = community_base orelse if (home_dir) |h|
+        std.fs.path.join(allocator, &.{ h, ".nullclaw", "skills" }) catch null
+    else
+        null;
+    defer if (comm_base) |cb| allocator.free(cb);
+
+    // Load skills from disk
+    var skill_list: []Skill = undefined;
+    var used_merged = false;
+    if (comm_base) |cb| {
+        skill_list = listSkillsMerged(allocator, cb, workspace_dir) catch
+            blk: {
+            break :blk try listSkills(allocator, workspace_dir);
+        };
+        used_merged = true;
+    } else {
+        skill_list = try listSkills(allocator, workspace_dir);
+    }
+    defer freeSkills(allocator, skill_list);
+
+    if (!used_merged) {
+        for (skill_list) |*skill| {
+            checkRequirements(allocator, skill);
+        }
+    }
+
+    // Serialize to JSON
+    var json_buf: std.ArrayListUnmanaged(u8) = .{};
+    errdefer json_buf.deinit(allocator);
+
+    try json_buf.appendSlice(allocator, "[");
+
+    for (skill_list, 0..) |skill, i| {
+        if (i > 0) try json_buf.append(allocator, ',');
+
+        // Build JSON object for each skill
+        try json_buf.append(allocator, '{');
+
+        // name
+        try json_buf.appendSlice(allocator, "\"name\":");
+        try escapeJsonString(allocator, &json_buf, skill.name);
+
+        // version
+        try json_buf.appendSlice(allocator, ",\"version\":");
+        try escapeJsonString(allocator, &json_buf, skill.version);
+
+        // description
+        try json_buf.appendSlice(allocator, ",\"description\":");
+        try escapeJsonString(allocator, &json_buf, skill.description);
+
+        // author
+        try json_buf.appendSlice(allocator, ",\"author\":");
+        try escapeJsonString(allocator, &json_buf, skill.author);
+
+        // always
+        try json_buf.appendSlice(allocator, ",\"always\":");
+        try json_buf.appendSlice(allocator, if (skill.always) "true" else "false");
+
+        // enabled
+        try json_buf.appendSlice(allocator, ",\"enabled\":");
+        try json_buf.appendSlice(allocator, if (skill.enabled) "true" else "false");
+
+        // available
+        try json_buf.appendSlice(allocator, ",\"available\":");
+        try json_buf.appendSlice(allocator, if (skill.available) "true" else "false");
+
+        // missing_deps
+        try json_buf.appendSlice(allocator, ",\"missing_deps\":");
+        try escapeJsonString(allocator, &json_buf, skill.missing_deps);
+
+        // path
+        try json_buf.appendSlice(allocator, ",\"path\":");
+        try escapeJsonString(allocator, &json_buf, skill.path);
+
+        // instructions (only for always=true skills to save space)
+        if (skill.always) {
+            try json_buf.appendSlice(allocator, ",\"instructions\":");
+            try escapeJsonString(allocator, &json_buf, skill.instructions);
+        }
+
+        try json_buf.append(allocator, '}');
+    }
+
+    try json_buf.append(allocator, ']');
+
+    return SkillsSnapshot{
+        .skills_json = try json_buf.toOwnedSlice(allocator),
+        .created_at = std.time.timestamp(),
+    };
+}
+
+/// Escape a string for JSON output.
+fn escapeJsonString(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), str: []const u8) !void {
+    try buf.append(allocator, '"');
+    for (str) |ch| {
+        switch (ch) {
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
+            else => try buf.append(allocator, ch),
+        }
+    }
+    try buf.append(allocator, '"');
+}
+
+/// Load skills from a serialized snapshot JSON.
+/// Returns null if the JSON is invalid or empty.
+/// Note: Currently unused - snapshot JSON is parsed directly in prompt.zig
+pub fn loadFromSnapshot(_: std.mem.Allocator, snapshot_json: []const u8) !?[]Skill {
+    if (snapshot_json.len == 0 or std.mem.eql(u8, snapshot_json, "[]")) {
+        return null;
+    }
+
+    // Simple JSON parsing - just extract skill names from the JSON array
+    // For now, we'll return empty - the snapshot is primarily for caching
+    // and we'll use the raw JSON in the prompt builder
+    return null;
+}
+
 // ── JSON Parsing (manual, no allocations) ───────────────────────
 
 /// Extract a string field value from a JSON blob (minimal parser — no allocations).

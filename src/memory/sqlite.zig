@@ -39,6 +39,7 @@ pub const SqliteMemory = struct {
         try self_.configurePragmas();
         try self_.migrate();
         try self_.migrateSessionId();
+        try self_.migrateSkillsSnapshot();
         return self_;
     }
 
@@ -171,6 +172,58 @@ pub const SqliteMemory = struct {
         if (rc2 != c.SQLITE_OK) {
             if (err_msg2) |msg| c.sqlite3_free(msg);
         }
+    }
+
+    /// Migration: add skills_snapshot column to sessions table.
+    /// Safe to run repeatedly — ALTER TABLE fails gracefully if column already exists.
+    pub fn migrateSkillsSnapshot(self: *Self) !void {
+        var err_msg: [*c]u8 = null;
+        const rc = c.sqlite3_exec(
+            self.db,
+            "ALTER TABLE sessions ADD COLUMN skills_snapshot TEXT;",
+            null,
+            null,
+            &err_msg,
+        );
+        if (rc != c.SQLITE_OK) {
+            // "duplicate column name" is expected on databases that already have the column
+            if (err_msg) |msg| c.sqlite3_free(msg);
+        }
+    }
+
+    /// Save skills snapshot for a session.
+    pub fn saveSkillsSnapshot(self: *Self, session_id: []const u8, snapshot_json: []const u8) !void {
+        const sql = "INSERT INTO sessions (id, skills_snapshot, created_at, updated_at) " ++
+            "VALUES (?1, ?2, datetime('now'), datetime('now')) " ++
+            "ON CONFLICT(id) DO UPDATE SET skills_snapshot = excluded.skills_snapshot, updated_at = datetime('now')";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 2, snapshot_json.ptr, @intCast(snapshot_json.len), SQLITE_STATIC);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    /// Load skills snapshot for a session. Returns null if not found.
+    pub fn loadSkillsSnapshot(self: *Self, allocator: std.mem.Allocator, session_id: []const u8) !?[]const u8 {
+        const sql = "SELECT skills_snapshot FROM sessions WHERE id = ?";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return null;
+
+        const col_text = c.sqlite3_column_text(stmt, 0);
+        if (col_text == null) return null;
+
+        const text_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+        if (text_len == 0) return null;
+
+        return try allocator.dupe(u8, col_text[0..text_len]);
     }
 
     // ── Memory trait implementation ────────────────────────────────

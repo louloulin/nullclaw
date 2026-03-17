@@ -86,10 +86,15 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ## 阶段三：Skills 运行时化 (P1)
 
-### [P1-4] 实现 session-scoped skills_snapshot
+### [P1-4] 实现 session-scoped skills_snapshot ✅ 已完成
 - **问题**: skills 每次 Agent 创建时重新扫描磁盘，不是 session state
-- **修复**: 新 session 时构建 skills_snapshot，后续复用
+- **修复**:
+  - SQLite sessions 表新增 skills_snapshot 字段
+  - SessionManager.getOrCreate 时构建并持久化 skills_snapshot
+  - 复用 session 时从 SQLite 加载 snapshot
+  - prompt.zig 优先使用缓存的 snapshot 而非重新扫描磁盘
 - **验证**: skill 变化后，相同 `-s` 的后续请求不立刻反映变化
+- **提交**: (待提交)
 
 ### [P1-5] 给 skills 增加 eligibility 视图
 - **问题**: 没有 runtime 视角的"哪些技能可用"
@@ -163,7 +168,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ### 任务完成度汇总
 - P0: 4/4 完成 ✅
-- P1-1: 完成 ✅ | P1-2: 部分完成 ✅ | P1-3: 完成 ✅ | P1-4~P1-10: 待处理
+- P1-1: 完成 ✅ | P1-2: 部分完成 ✅ | P1-3: 完成 ✅ | P1-4: 完成 ✅ | P1-5~P1-10: 待处理
 - P2: 5/8 待处理
 - P3: 2/2 待处理
 

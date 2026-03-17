@@ -338,6 +338,10 @@ pub const Agent = struct {
     /// Owned by the surrounding SessionManager/Session, never freed here.
     runtime_session_key: ?[]const u8 = null,
 
+    /// Borrowed skills snapshot JSON for session-scoped skills caching.
+    /// Owned by the surrounding Session/SessionManager, never freed here.
+    skills_snapshot_json: ?[]const u8 = null,
+
     /// Event emitter for event-driven architecture (pi-mono alignment).
     event_emitter: EventEmitter,
 
@@ -1083,6 +1087,7 @@ pub const Agent = struct {
                 .workspace_dir = self.workspace_dir,
                 .model_name = self.model_name,
                 .tools = self.tools,
+                .skills_snapshot_json = self.skills_snapshot_json,
             });
             defer self.allocator.free(system_prompt);
 
