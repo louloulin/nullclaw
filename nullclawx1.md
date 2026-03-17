@@ -3568,3 +3568,187 @@ pub fn takePendingPromptArtifacts(self: *Agent) ?prompt.PromptArtifacts
 所以这轮分析后，我会把 P2 的真正要求收束成一句话：
 
 **`nullclaw` 的 persisted `system_prompt_report` 只有在“下一轮 warning dedupe”和“至少一个统一 session 入口的 diagnostics 命令”都开始消费它时，才算真正进入 runtime contract。**
+
+## 23. CLI/TUI 真要统一接入 `SessionManager`，最小 seam 其实是“统一 durable session_key + 前端薄适配层”
+
+### 23.1 先看三条真实 probe：`agent -s` 现在还不是 runtime session
+
+这一轮我没有只停在代码阅读，而是直接跑了三组本地 probe：
+
+1. **单消息模式**
+   - `./zig-out/bin/nullclaw agent -s seam-check-a -m "Reply with exactly OK."`
+   - `./zig-out/bin/nullclaw agent -s seam-check-b -m "Reply with exactly OK."`
+   - 两次都打印了 `Session: seam-check-*`，也都真实返回 `OK`
+   - 但随后查询 `~/.nullclaw/workspace/memory.db`：
+     `select count(*) from messages where session_id in ('seam-check-a','seam-check-b');`
+     返回是 `0`
+   - 这说明单消息模式里的 `-s` 目前只是 stdout label，根本没进入 transcript/session runtime
+
+2. **REPL 模式**
+   - `printf 'exit\n' | ./zig-out/bin/nullclaw agent -s seam-repl`
+   - 启动画面先打印 `Session: seam-repl`
+   - 随后又打印 `[Session: 0069b8d1de.a4c1b676b6ff788f]`
+   - 也就是说 REPL 里同时存在两套 session 概念：
+     用户传入的 `-s` 标签，和 `Agent.ensureSessionId()` 现场生成的随机 session id
+
+3. **TUI 模式**
+   - `./zig-out/bin/nullclaw agent --tui -s seam-check-tui`
+   - 欢迎屏真实显示的是 `Session: 0069b8d1cb.0eea1107793b4675`
+   - 不是传入的 `seam-check-tui`
+   - 这和 `runTuiMode(allocator, _session_id)` 里直接 `_ = _session_id;` 完全一致
+
+所以从真实行为看，`nullclaw agent -s ...` 现在还没有形成统一的 runtime contract：
+
+- 单消息模式只是打印标签
+- REPL 同时挂着“用户标签”和“Agent 随机 session”
+- TUI 直接丢掉传入 session
+
+### 23.2 代码上，CLI/TUI 目前确实各自复制 bootstrap，却在最后绕开了 `SessionManager`
+
+这和 `src/agent/cli.zig` 的真实接线完全对得上：
+
+1. **单消息模式**
+   - 会加载 config、建 policy、建 tools、建 memory、建 messenger
+   - 但最后仍是 `var agent = try Agent.fromConfig(...)`
+   - 随后直接 `agent.turn(message)`
+
+2. **REPL 模式**
+   - 同样先建好 tools/memory
+   - 然后也是单独 `Agent.fromConfig(...)`
+   - 再用 `agent.ensureSessionId()` 现场生成随机 id
+
+3. **TUI 模式**
+   - `runTuiMode(..., _session_id)` 明确丢弃 CLI 传入的 session
+   - `memory_path: ?[]const u8 = null`，因此这条路径甚至比 CLI 更短路，连 memory backend 都没启
+   - 之后仍然是本地 `Agent.fromConfig(...)` + `agent.turn(text)`
+
+反过来看，`src/channel_loop.zig`、`src/main.zig`、`src/gateway.zig` 已经是另一套事实：
+
+- 它们都在 runtime 初始化时创建 `AgentRegistry + tools + mem + AgentMessenger + SessionManager`
+- 真实消息入口统一走 `session_mgr.processMessage(...)`
+
+所以问题不是“仓库里没有 `SessionManager`”，而是：
+
+**CLI/TUI 复制了前半段 runtime bootstrap，却在最后一跳退回了 per-process `Agent`。**
+
+### 23.3 这也解释了为什么 `session_meta`、skills snapshot、persisted report 现在只可能在 gateway/channel path 成立
+
+前面几轮已经确认，未来真正要持久化并恢复的，不只是 transcript，还有：
+
+- `skills_snapshot_json`
+- `system_prompt_report_json`
+- session-scoped memory/autosave
+- `/context` / warning dedupe 这类 persisted diagnostics consumer
+
+如果 CLI/TUI 继续绕过 `SessionManager`，这些 contract 会自动分裂成两套：
+
+1. **gateway/channel path**
+   - 有统一 `session_key`
+   - 有 transcript restore
+   - 未来也最容易先接上 `session_meta`
+
+2. **CLI/TUI path**
+   - 继续只靠现场 `Agent` 内存态
+   - `-s` 不是 durable session key
+   - TUI 连 memory 都没打开
+   - persisted report / skills snapshot 即使落库，也不会被这里消费
+
+所以 CLI/TUI 接线不是“顺手收尾”，而是 session contract 真正成立的前置条件。
+
+### 23.4 但最小 seam 也不是“把 `Agent.fromConfig()` 全量替换成 `SessionManager.processMessage()`”这么简单
+
+如果只是看单消息模式，这件事看起来很像一行替换；但一到 REPL/TUI，就会遇到三个真实附加需求：
+
+1. **TUI 需要 streaming callback**
+   - 当前流式输出是直接绑在 `agent.stream_callback`
+   - `SessionManager.processMessage()` 现在只返回最终字符串，没有前端级 streaming 配置 seam
+
+2. **REPL/TUI 还在消费 `Agent.session_id` 这一套本地状态**
+   - `/tree`、`/fork`、欢迎信息都在读 `agent.getSessionInfo()`
+   - 这套 id 其实更像“agent branch id”，不是 durable session key
+
+3. **TUI 还有 UI-only slash 命令**
+   - `/theme` 本来就应该是前端本地命令
+   - `/clear` 现在更糟：它只清 `chat_view`，并不清 `Agent` history，更不会清 persisted transcript/meta
+
+这说明最小 seam 必须把两类状态分开：
+
+- **durable session_key**：给 transcript/memory/skills snapshot/system_prompt_report 用
+- **frontend-local agent state**：给 streaming/tree/fork/theme 这类 UI affordance 用
+
+不能再让 `-s`、`Agent.session_id`、TUI chat_view 清空行为继续互相冒充同一个 session 概念。
+
+### 23.5 因此最小实现更像“三步拆线”，而不是“改一个构造函数”
+
+我现在更倾向下面这条最小路线：
+
+1. **先抽一个 CLI/TUI 共用的 local session runtime builder**
+   - 把 `src/agent/cli.zig` 里重复的 config/policy/tools/memory/observer/messenger/bootstrap 提出来
+   - 输出物不是单个 `Agent`，而是：
+     - `AgentRegistry`
+     - `AgentMessenger`
+     - `SessionManager`
+     - 以及前端需要的只读 runtime context
+   - 这条 builder 最好直接对齐 `channel_loop`/`gateway` 现有初始化形状，而不是再造第三套 runtime bootstrap
+
+2. **把 `-s` 正式收敛成 durable `session_key`**
+   - 单消息、REPL、TUI 都用同一套 namespace
+   - 最小更合理的是统一成类似 `local:<label>` 的 key，而不是继续拆成 `cli:` / `tui:` 两套
+   - 这样 `nullclaw agent -s foo` 和 `nullclaw agent --tui -s foo` 才会恢复同一份 transcript/meta，而不是人为制造前端维度的 split-brain
+
+3. **在 `SessionManager` 上补一条极窄的前端适配 seam**
+   - 普通文本 turn 与 session-slash 命令继续走 `processMessage(...)`
+   - 但前端还需要一条更窄的 seam 处理：
+     - 设置/清理 `stream_callback`
+     - 读取当前 `Agent.session_id` 供 `/tree`/欢迎文案展示
+     - 必要时执行 `/fork`
+   - 这条 seam 应该是显式 helper 或 callback wrapper，不要让 CLI/TUI 重新直接接管 `session.agent.turn(...)` 的整条持久化逻辑
+
+换句话说，最小接线不是“不要 `Agent`”，而是：
+
+**让 `SessionManager` 重新成为唯一的 session 事实来源，让前端只保留 UI 适配权。**
+
+### 23.6 对 TUI 来说，最容易漏掉的是 `/clear`，它必须跟 `/new` 的 session 语义重新对齐
+
+TUI 现在最大的假象不是 `-s`，而是 `/clear`：
+
+- help 文案写的是 “Clear chat”
+- 实际实现只是 `app.chat_view.clear()`
+- 不会清 `Agent.history`
+- 不会清 SQLite transcript
+- 更不会清未来的 `session_meta`
+
+如果 CLI/TUI 真要统一进 `SessionManager`，这条命令不能继续保持现在的语义模糊状态。
+
+最小可行做法只有两种：
+
+1. 把 `/clear` 直接改成 `/new` 的 alias
+2. 保留 `/clear` 为纯 UI 清屏，但必须显式新增 `/new`，并把帮助文案改清楚
+
+如果不处理这件事，那么哪怕 `SessionManager` 接进来了，TUI 仍然会在“用户以为 reset 了 session，实际上只清了屏幕”这一点上继续制造 split-brain。
+
+### 23.7 推荐的落地顺序应该是：单消息/REPL 先统一，TUI 第二步，再往上接 diagnostics
+
+如果按风险和收益排序，我会建议：
+
+1. **先统一单消息模式**
+   - 最容易验证
+   - 也最容易直接证明 `-s` 真正进入 transcript/session restore
+
+2. **再统一 REPL**
+   - 把 `Session: <用户标签>` 和 `[Session: <随机 agent id>]` 这两个概念拆开
+   - 前者变成 durable session key，后者只保留为 branch/local agent info
+
+3. **最后统一 TUI**
+   - 接上 memory backend
+   - 接上 streaming adapter
+   - 处理 `/clear` vs `/new`
+   - 再决定 `/tree`/`/fork` 是继续保留还是变成显式 session helper
+
+做完这三步后，CLI/TUI/gateway 才会真的共享同一个 session substrate；那时再把 `skills_snapshot`、`system_prompt_report`、`/context` diagnostics 压上去，才不会继续分叉。
+
+### 23.8 所以这一轮的最小结论可以压成一句话
+
+`nullclaw` 的 CLI/TUI 统一接入 `SessionManager`，最小并不是“把某几个 `Agent.fromConfig` 改成 `SessionManager.processMessage`”，而是：
+
+**先把 `-s` 收敛成跨单消息/REPL/TUI 共享的 durable `session_key`，再在 `SessionManager` 上补一条只服务 streaming/tree/fork/UI 命令的薄适配 seam，让前端不再拥有第二套 session 事实来源。**
