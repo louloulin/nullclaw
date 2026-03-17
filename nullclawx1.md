@@ -2369,3 +2369,149 @@ autosave_assistant_1773713486|daily|<null>|gateway-probe-ok-3
 - 而是它已经把 `skills` 变成 session store 里的持久化 runtime state
 - `nullclaw` 下一步若真要向它收敛，最小正确动作不是继续增强 `prompt.zig`
 - 而是补出一层轻量但真实存在的 `session_meta / skills_snapshot` contract
+
+## 17. 再把 `memory` 这条线收紧一点：`openclaw` 的 memory 真正是 session runtime contract，`nullclaw` 目前还是 split-session
+
+前面第 2、12、13、15、16 节已经分别讲了：
+
+- `openclaw` 的 memory manager / tool path 很完整
+- `nullclaw` 的真实运行里已经暴露出 cross-session memory pollution
+- `nullclaw` 的 session runtime 和 `skills snapshot` contract 仍未统一
+
+这一轮我只补一件更具体的事：`openclaw` 到底是怎么把 memory 绑到 session runtime 上的，以及这条 contract 对照 `nullclaw` 目前到底缺了哪一层。
+
+### 17.1 `openclaw` 的 memory tool 从一开始就不是“全局 backend 工具”，而是带着 `agentSessionKey` 创建的
+
+`../openclaw/src/agents/tools/memory-tool.ts` 的接线顺序非常明确：
+
+1. `createMemorySearchTool(...)` / `createMemoryGetTool(...)` 接收 `agentSessionKey`
+2. `resolveMemoryToolContext(...)` 先用这个 key 调 `resolveSessionAgentId(...)`
+3. 然后再决定当前 agent 是否启用了 memory search
+4. 真正执行时，`memory.manager.search(query, { ..., sessionKey: options.agentSessionKey })`
+
+这说明在 `openclaw` 里：
+
+- memory tool 的作用域不是“某个全局 memory backend”
+- 而是“某个 agent 在某个 session 里的 memory 视图”
+
+连 tool description 都把这个 contract 写死了：
+
+- `memory_search` 默认面向 `MEMORY.md + memory/*.md`
+- 并且可选纳入 `session transcripts`
+- 当 embeddings/provider 挂掉时，返回的不是模糊报错，而是带 `disabled/unavailable/error/warning/action` 的结构化结果
+
+`memory-tool.test-helpers.ts` 也进一步说明这不是旁路能力：测试 helper 创建 tool 时直接透传 `agentSessionKey`，说明 tool API 本身就把 session 视为一等输入。
+
+### 17.2 `openclaw` 的 memory manager 不只是“查询时带 sessionKey”，而是直接订阅 session transcript 更新
+
+这一点比我前几轮的判断还更重要。
+
+`../openclaw/src/memory/manager.ts` 在 `MemoryIndexManager` 构造阶段就会：
+
+- `ensureWatcher()`
+- `ensureSessionListener()`
+- `ensureIntervalSync()`
+
+而真正的 session 接线在 `../openclaw/src/memory/manager-sync-ops.ts`：
+
+- `ensureSessionListener()` 通过 `onSessionTranscriptUpdate(...)` 订阅 session transcript 变更
+- 收到 update 后先 `scheduleSessionDirty(sessionFile)`
+- 达到阈值后把对应 transcript 记进 `sessionsDirtyFiles`
+- 后续 `sync(...)` / `syncSessionFiles(...)` 只重建脏掉的 session transcript，而不是每次全量扫
+
+这意味着 `openclaw` 的 memory session contract 至少有四层：
+
+1. tool creation 带 `agentSessionKey`
+2. search 调用带 `sessionKey`
+3. transcript append 会发 session update event
+4. memory index manager 会按脏 session file 做增量同步
+
+也就是说，session transcript 不是 memory 事后的“数据源之一”，而是 runtime 中被主动监听和增量消费的对象。
+
+### 17.3 相关测试锁死的也不是“能搜到东西”，而是 session transcript 如何进入 memory runtime
+
+这一轮读 `../openclaw/src/memory/index.test.ts` 后，这条 contract 又更具体了一些。
+
+测试已经明确覆盖：
+
+- `sources: ["sessions"] + experimental.sessionMemory = true` 时，session transcripts 会真的进入 source counts
+- `targets explicit session files during post-compaction sync` 时，只会重建指定的 transcript 文件，其他 dirty session file 会继续留在 `sessionsDirtyFiles`
+
+这类测试在验证的不是“memory backend 可用”，而是：
+
+- session transcript 是可单独追踪的 memory source
+- runtime 可以按 session file 做 targeted sync
+- compaction / transcript 变动和 memory indexing 是接在一起的
+
+这比 `nullclaw` 当前的状态强很多，因为 `nullclaw` 现在虽然也有：
+
+- `messages` 表
+- `memories` 表
+- `SessionManager`
+
+但这三者之间还没有形成统一的 session-aware memory runtime。
+
+### 17.4 再回头看 `nullclaw`，它缺的不是 backend，而是同一条 session key 没有贯穿 transcript / autosave / recall / tools
+
+这一点在代码层面对照非常干净。
+
+`nullclaw` 这边已经有不少看起来“像是快完成”的部件：
+
+- `src/session.zig`
+  - `SessionManager.getOrCreate(...)` 会按 `session_key` 复用 `Agent`
+  - `processMessage(...)` 会把 user/assistant transcript 落到 SQLite `messages`
+- `src/memory/root.zig`
+  - vtable 原生支持 `session_id`
+- `src/memory/sqlite.zig`
+  - `store/recall/list` 都真正实现了 `session_id` 过滤
+
+但真正进 turn path 后，session contract 立刻断掉：
+
+1. `src/agent/root.zig`
+   - autosave user 时 `mem.store(..., null)`
+   - autosave assistant 时 `mem.store(..., null)`
+2. `src/agent/memory_loader.zig`
+   - `mem.recall(..., null)`
+3. `src/tools/root.zig`
+   - `memory_store` / `memory_recall` / `memory_forget` 仍然用 `.{}`
+   - 连 backend 都没有注进去
+
+更微妙的一点是，`src/agent/root.zig` 虽然自己也有 `session_id` / `parent_session_id` 字段，但这套字段目前主要服务于 CLI 展示和 fork tree；`SessionManager` 并没有把它变成 transcript/memory/tools 共用的 runtime key。
+
+所以把这轮代码阅读和第 12/13 节的真实运行证据合在一起后，结论会更精确：
+
+- `nullclaw` 不是完全没有 session-aware memory 能力
+- 而是只有 transcript persistence 真正吃到了 `session_key`
+- autosave / recall / memory tools 仍然在 session 外运行
+- 因此形成了一个很别扭的 split-session runtime：
+  - transcript 是按 session 隔离的
+  - memory 却还在跨 session 混流
+
+### 17.5 `openclaw` 比 `nullclaw` 多出来的关键，不只是更多 memory 功能，而是“一份 session key 贯穿到底”
+
+如果把两边都压缩成最小抽象，我现在会这么描述：
+
+`openclaw` 的 memory contract：
+
+1. 有统一的 `agentSessionKey`
+2. tool、prompt 规范、search manager、session transcript event、incremental sync 都围着这一个 key 转
+3. backend fallback（QMD -> builtin）也不打破这条 contract
+
+`nullclaw` 的当前状态：
+
+1. 有 `session_key`
+2. 但只在 `SessionManager/messages` 这一半链路里生效
+3. 进入 `Agent.turn()` 后，memory contract 退化成 `session_id = null`
+4. tools 甚至还没拿到 backend
+
+所以这轮之后，`memory` 方向的复刻优先级也可以收得更窄一些：
+
+1. 不是先扩新的 memory backend
+2. 不是先做更复杂的 recall ranking
+3. 而是先让 **同一个 runtime session key** 同时进入：
+   - transcript persistence
+   - autosave
+   - recall enrichment
+   - `memory_*` tools
+
+只有这一步成立之后，`nullclaw` 的 memory 才会从“后端能力存在，但 runtime contract 是裂开的”，收敛到接近 `openclaw` 的 session-aware memory runtime。
