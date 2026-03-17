@@ -1101,7 +1101,17 @@ pub const Agent = struct {
             self.has_system_prompt = true;
         }
 
+        // Enrich message with memory context (always returns owned slice; ownership → history)
+        // NOTE: Must happen BEFORE autosave to avoid same-turn self-echo
+        const enriched = if (self.mem) |mem|
+            try memory_loader.enrichMessage(self.allocator, mem, user_message, self.runtime_session_key)
+        else
+            try self.allocator.dupe(u8, user_message);
+        var free_enriched_on_error = true;
+        errdefer if (free_enriched_on_error) self.allocator.free(enriched);
+
         // Auto-save user message to memory (timestamp-based key to avoid overwriting)
+        // NOTE: Must happen AFTER memory recall to avoid same-turn self-echo
         if (self.auto_save) {
             if (self.mem) |mem| {
                 const ts = @as(u64, @intCast(std.time.timestamp()));
@@ -1112,14 +1122,6 @@ pub const Agent = struct {
                 }
             }
         }
-
-        // Enrich message with memory context (always returns owned slice; ownership → history)
-        const enriched = if (self.mem) |mem|
-            try memory_loader.enrichMessage(self.allocator, mem, user_message, self.runtime_session_key)
-        else
-            try self.allocator.dupe(u8, user_message);
-        var free_enriched_on_error = true;
-        errdefer if (free_enriched_on_error) self.allocator.free(enriched);
 
         // Emit message_start event (pi-mono style)
         const user_msg = observability.AgentMessage{
