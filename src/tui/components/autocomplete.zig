@@ -134,6 +134,8 @@ pub fn getSlashCommands() []const []const u8 {
     return &[_][]const u8{
         "/help",
         "/clear",
+        "/new",
+        "/theme",
         "/model",
         "/session",
         "/fork",

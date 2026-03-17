@@ -28,6 +28,7 @@ const local_channel_type = "local";
 const LocalSessionMode = enum {
     single_message,
     repl,
+    tui,
 };
 
 /// Streaming callback that writes chunks directly to stdout.
@@ -61,6 +62,7 @@ fn createLocalSessionKey(
     const mode_tag = switch (mode) {
         .single_message => "message",
         .repl => "repl",
+        .tui => "tui",
     };
     return std.fmt.allocPrint(allocator, "local:{s}:{x}-{x}", .{ mode_tag, ts, random_suffix });
 }
@@ -76,6 +78,35 @@ fn formatFrontendSessionTree(
         return std.fmt.allocPrint(allocator, "Session Tree:\n├── Current: {s}\n└── (root session)\n", .{sid});
     }
     return allocator.dupe(u8, "No active session\n");
+}
+
+fn buildTuiSessionBanner(
+    allocator: std.mem.Allocator,
+    intro: []const u8,
+    model_name: []const u8,
+    tools_len: usize,
+    state: *const session_mod.FrontendSessionState,
+) ![]u8 {
+    const branch_id = state.agent_session_id orelse "(uninitialized)";
+    return std.fmt.allocPrint(allocator,
+        \\{s}
+        \\
+        \\Session: {s}
+        \\Branch: {s}
+        \\Model: {s}
+        \\Tools loaded: {d}
+        \\
+        \\Type your message and press Enter to send.
+        \\Press Ctrl+C to exit.
+        \\
+        \\Commands:
+        \\  /new - Reset the current session
+        \\  /clear - Clear visible chat only
+        \\  /theme - Toggle dark/light theme
+        \\  /tree - Display session tree
+        \\  /fork - Create a new session branch
+        \\  /help - Show this help
+    , .{ intro, state.session_key, branch_id, model_name, tools_len });
 }
 
 fn forkLocalSession(
@@ -134,6 +165,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     // Parse agent-specific flags
     var message_arg: ?[]const u8 = null;
     var session_id: ?[]const u8 = null;
+    var tui_mode = false;
     {
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
@@ -145,10 +177,12 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
                 i += 1;
                 session_id = args[i];
             } else if (std.mem.eql(u8, arg, "--tui")) {
-                // TUI mode - run the TUI
-                return runTuiMode(allocator, session_id);
+                tui_mode = true;
             }
         }
+    }
+    if (tui_mode) {
+        return runTuiMode(allocator, session_id);
     }
 
     // Create a noop observer
@@ -532,9 +566,7 @@ fn tuiStreamCallback(ctx: *anyopaque, chunk: providers.StreamChunk) void {
 }
 
 /// Run the agent in full TUI mode
-pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void {
-    _ = _session_id;
-
+pub fn runTuiMode(allocator: std.mem.Allocator, session_id: ?[]const u8) !void {
     var out_buf: [4096]u8 = undefined;
     var bw = std.fs.File.stdout().writer(&out_buf);
     const w = &bw.interface;
@@ -546,11 +578,12 @@ pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void 
     };
     defer cfg.deinit();
 
-    // Resolve API key
-    const resolved_api_key = cfg.defaultProviderKey() orelse {
-        log.err("No API key found for default provider '{s}'", .{cfg.default_provider});
-        return error.MissingApiKey;
-    };
+    const resolved_api_key = providers.resolveApiKeyFromConfig(
+        allocator,
+        cfg.default_provider,
+        cfg.providers,
+    ) catch null;
+    defer if (resolved_api_key) |k| allocator.free(k);
 
     // Create provider via centralized ProviderHolder (concrete struct lives on the stack)
     var provider_holder = providers.ProviderHolder.fromConfig(allocator, cfg.default_provider, resolved_api_key);
@@ -601,34 +634,32 @@ pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void 
     });
     defer tools_mod.freeTools(allocator, tools);
 
-    // Initialize memory (optional)
-    const memory_path: ?[]const u8 = null;
     var mem_opt: ?Memory = null;
     defer if (mem_opt) |*m| m.destroy(allocator);
-
-    if (memory_path) |mp| {
-        mem_opt = Memory.init(allocator, mp, null) catch |err| {
-            log.warn("Failed to initialize memory: {}", .{err});
-            null;
-        };
-    }
+    const db_path = try std.fs.path.joinZ(allocator, &.{ cfg.workspace_dir, "memory.db" });
+    defer allocator.free(db_path);
+    if (memory_mod.createMemory(allocator, cfg.memory.backend, db_path)) |mem| {
+        mem_opt = mem;
+    } else |_| {}
 
     // Create observer
     var noop = observability.NoopObserver{};
     const obs = noop.observer();
 
-    // Initialize Agent
-    var agent = try Agent.fromConfig(allocator, &cfg, provider_i, tools, mem_opt, obs);
-    agent.policy = &policy;
-    defer agent.deinit();
-
-    // Ensure session ID is initialized
-    agent.ensureSessionId() catch {
-        log.warn("Failed to initialize session ID", .{});
-    };
-
     // Check if provider supports streaming
     const supports_streaming = provider_i.supportsStreaming();
+
+    const agent_reg = try allocator.create(agent_registry_mod.AgentRegistry);
+    agent_reg.* = try agent_registry_mod.AgentRegistry.fromConfig(allocator, cfg.multi_agent, &provider_holder);
+    defer {
+        agent_reg.deinit();
+        allocator.destroy(agent_reg);
+    }
+
+    var session_mgr = session_mod.SessionManager.init(allocator, &cfg, agent_reg, tools, mem_opt, obs);
+    session_mgr.policy = &policy;
+    session_mgr.agent_messenger = &agent_messenger;
+    defer session_mgr.deinit();
 
     // Initialize terminal for TUI mode
     try tui_mod.initTty();
@@ -639,43 +670,31 @@ pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void 
     defer app.deinit();
 
     // Setup TUI stream context
-    var tui_stream_ctx: TuiStreamContext = undefined;
-    if (supports_streaming) {
-        tui_stream_ctx = TuiStreamContext.init(&app, allocator);
-        defer tui_stream_ctx.deinit();
-        agent.stream_callback = tuiStreamCallback;
-        agent.stream_ctx = @ptrCast(&tui_stream_ctx);
-    }
+    var tui_stream_ctx = TuiStreamContext.init(&app, allocator);
+    defer tui_stream_ctx.deinit();
 
-    // Show welcome message in chat
-    const init_session_info = agent.getSessionInfo();
-    var welcome_buf: [512]u8 = undefined;
-    const welcome_msg = if (init_session_info.session_id) |sid|
-        try std.fmt.bufPrint(&welcome_buf,
-            \\Welcome to NullClaw TUI Mode!
-            \\
-            \\Session: {s}
-            \\Model: {s}
-            \\Tools loaded: {d}
-            \\
-            \\Type your message and press Enter to send.
-            \\Press Ctrl+C to exit.
-            \\
-            \\Commands:
-            \\  /clear - Clear chat
-            \\  /theme - Toggle dark/light theme
-        , .{ sid, cfg.default_model orelse "(default)", tools.len })
+    const frontend_opts: session_mod.FrontendTurnOptions = if (supports_streaming)
+        .{
+            .stream_callback = tuiStreamCallback,
+            .stream_ctx = @ptrCast(&tui_stream_ctx),
+        }
     else
-        \\Welcome to NullClaw TUI Mode!
-        \\
-        \\Type your message and press Enter to send.
-        \\Press Ctrl+C to exit.
-        \\
-        \\Commands:
-        \\  /clear - Clear chat
-        \\  /theme - Toggle dark/light theme
-    ;
+        .{};
 
+    const local_session_key = try createLocalSessionKey(allocator, .tui, session_id);
+    defer allocator.free(local_session_key);
+
+    var init_state = try session_mgr.getFrontendSessionState(local_channel_type, local_session_key);
+    defer init_state.deinit(allocator);
+
+    const welcome_msg = try buildTuiSessionBanner(
+        allocator,
+        "Welcome to NullClaw TUI Mode!",
+        cfg.default_model orelse "(default)",
+        tools.len,
+        &init_state,
+    );
+    defer allocator.free(welcome_msg);
     try app.chat_view.addMessage(.assistant, welcome_msg);
 
     // Initial render
@@ -706,7 +725,15 @@ pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void 
             if (text.len > 0) {
                 // Handle slash commands
                 if (std.mem.startsWith(u8, text, "/")) {
-                    try handleSlashCommand(&app, &agent, allocator, text);
+                    try handleTuiSlashCommand(
+                        &app,
+                        &session_mgr,
+                        allocator,
+                        local_session_key,
+                        cfg.default_model orelse "(default)",
+                        tools.len,
+                        text,
+                    );
                 } else {
                     // Add user message to chat
                     try app.chat_view.addMessage(.user, text);
@@ -716,8 +743,8 @@ pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void 
                     app.setStreaming(true);
                     app.updateTool("processing");
 
-                    const response = agent.turn(text) catch |err| {
-                        try app.chat_view.addMessage(.assistant, try std.fmt.allocPrint(allocator, "Error: {}", .{err}));
+                    const response = session_mgr.processFrontendTurn(local_channel_type, local_session_key, text, frontend_opts) catch |err| {
+                        try addTuiAssistantFormattedMessage(&app, allocator, "Error: {}", .{err});
                         app.setStreaming(false);
                         app.updateTool(null);
                         continue;
@@ -726,11 +753,6 @@ pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void 
 
                     app.setStreaming(false);
                     app.updateTool(null);
-
-                    // Display tool results if any (Phase 3.6.3)
-                    if (agent.last_tool_results) |tool_results| {
-                        try app.chat_view.addMessage(.assistant, tool_results);
-                    }
 
                     // Check response content to handle both streaming and blocking modes
                     // Agent may use blocking mode even when streaming is supported (e.g., when tools are available)
@@ -763,20 +785,41 @@ pub fn runTuiMode(allocator: std.mem.Allocator, _session_id: ?[]const u8) !void 
 }
 
 /// Handle slash commands in TUI mode
-fn handleSlashCommand(
+fn handleTuiSlashCommand(
     app: *tui_mod.App,
-    agent: *Agent,
+    session_mgr: *session_mod.SessionManager,
     allocator: std.mem.Allocator,
+    session_key: []const u8,
+    model_name: []const u8,
+    tools_len: usize,
     command: []const u8,
 ) !void {
     if (std.mem.eql(u8, command, "/clear")) {
         app.chat_view.clear();
     } else if (std.mem.eql(u8, command, "/theme")) {
         try toggleTuiThemeCommand(&app.chat_view, &app.needs_full_redraw);
+    } else if (std.mem.eql(u8, command, "/new")) {
+        const response = session_mgr.processFrontendTurn(local_channel_type, session_key, command, .{}) catch |err| {
+            try addTuiAssistantFormattedMessage(app, allocator, "Error: Failed to reset session: {}", .{err});
+            return;
+        };
+        defer allocator.free(response);
+
+        var state = session_mgr.getFrontendSessionState(local_channel_type, session_key) catch |err| {
+            try addTuiAssistantFormattedMessage(app, allocator, "Error: Failed to refresh session state: {}", .{err});
+            return;
+        };
+        defer state.deinit(allocator);
+
+        app.chat_view.clear();
+        const banner = try buildTuiSessionBanner(allocator, response, model_name, tools_len, &state);
+        defer allocator.free(banner);
+        try app.chat_view.addMessage(.assistant, banner);
     } else if (std.mem.eql(u8, command, "/help")) {
         try app.chat_view.addMessage(.assistant,
             \\Available commands:
-            \\  /clear - Clear chat history
+            \\  /new - Reset the current session
+            \\  /clear - Clear visible chat only
             \\  /theme - Toggle dark/light theme
             \\  /help - Show this help
             \\  /tree - Display session tree
@@ -784,12 +827,13 @@ fn handleSlashCommand(
         );
     } else if (std.mem.startsWith(u8, command, "/tree")) {
         // Display session tree
-        agent.ensureSessionId() catch {
+        var state = session_mgr.getFrontendSessionState(local_channel_type, session_key) catch {
             try app.chat_view.addMessage(.assistant, "Error: Failed to initialize session");
             return;
         };
+        defer state.deinit(allocator);
 
-        const tree_str = agent.formatSessionTree(allocator) catch {
+        const tree_str = formatFrontendSessionTree(allocator, state) catch {
             try app.chat_view.addMessage(.assistant, "Error: Failed to format session tree");
             return;
         };
@@ -798,32 +842,31 @@ fn handleSlashCommand(
         try app.chat_view.addMessage(.assistant, tree_str);
     } else if (std.mem.startsWith(u8, command, "/fork")) {
         // Fork session
-        agent.ensureSessionId() catch {
-            try app.chat_view.addMessage(.assistant, "Error: Failed to initialize session");
+        var forked_state = forkLocalSession(allocator, session_mgr, session_key) catch |err| {
+            try addTuiAssistantFormattedMessage(app, allocator, "Error: Failed to fork session: {}", .{err});
             return;
         };
+        defer forked_state.deinit(allocator);
 
-        const forked_agent = agent.fork() catch |err| {
-            try app.chat_view.addMessage(.assistant, try std.fmt.allocPrint(allocator, "Error: Failed to fork session: {}", .{err}));
-            return;
-        };
-
-        const forked_info = forked_agent.getSessionInfo();
-        var msg_buf: [256]u8 = undefined;
-        const msg = if (forked_info.session_id) |sid|
-            try std.fmt.bufPrint(&msg_buf, "Created new branch: {s}", .{sid})
-        else
-            "Created new session branch";
-
-        try app.chat_view.addMessage(.assistant, msg);
-
-        // Replace agent (similar to REPL mode)
-        agent.deinit();
-        agent.* = forked_agent.*;
-        allocator.destroy(forked_agent);
+        if (forked_state.agent_session_id) |sid| {
+            try addTuiAssistantFormattedMessage(app, allocator, "Created new branch: {s}", .{sid});
+        } else {
+            try app.chat_view.addMessage(.assistant, "Created new session branch");
+        }
     } else {
         try app.chat_view.addMessage(.assistant, "Unknown command. Type /help for available commands.");
     }
+}
+
+fn addTuiAssistantFormattedMessage(
+    app: *tui_mod.App,
+    allocator: std.mem.Allocator,
+    comptime fmt: []const u8,
+    args: anytype,
+) !void {
+    const msg = try std.fmt.allocPrint(allocator, fmt, args);
+    defer allocator.free(msg);
+    try app.chat_view.addMessage(.assistant, msg);
 }
 
 fn toggleTuiThemeCommand(
@@ -869,6 +912,13 @@ test "createLocalSessionKey generates repl-scoped fallback key" {
     try std.testing.expect(std.mem.startsWith(u8, key, "local:repl:"));
 }
 
+test "createLocalSessionKey generates tui-scoped fallback key" {
+    const key = try createLocalSessionKey(std.testing.allocator, .tui, null);
+    defer std.testing.allocator.free(key);
+
+    try std.testing.expect(std.mem.startsWith(u8, key, "local:tui:"));
+}
+
 test "formatFrontendSessionTree renders parent lineage" {
     const allocator = std.testing.allocator;
     var state = session_mod.FrontendSessionState{
@@ -883,6 +933,24 @@ test "formatFrontendSessionTree renders parent lineage" {
     defer allocator.free(tree);
 
     try std.testing.expectEqualStrings("Session Tree:\n├── Current: child\n└── Parent: parent\n", tree);
+}
+
+test "buildTuiSessionBanner includes durable session key and branch" {
+    const allocator = std.testing.allocator;
+    var state = session_mod.FrontendSessionState{
+        .session_key = try allocator.dupe(u8, "local:demo"),
+        .agent_session_id = try allocator.dupe(u8, "branch-a"),
+        .turn_count = 0,
+    };
+    defer state.deinit(allocator);
+
+    const banner = try buildTuiSessionBanner(allocator, "Welcome", "demo-model", 7, &state);
+    defer allocator.free(banner);
+
+    try std.testing.expect(std.mem.indexOf(u8, banner, "Session: local:demo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, banner, "Branch: branch-a") != null);
+    try std.testing.expect(std.mem.indexOf(u8, banner, "/new - Reset the current session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, banner, "/clear - Clear visible chat only") != null);
 }
 
 test "toggleTuiThemeCommand switches to light theme and marks redraw" {

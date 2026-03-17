@@ -207,12 +207,6 @@ pub const App = struct {
                             }
                             self.autocomplete.cancel();
                             self.show_autocomplete = false;
-                        } else {
-                            const text = self.editor.getText();
-                            if (text.len > 0) {
-                                try self.chat_view.addMessage(.user, text);
-                                self.editor.clear();
-                            }
                         }
                     },
                     .backspace => {
@@ -340,3 +334,18 @@ pub const App = struct {
         screen.flush();
     }
 };
+
+test "App.handleKey enter preserves editor text for caller-managed submission" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator);
+    defer app.deinit();
+
+    try app.handleKey(.{ .char = 'h' });
+    try app.handleKey(.{ .char = 'i' });
+    try std.testing.expectEqualStrings("hi", app.editor.getText());
+
+    try app.handleKey(.{ .special = .enter });
+
+    try std.testing.expectEqualStrings("hi", app.editor.getText());
+    try std.testing.expectEqual(@as(usize, 0), app.chat_view.messages.items.len);
+}
