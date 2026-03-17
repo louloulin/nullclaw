@@ -814,6 +814,16 @@ fn runChannelStart(allocator: std.mem.Allocator, args: []const []const u8) !void
         .tracker = &tracker,
     };
 
+    // Create optional memory backend (don't fail if unavailable)
+    var mem_opt: ?yc.memory.Memory = null;
+    const db_path = std.fs.path.joinZ(allocator, &.{ config.workspace_dir, "memory.db" }) catch null;
+    defer if (db_path) |p| allocator.free(p);
+    if (db_path) |p| {
+        if (yc.memory.createMemory(allocator, config.memory.backend, p)) |mem| {
+            mem_opt = mem;
+        } else |_| {}
+    }
+
     // Create tools (for system prompt and tool calling)
     const tools = yc.tools.allTools(allocator, config.workspace_dir, .{
         .http_enabled = config.http_request.enabled,
@@ -833,21 +843,12 @@ fn runChannelStart(allocator: std.mem.Allocator, args: []const []const u8) !void
         .tools_config = config.tools,
         .allowed_paths = config.autonomy.allowed_paths,
         .policy = &sec_policy,
+        .memory = mem_opt,
     }) catch &.{};
     defer if (tools.len > 0) yc.tools.freeTools(allocator, tools);
 
     if (mcp_tools) |mt| {
         std.debug.print("  MCP tools: {d}\n", .{mt.len});
-    }
-
-    // Create optional memory backend (don't fail if unavailable)
-    var mem_opt: ?yc.memory.Memory = null;
-    const db_path = std.fs.path.joinZ(allocator, &.{ config.workspace_dir, "memory.db" }) catch null;
-    defer if (db_path) |p| allocator.free(p);
-    if (db_path) |p| {
-        if (yc.memory.createMemory(allocator, config.memory.backend, p)) |mem| {
-            mem_opt = mem;
-        } else |_| {}
     }
 
     // Create noop observer

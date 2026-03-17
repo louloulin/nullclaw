@@ -232,6 +232,15 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var agent_messenger = try initLiveMessenger(allocator, live_agent_id);
     defer agent_messenger.deinit();
 
+    // Create memory (optional — don't fail if it can't init)
+    var mem_opt: ?Memory = null;
+    defer if (mem_opt) |*m| m.destroy(allocator);
+    const db_path = try std.fs.path.joinZ(allocator, &.{ cfg.workspace_dir, "memory.db" });
+    defer allocator.free(db_path);
+    if (memory_mod.createMemory(allocator, cfg.memory.backend, db_path)) |mem| {
+        mem_opt = mem;
+    } else |_| {}
+
     // Create tools (with agents config for delegate depth enforcement)
     const tools = try tools_mod.allTools(allocator, cfg.workspace_dir, .{
         .http_enabled = cfg.http_request.enabled,
@@ -246,17 +255,9 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .policy = &policy,
         .agent_messenger = &agent_messenger,
         .agent_id = live_agent_id,
+        .memory = mem_opt,
     });
     defer tools_mod.freeTools(allocator, tools);
-
-    // Create memory (optional — don't fail if it can't init)
-    var mem_opt: ?Memory = null;
-    defer if (mem_opt) |*m| m.destroy(allocator);
-    const db_path = try std.fs.path.joinZ(allocator, &.{ cfg.workspace_dir, "memory.db" });
-    defer allocator.free(db_path);
-    if (memory_mod.createMemory(allocator, cfg.memory.backend, db_path)) |mem| {
-        mem_opt = mem;
-    } else |_| {}
 
     // Create provider via centralized ProviderHolder (concrete struct lives on the stack)
     var holder = providers.ProviderHolder.fromConfig(allocator, cfg.default_provider, resolved_api_key);
@@ -617,6 +618,14 @@ pub fn runTuiMode(allocator: std.mem.Allocator, session_id: ?[]const u8) !void {
     var agent_messenger = try initLiveMessenger(allocator, live_agent_id);
     defer agent_messenger.deinit();
 
+    var mem_opt: ?Memory = null;
+    defer if (mem_opt) |*m| m.destroy(allocator);
+    const db_path = try std.fs.path.joinZ(allocator, &.{ cfg.workspace_dir, "memory.db" });
+    defer allocator.free(db_path);
+    if (memory_mod.createMemory(allocator, cfg.memory.backend, db_path)) |mem| {
+        mem_opt = mem;
+    } else |_| {}
+
     // Create tools (with agents config for delegate depth enforcement)
     const tools = try tools_mod.allTools(allocator, cfg.workspace_dir, .{
         .http_enabled = cfg.http_request.enabled,
@@ -631,16 +640,9 @@ pub fn runTuiMode(allocator: std.mem.Allocator, session_id: ?[]const u8) !void {
         .policy = &policy,
         .agent_messenger = &agent_messenger,
         .agent_id = live_agent_id,
+        .memory = mem_opt,
     });
     defer tools_mod.freeTools(allocator, tools);
-
-    var mem_opt: ?Memory = null;
-    defer if (mem_opt) |*m| m.destroy(allocator);
-    const db_path = try std.fs.path.joinZ(allocator, &.{ cfg.workspace_dir, "memory.db" });
-    defer allocator.free(db_path);
-    if (memory_mod.createMemory(allocator, cfg.memory.backend, db_path)) |mem| {
-        mem_opt = mem;
-    } else |_| {}
 
     // Create observer
     var noop = observability.NoopObserver{};

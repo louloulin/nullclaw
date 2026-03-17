@@ -5,6 +5,7 @@
 //! scheduling, delegation, browser, and image tools.
 
 const std = @import("std");
+const Memory = @import("../memory/root.zig").Memory;
 
 // ── JSON arg extraction helpers ─────────────────────────────────
 // Used by all tool implementations to extract typed fields from
@@ -341,6 +342,8 @@ pub fn allTools(
         tailscale_enabled: bool = false,
         /// Enable location services (IP-based geolocation, device location)
         location_enabled: bool = true,
+        /// Optional live memory backend for memory_* tool wiring
+        memory: ?Memory = null,
     },
 ) ![]Tool {
     var list: std.ArrayList(Tool) = .{};
@@ -387,15 +390,15 @@ pub fn allTools(
 
     // Memory tools (work gracefully without a backend)
     const mst = try allocator.create(memory_store.MemoryStoreTool);
-    mst.* = .{};
+    mst.* = .{ .memory = opts.memory };
     try list.append(allocator, mst.tool());
 
     const mrt = try allocator.create(memory_recall.MemoryRecallTool);
-    mrt.* = .{};
+    mrt.* = .{ .memory = opts.memory };
     try list.append(allocator, mrt.tool());
 
     const mft = try allocator.create(memory_forget.MemoryForgetTool);
-    mft.* = .{};
+    mft.* = .{ .memory = opts.memory };
     try list.append(allocator, mft.tool());
 
     // Delegate and schedule tools
@@ -834,6 +837,34 @@ test "all tools includes agent messaging tools only when messenger and agent id 
     }
     try std.testing.expect(saw_send);
     try std.testing.expect(saw_receive);
+}
+
+test "all tools wires provided backend into memory tools" {
+    var backend = @import("../memory/root.zig").NoneMemory.init();
+    defer backend.deinit();
+
+    const tools = try allTools(std.testing.allocator, "/tmp/yc_test", .{
+        .memory = backend.memory(),
+    });
+    defer freeTools(std.testing.allocator, tools);
+
+    var saw_configured_recall = false;
+    for (tools) |tool| {
+        if (!std.mem.eql(u8, tool.name(), "memory_recall")) continue;
+
+        const parsed = try parseTestArgs("{\"query\":\"session test\"}");
+        defer parsed.deinit();
+
+        const result = try tool.execute(std.testing.allocator, parsed.value.object);
+        defer result.deinit(std.testing.allocator);
+
+        try std.testing.expect(result.success);
+        try std.testing.expect(std.mem.indexOf(u8, result.output, "not configured") == null);
+        try std.testing.expect(std.mem.indexOf(u8, result.output, "No memories found") != null);
+        saw_configured_recall = true;
+    }
+
+    try std.testing.expect(saw_configured_recall);
 }
 
 test {
