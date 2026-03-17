@@ -15,5 +15,5 @@ reference/
 result
 .direnv/
 *ralph*
-
+.tmp/
 .worktrees/
