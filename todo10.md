@@ -1,7 +1,8 @@
 # nullclaw 后续计划 (todo10.md)
 
 **生成日期**: 2026-03-17
-**基于分析**: PROMPT.md 第1-8轮全面分析 + 实跑验证
+**基于分析**: PROMPT.md 第1-8轮全面分析 + 实跑验证 (含12轮Runtime验证)
+**当前状态**: 部分P0任务已完成，待续
 
 ---
 
@@ -13,40 +14,58 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 - Skills 有基础设施但未形成运行时（主要是 prompt asset，不是 runtime）
 - 真正该做的是把已有能力接入主运行路径，而不是继续堆新基础设施
 
+### PROMPT.md 12轮Runtime验证核心发现
+
+**Phase 1-2 完成度**: 所有 8 项基础设施任务已完成
+- agent registry、binding/router、16-type hooks、plugin system
+- Zap+Tokamak gateway、Landlock sandbox、context guard + token counter、tool strategy
+
+**Phase 3 验证结果**: 通过 12 轮实际运行验证，确认以下关键Gap:
+
+1. **Memory self-echo**: 当前 turn 用户消息被 autosave 后立即 recall，导致被错误回灌为 `[Memory context]`
+2. **Session 隔离**: `-s` 参数是显示标签，`session_id` 实际为 null，导致跨 session 污染
+3. **Gateway memory 泄露**: 同一 bearer token 的请求能通过 memory recall 获取其他 token 的内容
+4. **Skills 快照缺失**: skills 每次 Agent 创建时重新扫描磁盘，不是 session state
+
 ---
 
 ## 阶段一：修复 Memory 主链路断点 (P0)
 
-### [P0-1] 修复 same-turn memory self-echo 问题
+### [P0-1] 修复 same-turn memory self-echo 问题 ⏳ 待处理
 - **问题**: Agent.turn() 先 autosave 当前用户消息，再立刻 recall，导致 self-echo
 - **证据**: 实跑验证显示 autosave_user_<ts> 已写入 memory，但 recall 会把当前消息也召回
 - **修复**: 调整 autosave/recall 顺序，或在 recall 时排除当前 turn 的内容
 - **验证**: 用假 provider 抓包确认不再出现 `[Memory context]` 包含当前消息
+- **关联**: 这是当前 ready task: task-1773731337-a9a2
 
-### [P0-2] 将 session_id 注入 memory autosave/recall
+### [P0-2] 将 session_id 注入 memory autosave/recall ✅ 已完成
 - **问题**: autosave/recall 都传 `session_id=null`，导致跨 session 污染
 - **修复**: 从 Agent.runtime_session_key 或 Session 获取真实 session_id 并传入
 - **验证**: 用 `-s left` / `-s right` 分别运行，确认 memory 隔离生效
+- **提交**: f5fad03 agent: scope autosave memory by session
 
-### [P0-3] 把 mem_opt 注入 memory tools
+### [P0-3] 把 mem_opt 注入 memory tools ✅ 已完成
 - **问题**: `memory_store/memory_recall/memory_forget` 在 `tools.allTools()` 中创建时是 `.{}`，没有 backend
 - **证据**: 源码 `src/tools/root.zig:388-399` 确认 mst/mrt/mft 都是空状态创建
 - **修复**: 在 `allTools()` 之前创建 memory backend 并注入
 - **验证**: 强制 tool loop 调用 memory_recall，确认返回真实结果而非 "not configured"
+- **提交**: 68337fb agent: wire memory backend into memory tools
 
-### [P0-4] 修复 TUI 模式的 memory backend 初始化
+### [P0-4] 修复 TUI 模式的 memory backend 初始化 ✅ 已完成
 - **问题**: TUI 路径 `mem_opt` 默认为 null
-- **修复**: 在 TUI 模式也初始化 memory backend
+- **修复**: 在 TUI 模式也初始化 memory backend (通过 SessionManager 统一初始化)
 - **验证**: TUI 下执行 `/status` 确认 memory 状态可见
+- **提交**: 9ca2f4e tui: route local sessions through manager
 
 ---
 
 ## 阶段二：统一 Session Runtime (P1)
 
-### [P1-1] 让 CLI 单消息路径经过 SessionManager
+### [P1-1] 让 CLI 单消息路径经过 SessionManager ✅ 已完成
 - **问题**: `nullclaw agent -m ...` 不走 `SessionManager.processMessage()`
 - **修复**: 重构 CLI 入口，统一经过 session runtime
 - **验证**: 运行后 `messages` 表有内容，不再为空
+- **提交**: 78c718e cli: route local sessions through manager
 
 ### [P1-2] 将 `-s` session key 绑定到 session runtime
 - **问题**: `-s` 只是显示标签，不参与 runtime 状态
@@ -141,16 +160,18 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ## 实跑验证关键发现
 
-### 已确认成立
+### 已确认成立 (8轮Runtime验证)
 1. Agent CLI 能启动，memory backend 会在主链路初始化
 2. `memory.db` 会创建，包含 memories/messages/sessions 等表
 3. autosave 逻辑在 provider 失败时也执行（user message 已写入 memory）
+4. CLI 路径已通过 SessionManager，messages 表开始有数据
+5. memory tools backend 注入已完成，模型调用不再返回 "not configured"
+6. TUI 路径已通过 SessionManager 统一初始化
 
 ### 已确认失败
-1. memory tools 未注入 backend，模型调用时返回 "not configured"
-2. TUI 模式 memory 默认关闭
-3. codex-cli provider 因 CLI 协议变动已失配
-4. 顶层 default_model 配置被忽略
+1. **self-echo 问题仍存在** - P0-1 待处理：autosave 后立即 recall 导致当前消息被回灌
+2. codex-cli provider 因 CLI 协议变动已失配
+3. 顶层 default_model 配置被忽略
 
 ---
 
