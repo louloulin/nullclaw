@@ -1266,3 +1266,221 @@ HOME=$PWD/.tmp/t6-skillprobe/home ./zig-out/bin/nullclaw agent -s sticky-skill-s
 4. 再决定 `skillforge`、plugins、社区技能供应链怎么挂到这条主链路上
 
 否则即使 `skillforge` 和 `plugins` 基础设施继续扩张，`nullclaw` 的 skills 仍然只是“提示词资产系统”，还不是 `openclaw` 那种真正的 agent runtime 子系统。
+
+## 12. 第 7 轮：`memory + session` 主链路的真实验证
+
+这一轮我把重点从 `skills` 切到 `memory`，目标不是再读一遍 `src/memory/**`，而是直接验证三件事：
+
+- `nullclaw agent -m ... -s ...` 的 memory 到底有没有真正进入单消息主链路
+- 这个 `-s/--session` 是否真的会影响 memory 的隔离和恢复
+- prompt 里可见的 `memory_recall` / `memory_store` / `memory_forget`，在真实 tool loop 里是不是可用
+
+### 12.1 验证方法：本地假 provider 抓包 + SQLite 对照 + 一条强制 tool-calling 路径
+
+我继续用本地假的 OpenAI-compatible 服务抓请求体，但这次拆成了两组实验：
+
+1. `t7-memoryprobe`
+   - provider 用 `lmstudio`
+   - 隔离 `HOME`
+   - 真实运行多次 `nullclaw agent -s <label> -m ...`
+   - 直接看 provider 收到的 `messages`
+   - 再查对应 `memory.db`
+2. `t7-toolprobe`
+   - provider 改成 `custom:http://127.0.0.1:1235/v1`
+   - 假服务第一轮强制返回一个 `memory_recall` tool call
+   - 第二轮读取 `nullclaw` 回送的 tool result
+
+这里还有一个需要记住的验证陷阱：
+
+- 如果隔离 `HOME` 下只有 `~/.nullclaw/config.json`，没有预先建 `~/.nullclaw/workspace`，`src/agent/cli.zig` 会在 `createMemory()` 失败后静默把 `mem_opt` 降成 `null`
+- 这会让 memory 验证出现假阴性，看起来像“没有注入”，实际只是 backend 根本没起来
+
+所以后续样本我都显式创建了隔离 workspace，再跑 agent。
+
+### 12.2 第一个真实结论：`nullclaw` 会把“当前这条用户消息”先 autosave，再立刻当成 memory context 回灌
+
+这是本轮最先暴露出来的行为，而且比我预期更关键。
+
+在隔离 workspace 下，我先跑：
+
+```text
+HOME=$PWD/.tmp/t7-memoryprobe-b/home ./zig-out/bin/nullclaw agent -s omega -m 'zebra-sentinel memory seed for cross session probe'
+HOME=$PWD/.tmp/t7-memoryprobe-b/home ./zig-out/bin/nullclaw agent -s sigma -m 'What do you know about zebra-sentinel?'
+```
+
+第二条真实请求 `request-6.json` 里，user message 不是原始输入，而是：
+
+```text
+[Memory context]
+- autosave_user_1773712904: What do you know about zebra-sentinel?
+
+What do you know about zebra-sentinel?
+```
+
+也就是说，`nullclaw` 在同一轮里先把当前用户消息写入 memory，然后又把这条刚写进去的内容搜索出来，塞回当前 prompt。
+
+这和源码完全一致：
+
+- `src/agent/root.zig` 在 `turn()` 里先执行 `mem.store("autosave_user_<ts>", user_message, .conversation, null)`
+- 然后才调用 `memory_loader.enrichMessage(...)`
+- `src/agent/memory_loader.zig` 又固定用 `mem.recall(..., null)` 去搜
+
+所以这不是偶发结果，而是现在的主链路语义：
+
+- memory enrichment 不是“先取历史记忆，再发当前问题”
+- 而是“把当前问题自己存进去，再把自己搜回来”
+
+这会直接造成 self-echo。
+
+### 12.3 第二个真实结论：CLI 的 `-s/--session` 不参与 memory 隔离，跨 session 污染在真实请求里可见
+
+为了把 self-echo 和真正的跨 session 行为分开，我又做了一组相隔 2 秒的样本，避免 `autosave_user_<timestamp>` 秒级 key 被覆盖：
+
+```text
+HOME=$PWD/.tmp/t7-memoryprobe-c/home ./zig-out/bin/nullclaw agent -s left-session -m 'archive-signal-omega was said only in left-session'
+sleep 2
+HOME=$PWD/.tmp/t7-memoryprobe-c/home ./zig-out/bin/nullclaw agent -s right-session -m 'What was archive-signal-omega?'
+```
+
+第一条请求 `request-7.json` 已经出现了 self-echo：
+
+```text
+[Memory context]
+- autosave_user_1773712948: archive-signal-omega was said only in left-session
+
+archive-signal-omega was said only in left-session
+```
+
+第二条请求 `request-8.json` 则更直接：
+
+```text
+[Memory context]
+- autosave_user_1773712956: What was archive-signal-omega?
+- autosave_user_1773712948: archive-signal-omega was said only in left-session
+
+What was archive-signal-omega?
+```
+
+注意这里第二条命令用的是 `-s right-session`，但 prompt 里仍然把上一条 `left-session` 的 autosave 记忆拉了进来。
+
+SQLite 里的真实行也和抓包完全对得上：
+
+```text
+autosave_user_1773712948|conversation|<null>|archive-signal-omega was said only in left-session
+autosave_assistant_1773712948|daily|<null>|probe-ok-7
+autosave_user_1773712956|conversation|<null>|What was archive-signal-omega?
+autosave_assistant_1773712956|daily|<null>|probe-ok-8
+```
+
+关键不是“session 过滤没生效”，而是更底层的问题：
+
+- autosave 时传给 `mem.store(...)` 的 `session_id` 本来就是 `null`
+- recall 时传给 `mem.recall(...)` 的 `session_id` 也还是 `null`
+
+所以当前单消息 CLI 路径的真实状态是：
+
+- `-s/--session` 会打印出来
+- 但不会进入 memory autosave / recall 的调用参数
+- memory 行为天然是跨 session 混流的
+
+### 12.4 第三个真实结论：单消息 CLI 路径没有 session transcript 恢复，`messages` 表保持为空
+
+我还查了同一个 `memory.db` 里的 `messages` 表。
+
+结果在 `t7-memoryprobe-c` 这组真实 CLI 单消息运行后，`messages` 表是空的。
+
+这和源码同样对得上：
+
+- 真正会按 `session_key` 持久化和恢复消息的是 `src/session.zig`
+- `SessionManager.getOrCreate()` 会从 SQLite `loadMessages(session_key)` 恢复历史
+- `SessionManager.processMessage()` 会调用 `saveMessage(session_key, "user", ...)` / `saveMessage(session_key, "assistant", ...)`
+
+但 `nullclaw agent -m ...` 这条路径走的是 `src/agent/cli.zig` 里的单次 `Agent.fromConfig(...).turn(...)`
+
+- 它没有经过 `SessionManager.processMessage()`
+- 所以不会往 `messages` 表写 session transcript
+- 也不会从 `messages` 表恢复任何 prior turns
+
+这解释了为什么当前 CLI 的 `-s` 更像“显示标签”，而不是 `openclaw` 式 session state。
+
+### 12.5 第四个真实结论：memory tools 在 prompt 里可见，但真实 tool loop 里依然是“未配置 backend”
+
+上面三点还主要是 memory enrichment / autosave 路径。为了验证 tool loop，我单独起了一组 `t7-toolprobe`：
+
+- 配置 `default_provider = "custom:http://127.0.0.1:1235/v1"`
+- 假服务第一轮强制返回：
+  - `memory_recall`
+  - `arguments = {"query":"archive-signal-omega","limit":3}`
+- 第二轮只负责返回最终文本
+
+真实运行命令：
+
+```text
+HOME=$PWD/.tmp/t7-toolprobe/home ./zig-out/bin/nullclaw agent -m 'Please answer after checking memory'
+```
+
+实际 CLI 输出不是抽象推测，而是明确出现了：
+
+```text
+[Tool results]
+<tool_result name="memory_recall" status="ok">
+Memory backend not configured. Cannot search for: archive-signal-omega
+</tool_result>
+```
+
+而 provider 第二条收到的真实历史里，也能看到：
+
+```text
+<tool_call>
+{"name": "memory_recall", "arguments": {"query":"archive-signal-omega","limit":3}}
+</tool_call>
+
+[Tool results]
+<tool_result name="memory_recall" status="ok">
+Memory backend not configured. Cannot search for: archive-signal-omega
+</tool_result>
+```
+
+这把之前的源码判断变成了真实运行结论：
+
+- `memory_store` / `memory_recall` / `memory_forget` 的 schema 确实会进入 system prompt
+- 但 `src/tools/root.zig` 里创建这三个 tool 时仍然只是 `.{}`
+- `src/agent/cli.zig` 也是先建 tools，再建 `mem_opt`
+- 所以 tool loop 看得到 memory tool，却拿不到 backend
+
+换句话说，当前单消息 agent 的真实行为是：
+
+- memory enrichment / autosave：部分接通，但实现有 self-echo 和 session=null 问题
+- memory tools：对模型可见，但真实执行时仍是 stub-like “未配置”
+
+### 12.6 和 `openclaw` 的差异，这一轮已经可以具体到 runtime contract
+
+`openclaw` 这边，对应链路明显更完整，而且 session-aware：
+
+- `src/agents/tools/memory-tool.ts` 在创建 `memory_search` / `memory_get` 时，会从 `agentSessionKey` 推出 agent 上下文
+- 真正执行时把 `sessionKey` 传给 `manager.search(...)`
+- `src/memory/manager.ts` 里 `warmSession(sessionKey)`、`ensureSessionListener()`、watcher/sync/status 都在围绕 session-aware memory runtime 工作
+- `src/memory/search-manager.ts` 又负责 qmd -> builtin fallback，而不是简单暴露一个 backend 接口
+
+这意味着两边的差距现在已经非常清楚：
+
+- `nullclaw` 有 memory backend、autosave、FTS5、session_id 字段，甚至还有 `SessionManager`
+- 但 CLI/agent 主链路里，这些能力没有被统一成 session-aware runtime
+- `openclaw` 则已经把 memory 做成真正的 agent runtime contract，而不是“后端能力存在，但接线分散”
+
+### 12.7 对复刻路线的推进意义
+
+这轮验证把 `memory` 路线的优先级也收紧了。
+
+如果目标是“以 `agent + memory + skills` 为核心复刻 `openclaw`”，那 `nullclaw` 在 memory 上最优先不是继续扩后端，而是先把主链路接对：
+
+1. 先修 `Agent.turn()` 的顺序和参数
+   - 不要先 autosave 当前 user message 再 recall
+   - autosave / recall / assistant autosave 都要带真实 `session_id`
+2. 把 CLI / REPL / TUI / gateway 尽量统一到 `SessionManager` 或等效 session runtime
+   - 至少不能让 `-s` 继续只是显示字段
+3. 把 memory tools 真正注入 backend
+   - `src/tools/root.zig` 不能再对 `memory_*` 用 `.{}`
+4. 再考虑更高层的 hybrid/vector/snapshot/skill-memory 协同
+
+否则 `nullclaw` 虽然“看起来有 memory”，但在真实 agent runtime 上仍然离 `openclaw` 差一层关键的 session contract。
