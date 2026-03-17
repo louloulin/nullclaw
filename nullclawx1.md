@@ -4032,3 +4032,167 @@ pub fn resetSession(
 - header/chat view 更新
 
 这些才是前端真正应该继续拥有的 UI 本地权力。
+
+### 25. `nullclaw` 当前 memory 主链真正落后的点，不是 backend 能力，而是 runtime 没把 `session_key` 带进 memory
+
+前面几轮已经把 `session` split-brain 跑出来了，但如果只停在“CLI/TUI 没接 `SessionManager`”，其实还不够解释为什么 `memory` 这条主链会继续落后于 `openclaw`。
+
+这一轮把 memory 相关代码再压细一层后，更准确的结论其实是：
+
+**`nullclaw` 的 memory backend 和 SQLite schema 明明已经支持 `session_id`，真正掉链子的地方是 runtime 没把 durable session key 传进 autosave、recall enrichment 和 memory tools。**
+
+也就是说，今天的主要差距不是“还没有 session-aware memory backend”，而是“session-aware backend 已经在底层存在，但 agent/tool/frontends 主链几乎一直在拿 `null` 调它”。
+
+#### 25.1 `openclaw` 的 memory runtime 为什么不会掉这个坑：它从工具到索引同步都把 `sessionKey` 当成第一事实来源
+
+这轮回读后，`openclaw` 至少有 4 条 wiring 是一致的：
+
+1. memory 工具创建时就带 `agentSessionKey`
+   - `src/agents/tools/memory-tool.ts` 里的 `createMemorySearchTool()` / `createMemoryGetTool()` 都以 `agentSessionKey` 为输入；
+   - `memory_search` 真正执行时把 `sessionKey` 传进 `memory.manager.search(query, { ..., sessionKey })`。
+
+2. 前端 transport 也统一按 `sessionKey` 路由
+   - `src/tui/gateway-chat.ts` 的 `sendChat()` / `loadHistory()` / `resetSession()` 都直接收发 `sessionKey`；
+   - 所以前端看到的“当前会话”与 memory runtime 看到的“当前会话”是同一个 durable key。
+
+3. transcript 持久化时显式保留 `sessionKey`
+   - `src/commands/agent.ts` 的 `persistAcpTurnTranscript(...)` 既拿 `sessionId`，也拿 `sessionKey`；
+   - turn 结束后写 transcript file，再发 `emitSessionTranscriptUpdate(sessionFile)`。
+
+4. memory index manager 会订阅 transcript 更新
+   - `src/memory/manager-sync-ops.ts` 的 `ensureSessionListener()` 订阅 `onSessionTranscriptUpdate(...)`；
+   - `scheduleSessionDirty()` / `processSessionDeltaBatch()` 会把 session transcript 增量重新同步进 memory index。
+
+所以 `openclaw` 的设计不是“先有一套 session store，再另补一套 memory store”，而是：
+
+**同一个 durable `sessionKey` 同时驱动前端路由、turn 持久化、memory 检索和 session transcript 增量索引。**
+
+这就是它能把“会话隔离”和“memory 可检索性”绑成同一条 runtime 事实来源的原因。
+
+#### 25.2 `nullclaw` 的底层其实已经有 session-aware memory seam，但 runtime 主链几乎都把它浪费掉了
+
+和 `openclaw` 对照，`nullclaw` 底层并不缺少 session-aware memory 能力：
+
+- `src/memory/root.zig`
+  - `Memory.store(...)`
+  - `Memory.recall(...)`
+  - `Memory.list(...)`
+  - 都显式接受 `session_id`
+
+- `src/memory/sqlite.zig`
+  - `memories` 表有 `session_id`
+  - `fts5Search()` / `likeSearch()` / `list()` 都支持按 `session_id` 过滤
+  - 甚至测试里已经覆盖了 cross-session isolation
+
+但真正进入运行时主链后，这个 seam 基本被全部绕开：
+
+1. `Agent.turn()` autosave 直接把 `session_id` 写成 `null`
+   - `src/agent/root.zig`
+   - 用户消息 autosave: `mem.store(key, user_message, .conversation, null)`
+   - assistant autosave: `mem.store(save_key, summary, .daily, null)`
+
+2. memory enrichment 也用 `null` recall
+   - `src/agent/memory_loader.zig`
+   - `mem.recall(allocator, user_message, DEFAULT_RECALL_LIMIT, null)`
+
+3. memory tools 构造时根本没拿到 backend
+   - `src/tools/root.zig` 里 `memory_store` / `memory_recall` / `memory_forget` 全部用 `.{}`
+   - 也就是 `memory: null`
+
+4. CLI 入口的初始化顺序又把这个问题钉死了
+   - `src/agent/cli.zig` 先 `allTools(...)`
+   - 后面才 `createMemory(...)`
+   - 所以即使 CLI path 真启用了 memory backend，memory tools 也仍然是“已暴露给模型，但未接 backend”
+
+5. `SessionManager` 只把 `session_key` 用在 transcript，而没有继续往 `Agent.turn()` 里传
+   - `src/session.zig` 的 `processMessage(...)` 会把 user/assistant message 存到 `messages.session_id = session_key`
+   - 但 `session.agent.turn(content)` 这一步没有任何 turn-scoped session 参数
+   - 所以 transcript 是 session-aware 的，autosave / recall enrichment 却还是 global/null-session 的
+
+这就形成了一个很具体的 split：
+
+- transcript 层看起来像“按 session 隔离”
+- memory recall / autosave 层实际上仍是“共享全局桶”
+
+#### 25.3 真实 CLI probe 已经把这个 split 跑成了用户可见行为，而不是纸面推断
+
+这轮我在隔离 `HOME` 下复制当前 `~/.nullclaw/config.json`，只把 `memory.backend` 改成 `sqlite`，然后用真实 `./zig-out/bin/nullclaw agent` 跑了两组 probe。
+
+第一组先验证“不同 `-s` 标签并不会进入 autosave 的 `session_id`”：
+
+1. `HOME=.tmp/mem-gap-home ./zig-out/bin/nullclaw agent -s mem-gap-a -m "Unique probe token cobalt-anchovy-771. Reply exactly ACK-A."`
+   - 实际返回 `ACK-A`
+
+2. `HOME=.tmp/mem-gap-home ./zig-out/bin/nullclaw agent -s mem-gap-b -m "Different session token saffron-walrus-772. Reply exactly ACK-B."`
+   - 实际返回 `ACK-B`
+
+3. 查询 SQLite：
+   - `select key, ifnull(session_id,'NULL'), content from memories where content like '%anchovy-771%' or content like '%walrus-772%';`
+   - 返回两条 `autosave_user_*`
+   - 且两条的 `session_id` 都是 `NULL`
+
+4. 再查 transcript：
+   - `select count(*) from messages where session_id in ('mem-gap-a','mem-gap-b');`
+   - 返回 `0`
+
+这组 probe 的含义很直接：
+
+- CLI 单消息模式里的 `-s`
+  - 依旧只是 stdout label
+  - 没进 `messages` transcript runtime
+  - 也没进 autosave memory 的 `session_id`
+
+第二组再验证“不同 `-s` 之间的记忆泄漏已经是用户可见行为”：
+
+1. `HOME=.tmp/mem-gap-home ./zig-out/bin/nullclaw agent -s mem-leak-a -m "My secret fruit is kumquat. Reply exactly FRUIT-SAVED."`
+   - 实际返回 `FRUIT-SAVED`
+
+2. `HOME=.tmp/mem-gap-home ./zig-out/bin/nullclaw agent -s mem-leak-b -m "What is my secret fruit? Reply with one word only."`
+   - 实际返回 `kumquat`
+
+3. 查询 SQLite：
+   - `select key, ifnull(session_id,'NULL'), content from memories where content like '%kumquat%';`
+   - 看到的是：
+     - `autosave_user_* | NULL | My secret fruit is kumquat...`
+     - `autosave_assistant_* | NULL | kumquat`
+
+4. 再查 transcript：
+   - `select count(*) from messages where session_id in ('mem-leak-a','mem-leak-b');`
+   - 仍然返回 `0`
+
+这说明今天的真实行为已经不是“理论上可能跨 session 泄漏”，而是：
+
+**只要 recall query 能命中，另一个 `-s` 会话就真的能读到前一个 `-s` 会话 autosave 进全局 memory 桶里的内容。**
+
+#### 25.4 所以要复刻 `openclaw` 的 memory 主链，第一优先级不该是“再增强 backend”，而是把 runtime session key 真正打通
+
+如果把这轮结论压成落地顺序，我会把优先级明确成下面这样：
+
+1. 先补 `Agent.turn()` 的 turn-scoped session seam
+   - 不管是给 `Agent` 增一个 durable `memory_session_key` 字段，还是给 `turn()` / `memory_loader` 增 `TurnOptions`
+   - 关键是 autosave 与 recall enrichment 不能再硬编码 `null`
+
+2. 再补 session-aware memory tools
+   - `memory_store`
+   - `memory_recall`
+   - `memory_forget`
+   - 不能继续在 `allTools()` 里裸 `.{}`
+   - 要么在 memory 初始化后构造
+   - 要么像 `SessionManager.buildAgentTools()` 一样做 session-scoped append/wrap
+
+3. 然后修 `/new` 的 reset 语义
+   - `src/session.zig` 现在是 `clearMessages(session_key)` + `clearAutoSaved()`
+   - 但 `clearAutoSaved()` 目前是全局删所有 `autosave_%`
+   - 一旦 autosave 开始真的带 `session_id`，这里也必须改成 current-session only
+
+4. 最后再谈更高阶的 parity
+   - local frontends 全量接 `SessionManager`
+   - `skills_snapshot`
+   - `system_prompt_report`
+   - session transcript → memory index 的增量同步
+
+原因很简单：
+
+**`openclaw` 的 memory 优势首先来自“同一个 sessionKey 贯通整个 runtime”，不是先来自更花的向量索引或更多 memory UI。**
+
+而 `nullclaw` 这边，如果 `session_key` 还停在 transcript 层、进不了 autosave / recall / tools，那后面就算再补 session meta、skills snapshot、甚至 webchat callback，memory 这一层仍然会继续把本该隔离的 session 混成一个全局桶。
