@@ -1111,3 +1111,158 @@ ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL Command "tsx" not found
 
 - 保留 Zig 单二进制和低部署摩擦
 - 只把 `openclaw` 在 agent/memory/skills 产品面已经验证成立的那部分 runtime 能力迁进来
+
+## 11. 第 6 轮：`skills` 主链路的真实验证
+
+这一轮我不再只看源码，而是直接把 `nullclaw agent` 接到一个本地假的 `lmstudio` 兼容服务上，抓取它真实发出的 OpenAI-compatible 请求体，确认 skills 到底怎样进入运行时。
+
+### 11.1 验证方法：真实 `skills install` + 真实 `agent` 请求抓包
+
+我在隔离 `HOME` 下准备了一份最小配置：
+
+- `default_provider = "lmstudio"`
+- `agents.defaults.model.primary = "local-test-model"`
+
+然后做了三步：
+
+1. 用真实 CLI 安装两个本地 skill：
+   - `full-skill`：`always=true`
+   - `lazy-skill`：默认 `always=false`
+2. 启动本地假 `lmstudio` 服务，监听 `127.0.0.1:1234`
+3. 运行真实命令：
+
+```text
+HOME=$PWD/.tmp/t6-skillprobe/home ./zig-out/bin/nullclaw skills install $PWD/.tmp/t6-skillprobe/fixtures/full-skill
+HOME=$PWD/.tmp/t6-skillprobe/home ./zig-out/bin/nullclaw skills install $PWD/.tmp/t6-skillprobe/fixtures/lazy-skill
+HOME=$PWD/.tmp/t6-skillprobe/home ./zig-out/bin/nullclaw agent -m 'Reply with ok'
+```
+
+这个假服务会把 `nullclaw agent` 发出的真实请求体写到：
+
+- `.tmp/t6-skillprobe/logs/request-1.json`
+- `.tmp/t6-skillprobe/logs/request-2.json`
+
+所以这一轮不是“推测 prompt 会长什么样”，而是直接看 agent 运行时实际送给 provider 的内容。
+
+### 11.2 成功链路：`nullclaw` 的 skills 确实会进入 system prompt
+
+第一条真实请求里，`messages[0]` 的 system prompt 同时包含了两种 skill 形态：
+
+- `full-skill` 被完整注入到了 `## Skills` 段落
+- `lazy-skill` 只以 `<available_skills>` XML 摘要出现，并带着 `SKILL.md` 路径
+
+抓包片段如下：
+
+```text
+## Skills
+
+### Skill: full-skill
+
+Always injected test skill
+
+FULL_SKILL_ACTIVE
+
+...
+
+## Available Skills
+
+Use the read_file tool to load full skill instructions when needed.
+
+<available_skills>
+  <skill name="lazy-skill" description="Lazy summary test skill" path=".../workspace/skills/lazy-skill/SKILL.md"/>
+</available_skills>
+```
+
+这和源码是完全对得上的：
+
+- `src/agent/prompt.zig` 会把 `always=true` skill 全文写进 prompt，把其他 skill 写成 XML 摘要
+- `src/agent/root.zig` 会在首轮 `turn()` 时构建 system prompt 并塞进 history
+
+因此需要修正一个常见误判：
+
+- `nullclaw` 不是“skills 根本没进 agent”
+- 它已经真实进入了 agent 主链路
+- 但进入方式是“prompt 注入”，不是“session-aware skill runtime”
+
+### 11.3 失败链路：同一个 `-s` 会话下，skills 不会被冻结成 snapshot
+
+为了验证它是否像 `openclaw` 一样把 skills 固定到 session，我继续做了一个对抗路径：
+
+1. 删除 `full-skill`
+2. 保持同一个 session 参数重跑：
+
+```text
+HOME=$PWD/.tmp/t6-skillprobe/home ./zig-out/bin/nullclaw skills remove full-skill
+HOME=$PWD/.tmp/t6-skillprobe/home ./zig-out/bin/nullclaw agent -s sticky-skill-session -m 'Reply with ok again'
+```
+
+结果第二条真实请求 `request-2.json` 表现很明确：
+
+- `FULL_SKILL_ACTIVE` 已经完全消失
+- `full-skill` 也不再出现在 system prompt
+- 只剩 `lazy-skill`
+- prompt 中也没有任何 `sticky-skill-session` 的痕迹
+
+这说明当前 `nullclaw` 的 skills 行为是：
+
+- 每次新建 `Agent` 时重新从磁盘扫 skill 目录
+- 当前 CLI 的 `-s/--session` 并不会把 skills 绑定到某个持久 session
+- 也没有像 `openclaw` 那样把 skill prompt / metadata / filter 预先做成 snapshot
+
+这点同样能从源码直接印证：
+
+- `src/agent/cli.zig` 里 `session_id` 只是解析并打印，单消息路径没有把它灌进 `Agent.fromConfig()` 的持久状态
+- `src/agent/root.zig` 在 `has_system_prompt == false` 时直接重新构建 prompt
+
+所以本轮最重要的新结论是：
+
+- `nullclaw` 的 skills 是 live prompt asset，不是 session state
+
+### 11.4 和 `openclaw` 的关键差异：`openclaw` 的 skills 是会话快照
+
+这一点和 `openclaw` 的主链路正好相反。
+
+`openclaw` 在 `commands/agent.ts` 里会在新 session 上构建 `skillsSnapshot`，然后把它持久化回 session store。对应逻辑大致是：
+
+- 新 session 或 session 里还没有 snapshot 时，调用 `buildWorkspaceSkillSnapshot(...)`
+- 把生成出来的 `skillsSnapshot` 写回 `sessionEntry`
+
+而 `buildWorkspaceSkillSnapshot()` 本身不只是 prompt 字符串，它还会把：
+
+- prompt
+- 可用 skill 列表
+- `resolvedSkills`
+- snapshot 版本号
+- skill filter
+
+一起封装起来。
+
+更关键的是，`pi-embedded-runner/skills-runtime.ts` 会优先消费这个 snapshot：
+
+- 如果已有 `skillsSnapshot.resolvedSkills`，就不再重新从磁盘加载 skill entries
+- 也就是说，run 看到的是一个会话级、可复用、可版本化的 skills 视图
+
+因此两者的差距已经非常具体，不再是抽象印象：
+
+- `nullclaw`：skills = 每次现读现拼的 prompt asset
+- `openclaw`：skills = session-aware runtime snapshot
+
+### 11.5 这一轮对“以 agent + memory + skills 复刻 openclaw”的推进意义
+
+这轮验证把 skills 路线的优先级收得更清楚了。
+
+`nullclaw` 不需要从零发明 skills 主链路，因为已经有：
+
+- 本地 skill 安装/删除/查看 CLI
+- `always=true` / `always=false` 两种 prompt 注入策略
+- requirement check
+- workspace + community 双源扫描
+
+但它要追上 `openclaw`，真正缺的是 runtime 这一层：
+
+1. 给 session 引入 `skills_snapshot`
+2. 让 CLI / REPL / TUI / gateway 统一消费这个 snapshot，而不是各自现扫磁盘
+3. 把 skill filter / eligibility / version 变成显式状态
+4. 再决定 `skillforge`、plugins、社区技能供应链怎么挂到这条主链路上
+
+否则即使 `skillforge` 和 `plugins` 基础设施继续扩张，`nullclaw` 的 skills 仍然只是“提示词资产系统”，还不是 `openclaw` 那种真正的 agent runtime 子系统。
