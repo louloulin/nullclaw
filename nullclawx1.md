@@ -954,3 +954,160 @@ Model: anthropic/claude-sonnet-4
 2. 修复 `codex-cli` provider 对当前 Codex CLI 协议的适配
 
 只有这两步做完，`nullclaw` 才会从“agent internals 有 memory”前进到“agent runtime 真的能稳定使用 memory”。
+
+## 10. 第 5 轮：`openclaw` 运行入口与依赖边界的真实验证
+
+这一轮不再展开 `openclaw` 的 agent/memory/skills 架构，而是专门回答一个更基础但也更关键的问题：
+
+- 从 sibling checkout 直接启动 `openclaw`，真实会卡在哪一层？
+- 它的“源码可运行”前提到底是 `Node`、`dist`、还是完整依赖安装？
+- 这些部署边界对后续 `nullclaw` 复刻 `openclaw` 能力时，有什么直接启发？
+
+### 10.1 入口脚本的第一层边界：Node 版本
+
+`../openclaw/openclaw.mjs` 的 bootstrap 很明确：
+
+- 它先检查 `Node >= 22.12`
+- 再尝试加载 `./dist/warning-filter.(m)js`
+- 最后必须能 import `./dist/entry.js` 或 `./dist/entry.mjs`
+
+本机实跑：
+
+```text
+node -v
+v23.11.0
+```
+
+所以当前 sibling checkout 的失败，不是因为 Node 太旧，而是后续构建产物和依赖状态不满足。
+
+不过这里顺手暴露了一个很值得记住的边界不一致：
+
+- `openclaw.mjs` 只要求 `22.12+`
+- `package.json` 的 `engines.node` 却写成 `>=22.16.0`
+- `docs/platforms/mac/dev-setup.md` 进一步把推荐环境写成 `Node 24 + pnpm`，同时说明 `22.16+` 仍受支持
+
+也就是说，`openclaw` 的“最宽启动门槛”和“官方支持门槛”不是同一个数。
+
+### 10.2 第二层边界：发布入口强依赖 `dist/`
+
+真实执行：
+
+```text
+node ../openclaw/openclaw.mjs --help
+```
+
+结果直接失败：
+
+```text
+Error: openclaw: missing dist/entry.(m)js (build output).
+```
+
+同时仓库当前也确实没有 `../openclaw/dist/` 目录。
+
+这说明一个非常具体的事实：
+
+- `openclaw.mjs` 不是“源码入口”
+- 它是“已构建产物入口”
+- 如果 checkout 里没有 `dist/`，即使 Node 版本完全满足，CLI 也会立刻退出
+
+这和 `nullclaw` 当前的部署形态差异非常直接：
+
+- `nullclaw` 是 `zig build` 后得到单一可执行文件
+- `openclaw` 的 npm/Node 入口在源码态下并不能自然等价于“可运行产品”
+
+### 10.3 第三层边界：`pnpm openclaw` 也不是零前置条件
+
+`README.md` 的源码开发流程写得很明确：
+
+```text
+pnpm install
+pnpm ui:build
+pnpm build
+pnpm openclaw onboard --install-daemon
+```
+
+并且文档专门注明：
+
+- `pnpm openclaw ...` 走 TypeScript 直跑路径
+- `pnpm build` 才负责生成 `dist/`
+
+为了验证这条说法在当前 checkout 上的真实表现，我直接运行：
+
+```text
+pnpm --dir ../openclaw openclaw --help
+```
+
+结果不是成功进入 TS CLI，而是：
+
+```text
+[openclaw] Building TypeScript (dist is stale).
+ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL Command "tsdown" not found
+```
+
+这条失败很重要，因为它把边界拆得更细了：
+
+1. `pnpm openclaw` 并不是无条件直跑 `src/entry.ts`
+2. 它会先经过 `scripts/run-node.mjs`
+3. 当 `dist` 缺失或过期时，会尝试本地补建
+4. 当前 checkout 又因为缺少 `tsdown` 可执行而卡死在补建前
+
+也就是说，`pnpm openclaw` 并不能绕过构建依赖边界；它只是在“依赖和工具都完整”时，帮你自动处理一部分构建状态。
+
+### 10.4 第四层边界：当前 checkout 连 TS 直跑所需工具都不完整
+
+为了排除是不是 `run-node.mjs` 自身逻辑问题，我又直接试了：
+
+```text
+pnpm --dir ../openclaw exec tsx src/entry.ts --help
+```
+
+结果是：
+
+```text
+ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL Command "tsx" not found
+```
+
+与此同时，目录中其实存在 `node_modules/`，但 `node_modules/.bin/tsdown` 不存在。
+
+这说明当前 sibling checkout 处在一种很典型但也很容易误判的状态：
+
+- 不是“完全没装依赖”
+- 而是“依赖树处于不完整 bootstrap 状态”
+- 在这种状态下，既不能走预编译产物入口，也不能走 TS 开发入口
+
+因此，从真实可运行性的角度看，`openclaw` 的源码 checkout 不能简单理解为“有 Node 就能跑”。
+
+### 10.5 依赖边界本身也明显更重
+
+仅看 `package.json` 与 `pnpm-lock.yaml`，`openclaw` 的依赖面就已经说明它不是轻量运行时：
+
+- 核心依赖包含 `@lancedb/lancedb`、`@lydell/node-pty`、`@whiskeysockets/baileys`、`sharp`
+- peerDependencies 还包括 `@napi-rs/canvas`、`node-llama-cpp`
+- `onlyBuiltDependencies` 继续点名 `node-pty`、`matrix-sdk-crypto-nodejs`、`canvas`、`authenticate-pam`、`node-llama-cpp`、`sharp`
+- `pnpm-lock.yaml` 里还能看到大量平台相关预编译包：`sharp-*`、`lancedb-*`、`node-pty-*`、`node-llama-cpp-*`、`oxlint binding-*`
+
+这和前几轮对 `openclaw` 产品面的观察是对得上的：
+
+- 它的 skills / memory / plugins / channel runtime 已经更产品化
+- 但代价就是更重的 Node 工作区、更多原生依赖、更多构建前置条件
+
+### 10.6 这一轮对比结论
+
+这轮验证后，`nullclaw` 和 `openclaw` 在“部署与运行入口”上的差异已经很清楚：
+
+- `openclaw` 的能力面更成熟，但源码 checkout 的运行入口存在明显分层：
+  - Node 版本要过门槛
+  - `dist/` 产物要存在，或能被自动补建
+  - TS 工具链如 `tsdown` / `tsx` 必须完整
+  - 原生和平台相关依赖要能成功解析/安装
+- `nullclaw` 当前最大的缺口不在“能不能启动”，而在“启动后 memory/skills 是否完整接入主 runtime”
+
+这对后续“以 `agent + memory + skills` 为核心复刻 `openclaw`”的路线有一个非常直接的约束：
+
+- 应该优先复刻 `openclaw` 的 session-aware memory、skill eligibility、snapshot、管理面
+- 但不应该轻易复刻它那套更重的 Node/原生依赖边界
+
+换句话说，`nullclaw` 最有价值的方向，不是把自己做成另一个依赖沉重的 `openclaw`，而是：
+
+- 保留 Zig 单二进制和低部署摩擦
+- 只把 `openclaw` 在 agent/memory/skills 产品面已经验证成立的那部分 runtime 能力迁进来
