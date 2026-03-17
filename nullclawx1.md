@@ -4196,3 +4196,156 @@ pub fn resetSession(
 **`openclaw` 的 memory 优势首先来自“同一个 sessionKey 贯通整个 runtime”，不是先来自更花的向量索引或更多 memory UI。**
 
 而 `nullclaw` 这边，如果 `session_key` 还停在 transcript 层、进不了 autosave / recall / tools，那后面就算再补 session meta、skills snapshot、甚至 webchat callback，memory 这一层仍然会继续把本该隔离的 session 混成一个全局桶。
+
+## 26. 再把 `/new` 这条 reset seam 跑成真实证据：今天任何一个本地 session 的 `/new` 都会清空所有 autosave
+
+前面第 21、24、25 节里，我已经从代码上指出过一个风险：
+
+- `src/agent/root.zig` 的 `/new`
+- `src/session.zig` 的 `/new`
+
+最后都会走到 `src/memory/sqlite.zig` 的 `clearAutoSaved()`，而这个函数现在执行的是：
+
+```text
+DELETE FROM memories WHERE key LIKE 'autosave_%'
+```
+
+也就是说，它没有 `session_id` 条件，天然是全局删除。
+
+但前面那几轮还主要是“源码推理 + 下一步风险判断”。这一轮我把它跑成了更强的用户态证据：**真实 CLI 下，只对 `reset-alpha` 执行一次 `/new`，`reset-beta` 的 autosave 也会一起消失。**
+
+### 26.1 验证方法：隔离 `HOME` + 真实 `nullclaw agent` + 本地假兼容 API + SQLite 对照
+
+为了避免污染现有 `~/.nullclaw` 数据，我在 repo 下建了隔离环境：
+
+- `HOME=.tmp/new-reset-home`
+- `memory.backend = "sqlite"`
+- `default_provider = "custom:http://127.0.0.1:4317/v1"`
+
+provider 仍然走真实 `./zig-out/bin/nullclaw agent` 主链，只是后端接了一个本地假的 OpenAI-compatible 服务，固定返回：
+
+- `daemon-gateway-ok`
+
+这样可以保证：
+
+1. autosave 真正经过 live CLI runtime 写进 SQLite
+2. 不依赖外部模型服务
+3. `/new` 的行为能在真实入口里直接观测
+
+然后我按下面顺序做 probe，并且显式拉开 2 秒，避免 `autosave_*` 秒级 key 互相覆盖：
+
+1. `HOME=.tmp/new-reset-home ./zig-out/bin/nullclaw agent -s reset-alpha -m "Remember session alpha clue marlin-901. Reply exactly ALPHA-SAVED."`
+   - 实际返回 `daemon-gateway-ok`
+
+2. `HOME=.tmp/new-reset-home ./zig-out/bin/nullclaw agent -s reset-beta -m "Remember session beta clue heron-902. Reply exactly BETA-SAVED."`
+   - 实际返回 `daemon-gateway-ok`
+
+3. reset 前查询 SQLite：
+   - `select key, ifnull(session_id,'NULL'), content from memories where content like '%marlin-901%' or content like '%heron-902%' order by rowid;`
+   - 返回：
+
+```text
+autosave_user_1773722614|NULL|Remember session alpha clue marlin-901. Reply exactly ALPHA-SAVED.
+autosave_user_1773722628|NULL|Remember session beta clue heron-902. Reply exactly BETA-SAVED.
+```
+
+4. 再查 transcript：
+   - `select count(*) from messages where session_id in ('reset-alpha','reset-beta');`
+   - 返回 `0`
+
+5. 只对 `reset-alpha` 发 reset：
+   - `HOME=.tmp/new-reset-home ./zig-out/bin/nullclaw agent -s reset-alpha -m "/new"`
+   - 实际返回 `Session cleared.`
+
+6. reset 后再查：
+   - `select count(*) from memories where key like 'autosave_%';`
+   - 返回 `0`
+   - 再查上面两条 clue，对应结果为空
+
+这条证据链已经足够说明：
+
+- `/new` 不是“只清当前 `-s` label 下的 autosave”
+- 而是“谁执行 `/new`，谁就把整个 autosave 桶清空”
+
+### 26.2 这里真正暴露的不是单点 bug，而是 reset contract 仍然停在 global bucket 思维
+
+把这轮 probe 和前一轮 memory gap 连起来看，`nullclaw` 现在的 reset contract 有两个层次的问题：
+
+1. 第一层：autosave 本来就是 global 的
+   - `Agent.turn()` autosave user / assistant 时传的是 `session_id = null`
+   - 所以不同 `-s` 本来就在共享同一个 recall/autosave 桶
+
+2. 第二层：`/new` 还是 global clear
+   - 即使用户主观上以为自己在重置 `reset-alpha`
+   - 实际执行的是 `DELETE FROM memories WHERE key LIKE 'autosave_%'`
+   - 所以 `reset-beta` 的 autosave 也会一起没掉
+
+换句话说，今天的 `nullclaw` 不只是“session key 没贯通到 memory”这么简单，而是：
+
+**连 reset 边界也还没有被建模成 session-scoped operation。**
+
+这点在用户态上会表现成两个很反直觉的后果：
+
+1. 平时不同 `-s` 会互相读到对方的 autosave
+2. 任何一边执行 `/new`，又会把双方共享的 autosave 一次性清空
+
+这不是普通的 recall 噪音，而是 destructive boundary 根本没立住。
+
+### 26.3 对照 `openclaw`，它的 `/new` / `/reset` 已经明确是 session-key mutation，不是全局 memory wipe
+
+`openclaw` 这边，这条 contract 明显更成熟，而且已经进入产品层：
+
+1. `src/tui/tui-command-handlers.test.ts`
+   - 明确断言 `/new` 会创建新的唯一 session key
+   - `/reset` 会对当前共享 session key 调 `resetSession(key, "reset")`
+
+2. `src/tui/gateway-chat.ts`
+   - `resetSession(key, reason)` 直接把 session key 发给 gateway 的 `sessions.reset`
+
+3. `src/gateway/session-reset-service.ts`
+   - `performGatewaySessionReset(...)` 只读取并更新目标 `key` 对应的 `SessionEntry`
+   - 旧 transcript 归档也是围绕这个 session 的 `sessionId/sessionFile`
+   - 新 entry 则生成新的 `sessionId`
+
+这条主链至少有两个关键特征，是当前 `nullclaw` 没有的：
+
+1. reset 操作有明确 target session key
+2. reset 的持久化 mutation 作用在该 session entry / transcript 上，而不是扫全局共享桶
+
+也就是说，`openclaw` 的 `/new` / `/reset` 语义核心是：
+
+- mutate one session runtime
+- not wipe one global memory namespace
+
+而 `nullclaw` 当前 `/new` 的核心却还是：
+
+- clear local history
+- then globally delete every `autosave_%`
+
+### 26.4 所以下一步不能只说“等 session_id 打通后顺手再修 reset”，而是必须把 reset 一起升格成 session-scoped helper
+
+如果把这轮新增结论压成落地顺序，我会把第 25 节第 3 点再说得更硬一点：
+
+1. 先修 autosave / recall / memory tools 的 session key propagation
+   - 否则 memory 永远是 global bucket
+
+2. 但 `/new` 的 scoped clear 必须作为同一条收敛链上的必做项
+   - 一旦 autosave 真开始带 `session_id`
+   - `clearAutoSaved()` 就不能继续用全局 `LIKE 'autosave_%'`
+   - 必须升级成“只清当前 session 的 autosave”
+
+3. 而且这不该只是一条 SQL 小修
+   - 更好的 seam 是第 24 节已经收束出来的 `resetSession(...)`
+   - 明确承担“清当前 session transcript/meta/autosave”的 destructive contract
+   - CLI / REPL / TUI / gateway 都走同一条 helper
+
+否则就会出现一个很危险的半成品状态：
+
+- autosave 已经开始 session-aware
+- 但 `/new` 还是 global delete
+
+那时 bug 会从“跨 session 互相读”升级成“跨 session 互相删”。
+
+所以这轮新增的最终结论是：
+
+**`nullclaw` 现在的 `/new` 不只是一个实现细节粗糙的 slash command，而是 session runtime contract 还没真正成立的又一条实证。要复刻 `openclaw`，reset 必须和 autosave/recall 一样，被提升成同一条 session-scoped runtime seam。**
