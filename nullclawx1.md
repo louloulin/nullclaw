@@ -1484,3 +1484,242 @@ Memory backend not configured. Cannot search for: archive-signal-omega
 4. 再考虑更高层的 hybrid/vector/snapshot/skill-memory 协同
 
 否则 `nullclaw` 虽然“看起来有 memory”，但在真实 agent runtime 上仍然离 `openclaw` 差一层关键的 session contract。
+
+## 13. 第 8 轮：`gateway/session runtime` 的真实验证
+
+前一轮我已经确认 `nullclaw agent -m ... -s ...` 的单消息 CLI 路径并不是真正的 session-aware runtime。
+这一轮要回答的是另一个更细的问题：
+
+- `nullclaw` 到底是“整个产品都没有 session runtime”
+- 还是“session runtime 已经存在，但只在 gateway/daemon 路径里，CLI 没复用”
+
+这个区别很重要，因为它直接决定后续复刻 `openclaw` 时，应该优先“补统一入口”，还是“从零重做 session 系统”。
+
+### 13.1 验证方法：真实 gateway + 假 provider + SQLite 对照
+
+这一轮我不只看 `src/gateway.zig` / `src/session.zig`，而是直接跑了一条真实 HTTP 路径。
+
+隔离 `HOME` 配置如下：
+
+- `default_provider = "lmstudio"`
+- `memory.backend = "sqlite"`
+- `gateway.require_pairing = true`
+- `gateway.paired_tokens = ["gateway-token", "other-token"]`
+
+然后做了四步：
+
+1. 启动本地假 `lmstudio` 兼容服务，监听 `127.0.0.1:1234`
+   - 把每次 provider 请求体写到 `.tmp/t8-gatewayprobe/logs/provider-request-*.json`
+2. 真实启动：
+
+```text
+HOME=$PWD/.tmp/t8-gatewayprobe/home ./zig-out/bin/nullclaw gateway --host 127.0.0.1 --port 3101
+```
+
+3. 打三条真实请求：
+   - 无 `Authorization` 的 `/webhook`
+   - `Bearer gateway-token` 的首次消息
+   - 同一个 `Bearer gateway-token` 的第二条消息
+   - 另一个 `Bearer other-token` 的对抗消息
+4. 对照查看：
+   - provider 抓包里的 `messages`
+   - `memory.db` 里的 `messages` 表和 `memories` 表
+
+所以这一轮的结论不是“从源码看应该如此”，而是基于真实 gateway 请求、真实 provider 入参和真实 SQLite 落盘。
+
+### 13.2 第一个真实结论：`gateway` 路径确实已经走进 `SessionManager`
+
+先看一条失败路径。未带 bearer token 的请求会真实返回：
+
+```text
+HTTP/1.1 401 Unauthorized
+{"error":"unauthorized"}
+```
+
+这和 `src/gateway.zig` 的 `/webhook` 路由完全一致，说明当前验证确实打到了真正的网关鉴权路径，不是旁路。
+
+再看成功链路。
+
+第一条授权请求：
+
+```text
+Authorization: Bearer gateway-token
+{"message":"alpha-gateway-unique was said in gateway-token session"}
+```
+
+返回：
+
+```text
+{"status":"ok","response":"gateway-probe-ok-1"}
+```
+
+第二条使用同一个 token 的请求：
+
+```text
+Authorization: Bearer gateway-token
+{"message":"What phrase was said earlier in this session?"}
+```
+
+provider 抓到的第二条真实请求 `provider-request-2.json` 里，`messages` 数量变成了 `4`，而且明确包含：
+
+- 上一轮 user turn
+- 上一轮 assistant turn
+- 当前 user turn
+
+抓包摘要如下：
+
+```text
+count=4
+user: [Memory context]
+- autosave_user_1773713478: alpha-gateway-unique was said in gateway-token session
+
+alpha-gateway-unique was said in gateway-token session
+---
+assistant: gateway-probe-ok-1
+---
+user: [Memory context]
+- autosave_user_1773713486: What phrase was said earlier in this session?
+- autosave_user_1773713478: alpha-gateway-unique was said in gateway-token session
+
+What phrase was said earlier in this session?
+```
+
+SQLite `messages` 表也真实出现了按 token 派生的 session key：
+
+```text
+webhook:gateway-token|user|alpha-gateway-unique was said in gateway-token session
+webhook:gateway-token|assistant|gateway-probe-ok-1
+webhook:gateway-token|user|What phrase was said earlier in this session?
+webhook:gateway-token|assistant|gateway-probe-ok-2
+```
+
+这说明一个关键事实：
+
+- `nullclaw` 不是完全没有 session runtime
+- `src/gateway.zig` 里的 `/webhook` 已经真的在调用 `SessionManager.processMessage()`
+- 同 token 会复用同一个 agent 实例和 transcript
+
+也就是说，`nullclaw` 当前的问题不是“session runtime 不存在”，而是“session runtime 只进入了部分入口”。
+
+### 13.3 第二个真实结论：`gateway` 的 transcript 隔离成立，但 `memory` 仍然跨 session 污染
+
+真正重要的对抗路径是第四条请求。
+
+我改用另一个 token：
+
+```text
+Authorization: Bearer other-token
+{"message":"What do you know about alpha-gateway-unique?"}
+```
+
+这条请求对应的 `provider-request-3.json` 很关键：
+
+```text
+count=2
+user: [Memory context]
+- autosave_user_1773713486: What do you know about alpha-gateway-unique?
+- autosave_user_1773713478: alpha-gateway-unique was said in gateway-token session
+
+What do you know about alpha-gateway-unique?
+```
+
+这里有两个同时成立的事实：
+
+1. `count=2`
+   - 说明 `other-token` 没有拿到 `gateway-token` 的 transcript history
+   - `SessionManager` 级别的 session 隔离是成立的
+2. 但 `[Memory context]` 里仍然出现了 `gateway-token` 之前说过的 `alpha-gateway-unique`
+   - 说明 memory enrichment 仍然是跨 session 污染的
+
+SQLite 侧也能直接看到这层断裂：
+
+`messages` 表：
+
+- 已经按 `webhook:gateway-token`
+- `webhook:other-token`
+- 分开保存 transcript
+
+但 `memories` 表里这轮 autosave 的 `session_id` 仍然全是 `<null>`：
+
+```text
+autosave_user_1773713478|conversation|<null>|alpha-gateway-unique was said in gateway-token session
+autosave_assistant_1773713478|daily|<null>|gateway-probe-ok-1
+autosave_user_1773713486|conversation|<null>|What do you know about alpha-gateway-unique?
+autosave_assistant_1773713486|daily|<null>|gateway-probe-ok-3
+```
+
+所以这一轮把一个之前容易混在一起的问题彻底拆开了：
+
+- `session transcript runtime`：gateway 路径已经是真的
+- `session-aware memory runtime`：即使在 gateway 路径里，也还没有真的成立
+
+这和前一轮在 CLI 上看到的现象是连起来的，只是现在更精确：
+
+- CLI 单消息路径：连 transcript session runtime 都没复用
+- gateway 路径：transcript runtime 已接通，但 memory layer 还在全局混流
+
+### 13.4 一个额外暴露的小问题：autosave key 还是秒级，快速请求会互相覆盖
+
+这轮还有一个副发现，虽然不是本轮主目标，但很值得记住。
+
+`memories` 表里没有保留第二条 gateway 请求的 autosave user/assistant，而是被后续同秒请求覆盖掉了。
+从 key 形态可以直接看出来：
+
+- `autosave_user_1773713486`
+- `autosave_assistant_1773713486`
+
+它们显然还是基于秒级时间戳生成的。
+
+这意味着只要连续两次 turn 落在同一秒：
+
+- autosave key 就可能冲突
+- 后一条会覆盖前一条
+
+这个问题不会改变本轮主结论，但会让 memory 证据和真实运行行为进一步失真，后面如果真要把 memory 做成 `openclaw` 级 runtime，最好一并修掉。
+
+### 13.5 和 `openclaw` 的差异，这一轮已经能收敛到“入口统一性”
+
+结合前几轮对 `../openclaw` 的代码阅读，这一轮的对照点已经很清楚。
+
+`openclaw` 的 `src/commands/agent/session.ts` 和 `src/commands/agent.ts` 做的是：
+
+- CLI 入口先 `resolveSession(...)`
+- 直接命中统一的 session store
+- 新 session 时先把 `skillsSnapshot` 持久化到 `SessionEntry`
+- 运行完成后再 `updateSessionStoreAfterAgentRun(...)`
+
+也就是说，`openclaw` 的 CLI/agent 主入口，从一开始就是 session-aware runtime 的一部分。
+
+而 `nullclaw` 当前真实状态是分裂的：
+
+- `gateway` / `daemon` / `channel_loop`：已经在用 `SessionManager`
+- `agent -m ... -s ...`：仍然是单次 `Agent.fromConfig(...).turn(...)`
+- `skills` 也还是 live-from-disk prompt asset，而不是 session snapshot
+
+所以两边的核心差距，到这一轮可以更精确地表述成：
+
+- `nullclaw` 已经有 session runtime 组件，但产品入口不统一
+- `openclaw` 则是把 session store、skills snapshot、run state 都收束到了统一 agent command/runtime contract
+
+### 13.6 对复刻路线的推进意义
+
+这轮把复刻优先级又收紧了一次。
+
+如果目标是“以 `agent + memory + skills` 为核心复刻 `openclaw`”，那下一阶段最高优先级不应该是继续扩 backend，而应该是先统一入口和 contract：
+
+1. 让 CLI / REPL / TUI / gateway 尽量共享同一套 session runtime
+   - 至少让 `agent -s` 真正进入 `SessionManager` 或等效层
+2. 修 `Agent.turn()` 的 memory autosave / recall
+   - 顺序不能再是“先存当前消息，再把自己搜回来”
+   - `session_id` 不能继续是 `null`
+3. 给 skills 引入 session snapshot / version contract
+   - 不再每次从磁盘现扫现拼 prompt
+4. 再考虑更高层的 manager/watcher/sync/status 管理面
+
+现在最准确的判断已经不是“`nullclaw` 缺 session”，而是：
+
+- 它已经有一半 session runtime
+- 但这一半只活在 gateway/daemon 路径里
+- memory 和 skills 还没有被统一收束成 session-aware product contract
+
+这正是它和 `openclaw` 当前最核心、也最可操作的差距。
