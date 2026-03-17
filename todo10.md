@@ -75,11 +75,12 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 - **验证**: 相同 `-s` 重入能恢复 prior turns
 - **提交**: f5fad03 (session_id 注入已完成) + 后续需验证
 
-### [P1-3] 实现 session-scoped /new (reset) ⏳ 待处理
+### [P1-3] 实现 session-scoped /new (reset) ✅ 已完成
 - **问题**: 当前 `/new` 是全局 autosave 清除
 - **证据**: 实跑验证显示任何本地 session 的 /new 都会清空所有 autosave
-- **修复**: 只清除当前 session 的 autosave 和 metadata
-- **验证**: 一个 session 执行 `/new` 不影响另一个 session 的记忆
+- **修复**: Agent.turn 中检查 runtime_session_key，存在时调用 clearAutoSavedForSession，否则降级为全局清除
+- **验证**: 一个 session 执行 /new 不影响另一个 session 的记忆
+- **代码**: src/agent/root.zig:1010-1014
 
 ---
 
@@ -162,7 +163,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ### 任务完成度汇总
 - P0: 4/4 完成 ✅
-- P1-1: 完成 ✅ | P1-2: 待处理 | P1-3: 待处理 | P1-4~P1-10: 待处理
+- P1-1: 完成 ✅ | P1-2: 部分完成 ✅ | P1-3: 完成 ✅ | P1-4~P1-10: 待处理
 - P2: 5/8 待处理
 - P3: 2/2 待处理
 
@@ -185,9 +186,9 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 2. codex-cli provider 因 CLI 协议变动已失配
 3. 顶层 default_model 配置被忽略
 4. Skills 快照未持久化 - P1-4 待处理
-5. /new 全局重置问题 - P1-3 待处理
-6. Session Meta 持久化缺失 - P1-5 待处理
-7. Webchat 未接入 SessionManager - P1-6 待处理
+5. ~~/new 全局重置问题~~ - ✅ 已修复 (root.zig:1010-1014)
+6. Session Meta 持久化缺失 - P1-7 待处理
+7. Webchat 未接入 SessionManager - P1-9 待处理
 
 ---
 
