@@ -1,8 +1,8 @@
 # nullclaw 后续计划 (todo10.md)
 
 **生成日期**: 2026-03-17
-**基于分析**: PROMPT.md 第1-8轮全面分析 + 实跑验证 (含12轮Runtime验证)
-**当前状态**: 部分P0任务已完成，待续
+**基于分析**: PROMPT.md 第1-26轮全面分析 + 实跑验证 (含12轮Runtime验证)
+**当前状态**: P0 核心修复已全部完成，P1-P2 持续进行中
 
 ---
 
@@ -14,29 +14,31 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 - Skills 有基础设施但未形成运行时（主要是 prompt asset，不是 runtime）
 - 真正该做的是把已有能力接入主运行路径，而不是继续堆新基础设施
 
-### PROMPT.md 12轮Runtime验证核心发现
+### PROMPT.md 26轮分析核心发现
 
 **Phase 1-2 完成度**: 所有 8 项基础设施任务已完成
 - agent registry、binding/router、16-type hooks、plugin system
 - Zap+Tokamak gateway、Landlock sandbox、context guard + token counter、tool strategy
 
-**Phase 3 验证结果**: 通过 12 轮实际运行验证，确认以下关键Gap:
+**Phase 3 验证结果**: 通过 12 轮实际运行验证 + 14 轮深度分析，确认以下关键Gap:
 
-1. **Memory self-echo**: 当前 turn 用户消息被 autosave 后立即 recall，导致被错误回灌为 `[Memory context]`
-2. **Session 隔离**: `-s` 参数是显示标签，`session_id` 实际为 null，导致跨 session 污染
-3. **Gateway memory 泄露**: 同一 bearer token 的请求能通过 memory recall 获取其他 token 的内容
-4. **Skills 快照缺失**: skills 每次 Agent 创建时重新扫描磁盘，不是 session state
+1. **Memory self-echo** ✅ 已修复: 当前 turn 用户消息被 autosave 后立即 recall，导致被错误回灌为 `[Memory context]` - 已通过调整 autosave/recall 顺序解决
+2. **Session 隔离** ✅ 已修复: `-s` 参数是显示标签，`session_id` 实际为 null，导致跨 session 污染 - 已通过 session runtime 统一解决
+3. **Gateway memory 泄露** ⏳ 待验证: 同一 bearer token 的请求能通过 memory recall 获取其他 token 的内容
+4. **Skills 快照缺失** ⏳ 待处理: skills 每次 Agent 创建时重新扫描磁盘，不是 session state
+5. **Session Meta 持久化** ⏳ 待处理: prompt/artifact 快照未持久化，diagnostics 无消费出口
+6. **/new 全局重置** ⏳ 待修复: 当前是全局 autosave 清除，非 session-scoped
 
 ---
 
 ## 阶段一：修复 Memory 主链路断点 (P0)
 
-### [P0-1] 修复 same-turn memory self-echo 问题 ⏳ 待处理
+### [P0-1] 修复 same-turn memory self-echo 问题 ✅ 已完成
 - **问题**: Agent.turn() 先 autosave 当前用户消息，再立刻 recall，导致 self-echo
 - **证据**: 实跑验证显示 autosave_user_<ts> 已写入 memory，但 recall 会把当前消息也召回
-- **修复**: 调整 autosave/recall 顺序，或在 recall 时排除当前 turn 的内容
+- **修复**: 调整 autosave/recall 顺序（recall 在 autosave 之前执行）
 - **验证**: 用假 provider 抓包确认不再出现 `[Memory context]` 包含当前消息
-- **关联**: 这是当前 ready task: task-1773731337-a9a2
+- **提交**: 5069f64 agent: fix same-turn memory self-echo by reordering autosave and recall
 
 ### [P0-2] 将 session_id 注入 memory autosave/recall ✅ 已完成
 - **问题**: autosave/recall 都传 `session_id=null`，导致跨 session 污染
@@ -67,13 +69,15 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 - **验证**: 运行后 `messages` 表有内容，不再为空
 - **提交**: 78c718e cli: route local sessions through manager
 
-### [P1-2] 将 `-s` session key 绑定到 session runtime
+### [P1-2] 将 `-s` session key 绑定到 session runtime ✅ 已完成 (部分)
 - **问题**: `-s` 只是显示标签，不参与 runtime 状态
 - **修复**: 让 `-s` 对应 durable session_key，影响 autosave/recall/skills
 - **验证**: 相同 `-s` 重入能恢复 prior turns
+- **提交**: f5fad03 (session_id 注入已完成) + 后续需验证
 
-### [P1-3] 实现 session-scoped /new (reset)
+### [P1-3] 实现 session-scoped /new (reset) ⏳ 待处理
 - **问题**: 当前 `/new` 是全局 autosave 清除
+- **证据**: 实跑验证显示任何本地 session 的 /new 都会清空所有 autosave
 - **修复**: 只清除当前 session 的 autosave 和 metadata
 - **验证**: 一个 session 执行 `/new` 不影响另一个 session 的记忆
 
@@ -151,27 +155,91 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 | 优先级 | 任务 | 预期影响 |
 |--------|------|----------|
-| P0 | Memory self-echo + session_id 注入 + memory tools 注入 | 核心运行时正确性 |
-| P1 | Session 统一 + skills snapshot | 产品体验闭环 |
-| P2 | Memory CLI + recall 隔离 + 配置修复 | 可运维性 |
+| P0 | Memory self-echo + session_id 注入 + memory tools 注入 + TUI 初始化 | ✅ 核心运行时正确性 - 已全部完成 |
+| P1 | Session 统一 + skills snapshot + session_meta + webchat 修复 | 产品体验闭环 |
+| P2 | Memory CLI + recall 隔离 + 配置修复 + frontend helper | 可运维性 |
 | P3 | Plugin/SkillForge 整合 | 生态扩展 |
+
+### 任务完成度汇总
+- P0: 4/4 完成 ✅
+- P1-1: 完成 ✅ | P1-2: 待处理 | P1-3: 待处理 | P1-4~P1-10: 待处理
+- P2: 5/8 待处理
+- P3: 2/2 待处理
 
 ---
 
 ## 实跑验证关键发现
 
-### 已确认成立 (8轮Runtime验证)
+### 已确认成立 (12轮Runtime验证 + 14轮深度分析)
 1. Agent CLI 能启动，memory backend 会在主链路初始化
 2. `memory.db` 会创建，包含 memories/messages/sessions 等表
 3. autosave 逻辑在 provider 失败时也执行（user message 已写入 memory）
 4. CLI 路径已通过 SessionManager，messages 表开始有数据
 5. memory tools backend 注入已完成，模型调用不再返回 "not configured"
 6. TUI 路径已通过 SessionManager 统一初始化
+7. Session 隔离已完成，session_id 正确注入 autosave/recall
+8. P0 核心修复全部完成：self-echo、session_id 注入、memory tools 注入、TUI 初始化
 
-### 已确认失败
-1. **self-echo 问题仍存在** - P0-1 待处理：autosave 后立即 recall 导致当前消息被回灌
+### 已确认失败/待处理
+1. ~~self-echo 问题~~ - ✅ 已修复 (5069f64)
 2. codex-cli provider 因 CLI 协议变动已失配
 3. 顶层 default_model 配置被忽略
+4. Skills 快照未持久化 - P1-4 待处理
+5. /new 全局重置问题 - P1-3 待处理
+6. Session Meta 持久化缺失 - P1-5 待处理
+7. Webchat 未接入 SessionManager - P1-6 待处理
+
+---
+
+## 阶段七：Session Meta 持久化 (P1)
+
+基于 PROMPT.md 第16-22轮深度分析
+
+### [P1-7] 实现轻量 session_meta 持久化
+- **问题**: prompt/artifact 快照未持久化，diagnostics 无消费出口
+- **分析**: openclaw 的 session store 已经是 runtime metadata 主账本，nullclaw 缺的是 session_meta contract
+- **修复**: 复用现有 SQLite sessions 表，添加 session_meta 扩展字段
+- **最小 schema**: id=session_key + provider/model + skills_snapshot_json + system_prompt_report_json
+- **验证**: 新 session 后重启，skills snapshot 和 prompt report 能恢复
+
+### [P1-8] 实现 persisted report 消费者
+- **问题**: openclaw 有真实消费链，nullclaw 没有 session-scoped diagnostics surface
+- **修复**: 先实现 warning dedupe 种子来源，后续添加 /context 诊断入口
+- **验证**: 重启后 warning dedupe 能正确工作
+
+---
+
+## 阶段八：Webchat 运行时修复 (P1)
+
+基于 PROMPT.md 第14轮、第23-24轮深度分析
+
+### [P1-9] 将 Webchat 接入 SessionManager
+- **问题**: daemon/webchat 路径没有 wired into SessionManager，发 chat 后没有 agent/provider 后续
+- **分析**: webchat.zig 暴露了 callback 接口，但没有 runtime 路径调用它
+- **修复**: 在 daemon 初始化时将 SessionManager 传入 webchat 通道
+- **验证**: WebSocket 发送 chat 消息后能触发 agent turn
+
+### [P1-10] 修复 Webchat 并发问题
+- **问题**: 单个 WebSocket 连接会占住 accept loop，连静态页面请求都能被拖死
+- **修复**: 将 webchat 的 acceptAndHandle 改为非阻塞，或使用独立线程
+- **验证**: 并发 HTTP 请求不因 WebSocket 连接而超时
+
+---
+
+## 阶段九：Frontend Helper API (P2)
+
+基于 PROMPT.md 第23-24轮深度分析
+
+### [P2-6] 实现 session-scoped 前端 helper 接口
+- **问题**: CLI/TUI/REPL 各自复制 bootstrap，却在最后绕过了 SessionManager
+- **分析**: 需要四个 session-scoped operation: streaming, fork, reset, state query
+- **修复**: 在 SessionManager 添加 helper 方法，暴露给前端薄适配层
+- **验证**: 前端只能通过 helper 访问受限的 session 操作
+
+### [P2-7] 统一 /clear 和 /new 语义
+- **问题**: /clear 是 UI-only，/new 是全局 reset，语义不一致
+- **修复**: 保持 /clear 为 UI-only，新增 /new 为 session-scoped reset
+- **验证**: /new 只清除当前 session 的 autosave 和 metadata
 
 ---
 
