@@ -2962,3 +2962,249 @@ sessions (
 - 让它成为 `SessionManager` 的一部分
 
 这比直接复刻 `openclaw` 的完整 session store 小很多，但已经足够把 `nullclaw` 从“只有 transcript 的 session”推进到“开始有 runtime metadata 的 session”。
+
+## 20. 把 `session_meta` 真正落进代码时，最小实现 seam 应该怎么拆
+
+第 19 节回答的是“该存什么”；这一节要继续回答“如果现在真的动 Zig 代码，最小该改哪些 seam，顺序怎么拆，测试怎么锁”。
+
+我这轮重新回读了 `src/session.zig`、`src/agent/root.zig`、`src/agent/prompt.zig`、`src/agent/registry.zig`、`src/memory/sqlite.zig` 与现有测试后，结论比上一轮更具体了一点：**最小实现不能只靠给 SQLite 加两列，还必须补一条 `SessionManager -> Agent first-turn prompt -> sqlite` 的窄接缝。**
+
+### 20.1 先看现有代码里真正卡住的三个点
+
+当前 live path 有三个非常具体的约束：
+
+1. `src/session.zig` 的 `SessionManager.getOrCreate(...)` 只恢复 transcript
+   - 它只会调用 `sqlite_mem.loadMessages(session_key)`
+   - 没有任何 `loadSessionMeta(...)`
+   - `Session` 结构也没有 metadata 字段
+
+2. `src/agent/root.zig` 的 `Agent.turn()` 把首轮 prompt 构建完全包在内部
+   - `!self.has_system_prompt` 时直接调用 `prompt.buildSystemPrompt(...)`
+   - 然后马上拼 `dispatcher.buildToolInstructions(...)`
+   - 最后直接 append 到 `history`
+   - 外层拿不到“这次 prompt 到底用了什么 skills state / report”
+
+3. 仓库里虽然已经有 `AgentFactory.system_prompt_override`
+   - 但 `src/agent/registry.zig` 的 `createAgent(...)` 目前并没有把它写进 `Agent`
+   - 所以它现在是个“字段存在、live path 不消费”的死 seam
+   - 更重要的是，它的语义是 factory 级，而我们缺的是 session 级 snapshot seam
+
+这三个点合在一起，意味着最小实现不能走“只给 `sessions` 表加列，再期待现有代码自然消费”的路线。
+
+### 20.2 SQLite seam：只负责 row/blob，不负责 prompt 逻辑
+
+这一层最小应该只做存取，不做 prompt 解析或技能计算。
+
+我认为 `src/memory/sqlite.zig` 里应新增一组非常窄的 API：
+
+```zig
+pub const SessionMetaRow = struct {
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    skills_snapshot_json: ?[]const u8 = null,
+    system_prompt_report_json: ?[]const u8 = null,
+};
+
+pub fn loadSessionMeta(self: *Self, allocator: Allocator, session_id: []const u8) !?SessionMetaRow
+pub fn saveSessionMeta(self: *Self, session_id: []const u8, row: SessionMetaRow) !void
+pub fn clearSessionMeta(self: *Self, session_id: []const u8) !void
+```
+
+为什么这一层只做 row/blob：
+
+- `sqlite.zig` 现在的职责一直是 storage adapter，而不是 prompt/runtime policy
+- `skills_snapshot_json.prompt` 的语义属于 prompt 层，不属于存储层
+- 把 JSON 解析塞进 `sqlite.zig` 会把 schema 演化和 runtime 语义耦死
+
+所以最小 SQLite seam 只需要：
+
+1. 给 `sessions` 表补 migration
+   - `skills_snapshot_json TEXT`
+   - `system_prompt_report_json TEXT`
+
+2. 做 upsert / load / clear
+
+3. 为现有老库提供幂等 migration helper
+   - 路径上更像今天的 `migrateSessionId()`
+   - 而不是改出一套新的 session store
+
+### 20.3 `SessionManager` seam：`Session.meta` 必须成为内存态事实来源
+
+SQLite row 够了，但单靠 row 不会自动变成 runtime contract。真正要把 contract 立起来，`src/session.zig` 里至少还需要一个内存态承载物。
+
+我更倾向于最小加一个 `SessionMeta`：
+
+```zig
+pub const SessionMeta = struct {
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    skills_snapshot_json: ?[]const u8 = null,
+    skills_prompt_override: ?[]const u8 = null,
+    system_prompt_report_json: ?[]const u8 = null,
+
+    pub fn deinit(self: *SessionMeta, allocator: Allocator) void { ... }
+};
+```
+
+然后让 `Session` 增加：
+
+```zig
+meta: SessionMeta = .{},
+```
+
+这里故意把 `skills_snapshot_json` 和 `skills_prompt_override` 分开，是因为：
+
+- 持久化时要写回原始 JSON blob
+- runtime 首轮 prompt 只需要一段已经抽出来的 `prompt` 文本
+- 这一层先把 JSON 中的 `"prompt"` 抽出来缓存，后续不必每轮再 parse
+
+于是 `SessionManager` 的最小读写顺序可以变成：
+
+1. `getOrCreate(...)`
+   - 创建 `Agent`
+   - `loadMessages(...)`
+   - `loadSessionMeta(...)`
+   - 把 row 转成 `session.meta`
+
+2. `processMessage(...)`
+   - turn 前把 `session.meta.skills_prompt_override` 交给 agent
+   - turn 后如果生成了新的 prompt artifacts，再写回 `saveSessionMeta(...)`
+
+3. `/new`
+   - 现在只会 `clearMessages(session_key)` + `clearAutoSaved()`
+   - 最小闭环必须再补：
+     - `clearSessionMeta(session_key)`
+     - 清掉当前 `session.meta`
+
+最后这点尤其重要。否则即便 SQLite row 被删掉，同进程内这个 `Session` 仍可能继续拿旧 snapshot 构建下一轮 prompt。
+
+### 20.4 prompt seam：应该覆盖“skills section”，而不是整个 system prompt
+
+回读 `src/agent/prompt.zig` 后，我觉得最小可行 seam 不是 `system_prompt_override`，而是 **`skills_prompt_override`**。
+
+原因很直接：
+
+- 第 19 节已经收敛过，第一版真正需要冻结的是 skills state，不是整段 system prompt
+- `AGENTS.md`、tools、workspace、datetime、runtime 这些部分当前仍然可以 live 生成
+- 如果直接覆盖整段 system prompt，会把日期、workspace、甚至后续 report 生成一起冻结，副作用太大
+
+所以 prompt 层最小更像是把现有 `buildSystemPrompt(...)` 拆成：
+
+```zig
+pub const PromptContext = struct {
+    workspace_dir: []const u8,
+    model_name: []const u8,
+    tools: []const Tool,
+    skills_prompt_override: ?[]const u8 = null,
+};
+
+pub const PromptArtifacts = struct {
+    text: []const u8,
+    skills_snapshot_json: ?[]const u8,
+    system_prompt_report_json: ?[]const u8,
+};
+
+pub fn buildSystemPromptArtifacts(
+    allocator: Allocator,
+    ctx: PromptContext,
+) !PromptArtifacts
+```
+
+其中最小拆分可以是：
+
+1. `appendSkillsSection(...)` 保留现有 live path
+2. 新增一个“skills section artifacts builder”
+   - 没 override 时，现算 skills section + 生成 snapshot JSON
+   - 有 override 时，直接把 override 拼进 prompt，同时 report 标记 `source = "snapshot"`
+3. `buildSystemPrompt(...)` 自己退化成一个 wrapper
+   - 内部调用 `buildSystemPromptArtifacts(...)`
+   - 只返回 `artifacts.text`
+
+这样做的好处是：
+
+- 旧调用点还能继续编译
+- 新 session 路径可以多拿到 snapshot/report
+- 不需要一口气把 prompt builder 改成巨大的状态机
+
+### 20.5 `Agent` seam：需要一个极窄的“session prompt handoff”接口
+
+最麻烦的一点在于：system prompt 现在是在 `Agent.turn()` 内部构建的。
+
+这意味着即使 `SessionManager` 已经把 `session.meta` 读出来了，如果 `Agent` 本身没有一个窄接口去接收 override、吐出 artifacts，外层还是没法把 metadata 接成闭环。
+
+因此我认为 `src/agent/root.zig` 最小还需要补一条很窄的 handoff seam，例如：
+
+```zig
+pub fn setSkillsPromptOverride(self: *Agent, override: ?[]const u8) !void
+pub fn takePendingPromptArtifacts(self: *Agent) ?prompt.PromptArtifacts
+```
+
+语义可以非常小：
+
+1. `SessionManager.processMessage(...)` 在 `turn()` 前调用 `setSkillsPromptOverride(...)`
+2. `Agent.turn()` 首轮构建 prompt 时改走 `buildSystemPromptArtifacts(...)`
+3. `Agent` 把首轮实际生成的 artifacts 暂存起来
+4. `SessionManager.processMessage(...)` 在 turn 成功后调用 `takePendingPromptArtifacts()`
+5. 如果拿到了，就 `saveSessionMeta(...)`
+
+我之所以更偏向这条 seam，而不是把 prompt 构建整个挪出 `Agent.turn()`，是因为：
+
+- 这轮目标只是补最小 metadata contract，不是重写 `Agent.turn()`
+- prompt 构建、tool instructions 拼接、history append 现在已经深嵌在 `Agent.turn()`
+- 强行把首轮 prompt 外提会把 diff 放大到 session/prompt/agent 三层一起重排
+
+所以更现实的最小路线是：**保留 prompt 构建发生在 `Agent.turn()`，但给 `SessionManager` 一条可控的前后 handoff seam。**
+
+### 20.6 建议的实现顺序与测试顺序
+
+如果后面真的要把这件事落代码，我建议顺序不要按“从外到内”乱改，而是按下面四步拆：
+
+1. 先落 SQLite seam
+   - `migrateSessionMetaColumns`
+   - `load/save/clearSessionMeta`
+   - 测试：round-trip、upsert、clear 不影响 `messages`
+
+2. 再落 prompt artifacts seam
+   - `buildSystemPromptArtifacts(...)`
+   - `skills_prompt_override`
+   - 测试：有 override 时不再 live scan skills，但 `AGENTS.md` / tools / runtime 仍照常注入
+
+3. 再落 `Agent` 的 handoff seam
+   - `setSkillsPromptOverride(...)`
+   - `takePendingPromptArtifacts()`
+   - 测试：只有首轮注入 system prompt 时才生成 artifacts，后续 turn 不重复产出
+
+4. 最后接 `SessionManager`
+   - `getOrCreate()` 读 transcript + meta
+   - `processMessage()` 写 transcript + meta
+   - `/new` 清 transcript + autosave + meta + in-memory `Session.meta`
+   - 测试：
+     - 新 session 首轮会写出 metadata
+     - 恢复 session 时优先使用 snapshot prompt
+     - `/new` 后旧 snapshot 不再污染同进程后续 turn
+
+这一顺序有一个实际好处：每一步都能被现有测试文件本地锁死，不必一开始就跑真正的 gateway / daemon 集成链路。
+
+### 20.7 这轮拆完之后，最小 seam 已经收敛到四个新增点
+
+所以，如果把“最小可实现边界”压成一句话，我现在的版本会是：
+
+1. `src/memory/sqlite.zig`
+   - `SessionMetaRow`
+   - `load/save/clearSessionMeta`
+
+2. `src/session.zig`
+   - `Session.meta`
+   - `getOrCreate/processMessage` 读写 metadata
+   - `/new` 清内存态 + 持久态 metadata
+
+3. `src/agent/prompt.zig`
+   - `skills_prompt_override`
+   - `buildSystemPromptArtifacts`
+
+4. `src/agent/root.zig`
+   - agent 级的 session prompt handoff seam
+
+这四个点里，真正不该再绕开的结论只有一个：**不要把 session 级 snapshot 误塞进现有 `AgentFactory.system_prompt_override`。它既不是 session 级事实来源，当前也根本没接进 live `Agent` 创建路径。**
+
+这也解释了为什么第 19 节虽然已经把 schema 边界说清楚了，但如果不继续拆这 4 个 seam，真正写代码时还是会卡在“列加上了，runtime 却没人吃”。
