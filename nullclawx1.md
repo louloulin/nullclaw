@@ -2515,3 +2515,198 @@ autosave_assistant_1773713486|daily|<null>|gateway-probe-ok-3
    - `memory_*` tools
 
 只有这一步成立之后，`nullclaw` 的 memory 才会从“后端能力存在，但 runtime contract 是裂开的”，收敛到接近 `openclaw` 的 session-aware memory runtime。
+
+## 18. 再补一个关键缺口：`openclaw` 的 `systemPromptReport + session runtime metadata` 已经是事实来源，`nullclaw` 还停在“一次性拼 prompt”
+
+前几节已经把 `skillsSnapshot` 和 `memory session key` 拆开了，但如果继续顺着真实代码往下看，会发现 `openclaw` 还有一层经常被低估的 contract：
+
+- session entry 里不仅有 transcript 索引
+- 也不仅有 `skillsSnapshot`
+- 它还持续保存并回用 `systemPromptReport` 与一整组 runtime metadata
+
+而 `nullclaw` 当前的 prompt 生命周期，基本还是：
+
+1. `Agent.turn()` 首轮即时生成 system prompt
+2. 把结果塞进当前 `Agent.history`
+3. 之后只在这个进程内复用
+4. 进程外没有 prompt provenance，也没有 session 级 prompt/report 元数据
+
+这会让前面几轮看到的差距更完整一些：`nullclaw` 缺的不是单个 “skills snapshot feature”，而是一整层 session metadata contract。
+
+### 18.1 `openclaw` 的 session entry 里，`systemPromptReport` 不是附属调试字段，而是 runtime state 的一部分
+
+`../openclaw/src/config/sessions/types.ts` 里的 `SessionEntry` 本身就已经说明了设计方向。
+
+除了前面已经提过的 `skillsSnapshot`，同一个 entry 里还放了：
+
+- `modelProvider` / `model`
+- `contextTokens`
+- `fallbackNotice*`
+- `cliSessionIds`
+- channel / delivery / thread 相关元数据
+- `skillsSnapshot`
+- `systemPromptReport`
+- `acp`
+
+而 `SessionSystemPromptReport` 也不是一句“上次 prompt 多大”这么简单；它具体包含：
+
+- `source` / `generatedAt`
+- `sessionId` / `sessionKey`
+- `provider` / `model`
+- `workspaceDir`
+- bootstrap 限额与 truncation 元数据
+- sandbox 状态
+- `systemPrompt` 的字符拆分
+- 注入了哪些 workspace 文件、各自是否截断
+- `skills` prompt 的字符占用与 entry 列表
+- `tools` 列表与 schema 的字符占用
+
+这说明在 `openclaw` 里，session store 保存的不是“运行后的附带统计”，而是 **一份可继续被 runtime、恢复逻辑、诊断命令消费的 prompt provenance**。
+
+### 18.2 更关键的是：`openclaw` 的运行路径真的会回读并更新这份 report
+
+这不是类型层面的“看起来支持”，真实调用链已经把它接起来了。
+
+第一，run 前就会消费旧 report。
+
+`../openclaw/src/commands/agent.ts` 在真正发起运行前，会先从 `params.sessionEntry?.systemPromptReport` 里取出 bootstrap warning 的 signature 历史，再把它传进这次 run。也就是说，上一次 prompt 截断/告警的状态会进入下一次运行，而不是每轮从零开始。
+
+第二，run 中会生成新的 report。
+
+`../openclaw/src/agents/pi-embedded-runner/run/attempt.ts` 在构建 embedded system prompt 后，会立刻调用 `buildSystemPromptReport(...)`，把这次真实运行使用的：
+
+- provider / model
+- workspace
+- bootstrap 限额
+- sandbox runtime
+- injected files
+- `skillsPrompt`
+- tools
+
+全部汇总成一份 `systemPromptReport`。
+
+第三，run 后会把最新 report 写回 session store。
+
+`../openclaw/src/commands/agent/session-store.ts` 的 `updateSessionStoreAfterAgentRun(...)` 会把 `result.meta.systemPromptReport` 合并进 store；`session-store.test.ts` 还专门断言了 `warningSignaturesSeen` 会被持久化，供后续 warning dedupe 使用。
+
+第四，诊断路径优先消费已有 report，而不是总是重新估算。
+
+`../openclaw/src/auto-reply/reply/commands-context-report.ts` 明确写了：如果 session entry 里已有 `source === "run"` 的 `systemPromptReport`，就直接返回它；只有没有真实 run report 时，才退回到 `estimate` 路径重新估算。
+
+所以这里真正成立的 contract 是：
+
+- run 产生 report
+- session store 持久化 report
+- 下一轮 run 和诊断命令继续消费 report
+
+它已经是 runtime 的事实来源之一，而不是“开发者调试时顺便看看”。
+
+### 18.3 对照 `nullclaw`，现在的 prompt contract 仍然是 per-`Agent` 的内存态
+
+`nullclaw` 这边的 prompt 构建方式明显还停在更早的阶段。
+
+`src/agent/root.zig` 里，`Agent.turn()` 在 `!self.has_system_prompt` 时调用 `prompt.buildSystemPrompt(...)`，然后再追加 `dispatcher.buildToolInstructions(...)`，最后把合成后的 system prompt 直接塞进 `history`。这个过程有几个很重要的性质：
+
+1. 它只在当前 `Agent` 实例的首轮发生
+2. prompt 产物只存在于这个 `Agent.history`
+3. 没有独立的 report 结构被返回或持久化
+4. 也没有把 prompt provenance 写回 `SessionManager`
+
+`src/agent/prompt.zig` 的输入也很有限，只有：
+
+- `workspace_dir`
+- `model_name`
+- `tools`
+
+然后它会 live 读取 `AGENTS.md`，再即时调用 `listSkillsMerged(...)` / `listSkills(...)` 去扫 skills 并拼 prompt。也就是说，skills 和 bootstrap 文件的状态来源仍然是 **当前文件系统现场**，而不是某个 session 已冻结的事实快照。
+
+`src/session.zig` 的 `Session` 结构也印证了这一点。它只保存：
+
+- `agent`
+- `agent_id`
+- `created_at` / `last_active`
+- `session_key`
+- `turn_count`
+- `owned_tools`
+
+新建 session 时会从 SQLite `messages` 表回放 transcript，但没有任何：
+
+- `skills_snapshot`
+- `system_prompt_report`
+- runtime model/provider metadata
+- prompt truncation warning state
+
+再看入口路径，这个缺口会更明显：
+
+- `src/agent/cli.zig` 的单消息模式仍然直接 `Agent.fromConfig(...)`
+- REPL 也是直接建 `Agent`
+- `runTuiMode(..., _session_id)` 甚至直接丢弃 session 参数
+
+所以 `nullclaw` 当前真正被持久化和恢复的，仍然主要只有 transcript 本身，而不是“这段 transcript 当时跑在什么 prompt/runtime state 上”。
+
+### 18.4 这说明差距其实要拆成两层：入口接线问题之外，还有 `session metadata contract` 缺席
+
+到这一步后，我觉得可以把前面几轮的结论再压缩得更精确一些。
+
+第一层缺口是入口接线：
+
+- CLI / REPL / TUI / webchat 没有统一走 `SessionManager`
+- 所以很多入口连 transcript session runtime 都没完整接上
+
+第二层缺口是 session metadata contract：
+
+- 即使像 gateway 这样已经接入 `SessionManager`
+- 当前也只是把 transcript 落进 `messages`
+- prompt provenance 仍然不会被写成 session state
+
+这两层不能混在一起说。
+
+如果只修第一层，把所有入口都接到 `SessionManager`，`nullclaw` 会得到：
+
+- 同进程 session 复用
+- transcript 持久化更统一
+
+但依然得不到：
+
+- 跨进程稳定的 skills/prompt 事实来源
+- prompt truncation / warning dedupe 状态
+- “这次 run 究竟注入了哪些 bootstrap/skills/tools” 的可回读记录
+
+换句话说，前几轮已经证明 `nullclaw` 在 transcript 这一半链路上“有 session”；而这一轮补出来的是：**在 prompt provenance 这一半链路上，它几乎还没有 session。**
+
+### 18.5 如果要按最小代价向 `openclaw` 靠拢，下一步该补的是轻量 `session_meta`，而不是整套重 UI
+
+这并不意味着 `nullclaw` 必须照搬 `openclaw` 整个 `sessions.json` 体系。
+
+按当前 Zig 架构和已有 SQLite 路线，最小复刻边界其实已经比较清楚了：
+
+1. 先继续沿第 15 节的路线，把 CLI/TUI/webchat/gateway 统一收束到同一个 session runtime
+2. 在此基础上，为 `SessionManager` 增加一份轻量 `session_meta` 持久化
+3. 这份 metadata 最少应覆盖：
+   - runtime `session_key`
+   - model/provider
+   - `skills_snapshot`
+   - `system_prompt_report`
+   - bootstrap warning signatures / truncation 状态
+4. run 首轮构建 prompt 时先尝试读取 snapshot/report
+5. run 完成后再把最新 report 写回
+
+而哪些东西现在不必急着照搬，也可以明确写出来：
+
+- 不必先复刻 `openclaw` 的完整浏览器诊断 UI
+- 不必先做完整 channel/delivery metadata 全覆盖
+- 也不必为了这一步重写 prompt builder 或 tool abstraction
+
+因为 `nullclaw` 现阶段最关键的问题，不是“少一个显示 prompt breakdown 的命令”，而是：
+
+- runtime 还没有把 prompt provenance 视为 session state
+- skills snapshot 和 prompt report 也还没有成为跨进程恢复的事实来源
+
+所以这轮之后，我会把最小复刻路线再往前推一步：
+
+- 第 15 节解决“所有入口都走同一个 session runtime”
+- 第 16 节解决“skills 先变成 session-scoped snapshot”
+- 第 17 节解决“memory 真正吃到同一条 session key”
+- 而这一节补上的，则是第四块：**prompt/runtime metadata 也要进入 session contract**
+
+只有这四块都成立，`nullclaw` 才不只是“有 session 的 transcript + 有 memory backend + 会扫 skills”，而会真正开始接近 `openclaw` 那种以 session 为事实来源的 agent runtime。
