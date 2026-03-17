@@ -3752,3 +3752,283 @@ TUI 现在最大的假象不是 `-s`，而是 `/clear`：
 `nullclaw` 的 CLI/TUI 统一接入 `SessionManager`，最小并不是“把某几个 `Agent.fromConfig` 改成 `SessionManager.processMessage`”，而是：
 
 **先把 `-s` 收敛成跨单消息/REPL/TUI 共享的 durable `session_key`，再在 `SessionManager` 上补一条只服务 streaming/tree/fork/UI 命令的薄适配 seam，让前端不再拥有第二套 session 事实来源。**
+
+## 24. 把 `streaming/tree/fork/reset` 收束成可落代码的最小 helper API，关键不是“前端还能摸到 `Agent`”，而是“前端只能摸到被 `SessionManager` 限制过的那一小层”
+
+### 24.1 先对照 `openclaw`：前端真正拿着的不是 agent runtime，而是 `sessionKey` 路由权 + 一点只读 session 元数据
+
+这一轮再往前看一步，会发现 `openclaw` 的前端 seam 比“统一 session runtime”还更窄：
+
+1. `src/tui/gateway-chat.ts`
+   - `sendChat(...)`
+   - `loadHistory(...)`
+   - `resetSession(...)`
+   - 全都显式按 `sessionKey` 工作
+
+2. `src/tui/tui-session-actions.ts`
+   - `loadHistory()` 会把返回的 `sessionId` 写进 `state.currentSessionId`
+   - 但真正的路由/切 session 仍看 `state.currentSessionKey`
+
+3. `src/tui/tui-command-handlers.ts`
+   - `/new` 与 `/reset` 是显式 session action
+   - 不是前端自己直接持有 live agent，然后本地调用某个 `clearHistory()` 或 `fork()`
+
+也就是说，`openclaw` 前端的 contract 其实是两层：
+
+- **`sessionKey`**：durable 路由身份，决定 transcript/history/reset 到底落在哪个 session 上
+- **`sessionId`**：返回给前端展示、事件过滤、状态栏的 runtime 元数据
+
+前端可以读第二层，但不会自己拥有第一层背后的 runtime 实现。
+
+### 24.2 反过来看 `nullclaw`，当前缺的不是“更多字段”，而是 `SessionManager` 根本没有 frontends 可消费的 helper 面
+
+`src/session.zig` 现在对外基本只有两条 live seam：
+
+1. `getOrCreate(channel_type, session_key)`
+2. `processMessage(channel_type, session_key, content)`
+
+但这两条 seam 对 CLI/TUI 来说都不够：
+
+- `getOrCreate()` 返回的是 raw `*Session`
+- `processMessage()` 只支持“文本进，最终字符串出”
+
+于是前端一旦想要下面这些能力：
+
+- turn 期间临时挂 `stream_callback`
+- 读当前 agent lineage 做 `/tree` / 欢迎文案
+- 触发 `/fork`
+- 触发 durable reset，而不是只清屏
+
+它就会自然滑回“直接持有 `Agent`”这条老路。
+
+这正是今天 `src/agent/cli.zig` 的真实状态：
+
+- REPL/TUI 直接读 `agent.getSessionInfo()`
+- 直接调 `agent.formatSessionTree()`
+- 直接调 `agent.fork()`
+- TUI 的 `/clear` 直接调 `app.chat_view.clear()`
+- streaming 直接写 `agent.stream_callback`
+
+所以如果不再补一层 helper，CLI/TUI 就算表面上开始复用 `SessionManager`，最后也很容易退化成：
+
+**`SessionManager` 只负责拿 session，前端再继续自己管 live agent。**
+
+那 session split-brain 只是换个地方继续存在。
+
+### 24.3 真实 probe 也已经证明：这几类能力不是抽象担心，而是今天就还绑在前端私有 agent 上
+
+这轮我专门又跑了两组前端 probe：
+
+1. **REPL**
+   - `./zig-out/bin/nullclaw agent -s seam-helper-repl`
+   - 输入 `/tree`
+     - 输出的是随机 `Agent.session_id`
+   - 输入 `/fork`
+     - 直接创建新的 branch id，并把本地 agent 替换成 forked agent
+   - 输入 `/new`
+     - 返回 `Session cleared.`
+   - 随后 `exit`
+     - 会因为 `/fork` 后 ownership/teardown 处理不当，double free `Agent.tool_specs` 并 panic
+
+2. **TUI**
+   - `./zig-out/bin/nullclaw agent --tui -s seam-helper-tui`
+   - 欢迎屏仍显示随机 `Agent.session_id`，不是传入的 `-s`
+   - 输入 `/help`
+     - 只列出 `clear/theme/help/tree/fork`
+   - 输入 `/clear`
+     - 没有任何 `Session cleared` / reset 反馈
+     - 只是把 chat view 清空
+
+再补一条 SQLite 证据：
+
+- `sqlite3 ~/.nullclaw/workspace/memory.db "select session_id, count(*) from messages where session_id in ('seam-helper-repl','seam-helper-tui') group by session_id;"`
+- 返回空结果
+
+这说明 REPL/TUI 里的 `/tree`、`/fork`、`/new`、`/clear`，今天都还没有进入 durable local `session_key` contract。
+
+而 `/fork` probe 触发的 double free 也反过来说明了一件事：
+
+**让前端继续自己拥有 live agent lifecycle，不只是架构不干净，而是已经开始产生真实资源管理 bug。**
+
+### 24.4 所以最小 helper API 不该暴露 raw `*Session`，而应该压成四个 session-scoped operation
+
+我现在更倾向把这层 seam 直接收敛成 4 个 helper，而不是暴露一个“前端自己进去拿 `session.agent`”的半成品接口。
+
+最小形状大概更像这样：
+
+```zig
+pub const FrontendTurnOptions = struct {
+    stream_callback: ?providers.StreamCallback = null,
+    stream_ctx: ?*anyopaque = null,
+};
+
+pub const FrontendSessionState = struct {
+    session_key: []const u8,
+    agent_session_id: ?[]const u8,
+    parent_agent_session_id: ?[]const u8,
+    turn_count: u64,
+};
+
+pub fn processFrontendTurn(
+    self: *SessionManager,
+    channel_type: []const u8,
+    session_key: []const u8,
+    content: []const u8,
+    opts: FrontendTurnOptions,
+) ![]const u8
+
+pub fn getFrontendSessionState(
+    self: *SessionManager,
+    channel_type: []const u8,
+    session_key: []const u8,
+) !FrontendSessionState
+
+pub fn forkSession(
+    self: *SessionManager,
+    channel_type: []const u8,
+    source_session_key: []const u8,
+    target_session_key: []const u8,
+) !FrontendSessionState
+
+pub fn resetSession(
+    self: *SessionManager,
+    channel_type: []const u8,
+    session_key: []const u8,
+) !void
+```
+
+这 4 个 helper 分工其实很清楚：
+
+1. **`processFrontendTurn(...)`**
+   - 在 session lock 内临时设置 `agent.stream_callback` / `stream_ctx`
+   - turn 结束后恢复原值
+   - 前端因此不必拿到 raw agent，也不用自己管理 callback 生命周期
+
+2. **`getFrontendSessionState(...)`**
+   - 只返回欢迎文案、header、`/tree` 所需的 lineage 数据
+   - 前端读得到 `agent_session_id`
+   - 但读不到可变的 `Agent` 指针
+
+3. **`forkSession(...)`**
+   - 真正做的是 durable session mutation
+   - 不是本地 `Agent.fork()` 一下就算完
+   - 未来这里还要一并复制 transcript / `session_meta`
+
+4. **`resetSession(...)`**
+   - 明确承担“清当前 session transcript/meta/autosave”的 destructive contract
+   - 前端只负责在成功后更新 chat view / header
+
+这里最重要的不是 helper 名字，而是边界：
+
+**前端拿到的是“受限的 session operation”，不是“Session/Agent 的内部所有权”。**
+
+### 24.5 `streaming`、`/tree`、`/fork` 三者里，真正必须提升成 session operation 的只有两个半
+
+如果再细分一下，这三类能力的性质其实不同：
+
+1. **streaming**
+   - 是“一次 turn 的临时配置”
+   - 必须围绕 `SessionManager` 的 turn 执行包起来
+
+2. **`/tree`**
+   - 本质是只读 view
+   - 它可以继续作为前端 helper 存在
+   - 但输入数据不该再来自前端私有 `Agent`
+   - 而应来自 `getFrontendSessionState(...)`
+
+3. **`/fork`**
+   - 不是 view，而是 mutation
+   - 一旦 fork 后还希望 resume / restore / diagnostics / memory 都成立，它就不能继续只是本地 `Agent.fork()`
+   - 它必须升级成真正创建新 durable `session_key` 的 session operation
+
+这也是为什么“`/tree` 和 `/fork` 都还在前端里，所以一起保留前端逻辑就行”这个直觉其实不成立。
+
+- `/tree` 可以继续是 UI 组装逻辑
+- `/fork` 不可以继续是 UI 自己做 session clone
+
+### 24.6 `TUI /clear` 和真正 `/new` reset 的最小收敛路径，第一版更安全的方案是：保留 `/clear` 为 UI-only，显式新增 `/new`
+
+上一节已经说过，TUI 今天的 `/clear` 只是：
+
+- `app.chat_view.clear()`
+
+它没有：
+
+- 清 `Agent.history`
+- 清 SQLite transcript
+- 清 future `session_meta`
+- 清 session-aware autosave
+
+如果第一版就把 `/clear` 直接 alias 成 durable reset，风险其实不小：
+
+- 这会把一个今天“非 destructive 的 UI 命令”突然变成 destructive 行为
+- 用户侧 help / 反馈文案还没来得及同步
+- 也不利于把 UI clear 与 session reset 作为两层边界讲清楚
+
+所以从 seam 设计上，我更倾向第一版先这样收敛：
+
+1. `/clear`
+   - 保留为 UI-only
+   - help 文案改成 “clear visible chat only” 之类的显式描述
+
+2. `/new`
+   - 新增为真正 session reset 命令
+   - 内部调用 `resetSession(...)`
+   - 成功后前端再清 chat view，并打印明确反馈
+
+这条路线也更接近 `openclaw` 已经采用的做法：
+
+- `new`
+- `reset`
+
+都是显式 session action，而不是把“看起来像清屏”的命令偷偷做成 runtime reset。
+
+后续如果产品真想把 `/clear` 也 alias 到 `/new`，那也应该在语义已经清楚、diagnostics/help 都同步之后再做，而不是在第一版 seam 里偷渡。
+
+### 24.7 真正可执行的落地顺序，应该是先补 helper，再让前端命令重新分流
+
+如果按最小风险顺序落地，我会建议：
+
+1. `src/session.zig`
+   - 先补 `FrontendTurnOptions` / `FrontendSessionState`
+   - 先实现 `processFrontendTurn(...)` + `getFrontendSessionState(...)`
+
+2. CLI 单消息 + REPL
+   - 文本 turn 改走 `processFrontendTurn(...)`
+   - 欢迎信息、`/tree` 改读 `getFrontendSessionState(...)`
+
+3. `forkSession(...)`
+   - 把 `/fork` 从本地 `Agent.fork()` 提升成 durable session operation
+   - 顺手消掉今天 probe 暴露的 double free teardown 问题
+
+4. TUI
+   - 保留 `/theme`、`/clear` 为 UI-only
+   - 新增 `/new` 走 `resetSession(...)`
+   - `/help` 改成显式区分 UI 命令与 session 命令
+
+5. 后续再叠 `session_meta`
+   - `skills_snapshot`
+   - `system_prompt_report`
+   - `/context`
+   - warning dedupe
+
+这个顺序的核心是：
+
+**先把“前端还能合法做什么”界定清楚，再把 metadata/diagnostics 往这条 seam 上挂。**
+
+否则 `session_meta` 即使落地，前端还是会继续从 raw `Agent` 身上读另一套事实。
+
+### 24.8 所以这一轮真正要压下来的结论，不是“前端需要 helper”，而是 helper 的边界本身
+
+如果把第 23 节再向前推进一步，这轮更准确的结论应该是：
+
+**CLI/TUI 统一接入 `SessionManager` 后，前端不该再持有 raw `Agent` 或 raw `Session`；最小可落代码的 adapter seam 应该只剩 4 个 session-scoped helper：一次带 streaming 的 turn、一次只读 lineage/state 查询、一次 durable fork、一次显式 reset。**
+
+而在这 4 个 helper 之外：
+
+- `/theme`
+- `/clear`
+- 渲染格式
+- header/chat view 更新
+
+这些才是前端真正应该继续拥有的 UI 本地权力。
