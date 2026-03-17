@@ -2710,3 +2710,255 @@ autosave_assistant_1773713486|daily|<null>|gateway-probe-ok-3
 - 而这一节补上的，则是第四块：**prompt/runtime metadata 也要进入 session contract**
 
 只有这四块都成立，`nullclaw` 才不只是“有 session 的 transcript + 有 memory backend + 会扫 skills”，而会真正开始接近 `openclaw` 那种以 session 为事实来源的 agent runtime。
+
+## 19. `nullclaw` 轻量 `session_meta` 的最小持久化边界
+
+前面几节已经把差距逐步拆到了一个很具体的问题：`nullclaw` 不是完全没有持久化，而是 **只持久化了 transcript 和部分 memory，却没有持久化 session runtime metadata**。这一节要回答的不是“大而全 session store 怎么设计”，而是更窄的问题：
+
+- 在不照搬 `openclaw` 整套 `sessions.json` 的前提下
+- `nullclaw` 最小应该把哪些 session 级事实写下来
+- 写到哪里最合适
+- 读写顺序应怎样安排
+
+### 19.1 现有 SQLite 其实已经给出了最小落点
+
+`nullclaw` 现在的持久化表面有三个层次：
+
+1. `src/session.zig` 的 `SessionManager.getOrCreate(...)` / `processMessage(...)` 已经把 session transcript 接到 SQLite：
+   - 新建 session 时调用 `sqlite_mem.loadMessages(session_key)`
+   - turn 完成后调用 `sqlite_mem.saveMessage(session_key, "user", ...)` / `saveMessage(..., "assistant", ...)`
+2. `src/memory/root.zig` 的 memory vtable 早就支持 `session_id`
+3. `src/memory/sqlite.zig` 的 schema 里其实已经创建了三张和 session 相关的表：
+   - `messages`
+   - `sessions`
+   - `kv`
+
+真正的问题在于：当前 runtime 只实际使用了 `messages`。
+
+从代码搜索可以看到，`src/session.zig` 与 `src/agent/root.zig` 真正读写的是：
+
+- `loadMessages`
+- `saveMessage`
+- `clearMessages`
+
+而 `src/memory/sqlite.zig` 里虽然早就建了 `sessions` 表：
+
+```sql
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  provider TEXT,
+  model TEXT,
+  created_at TEXT DEFAULT (datetime('now')),
+  updated_at TEXT DEFAULT (datetime('now'))
+);
+```
+
+但仓库里目前没有任何 runtime 路径真的把它当成 session metadata store 来用。
+
+这意味着：**最小改造并不需要重新发明一个持久化载体，真正缺的是把现有 `sessions` 表从“空壳 legacy 表”升级成 session runtime metadata 的事实来源。**
+
+### 19.2 为什么这里不该照搬 `openclaw` 的 `sessions.json`
+
+`openclaw` 走文件化 session store 是合理的，因为它的 transcript、session metadata、delivery metadata、缓存、atomic write/lock 机制，本来就围绕 `src/config/sessions/store.ts` 那套 JSON store 组织。
+
+但 `nullclaw` 的底座不同：
+
+- transcript 已经在 `memory.db` 的 `messages` 表里
+- memory 也已经在同一个 SQLite 数据库里
+- SQLite 已经启用 WAL
+- `sessions` 表也已经存在
+
+如果这一步还额外引入一份 `sessions.json`，就会马上制造出两套事实来源：
+
+- transcript 在 SQLite
+- session metadata 在 JSON
+
+这样反而会把 `openclaw` 为文件 store 付出的锁、缓存、归并复杂度重新引进来，而 `nullclaw` 现有架构并不需要它。
+
+所以从“最小持久化边界”看，我认为这里最合理的落点是：
+
+- 不新增独立 `sessions.json`
+- 不新增新的 config key
+- 优先复用 `memory.db` 里的 `sessions` 表
+
+### 19.3 最小 schema：把 `sessions` 表升级成轻量 `session_meta`
+
+如果按最小路线走，我认为 `sessions` 表只需要扩成下面这个级别就够用了：
+
+```sql
+sessions (
+  id TEXT PRIMARY KEY,                -- runtime session_key
+  provider TEXT,                      -- 运行时实际 provider
+  model TEXT,                         -- 运行时实际 model
+  skills_snapshot_json TEXT,          -- 轻量 skills snapshot
+  system_prompt_report_json TEXT,     -- 轻量 prompt provenance/report
+  created_at TEXT DEFAULT datetime('now'),
+  updated_at TEXT DEFAULT datetime('now')
+)
+```
+
+这里刻意没有把它做成一个无限泛化的 `meta_json` 大包，也没有再加第二张 `session_meta` 表，原因很简单：
+
+- `provider/model` 本来就在现有表里
+- 当前最缺的 runtime 事实只有两类：
+  - `skills_snapshot`
+  - `system_prompt_report`
+- 用显式列可以把 contract 说清楚，读写路径也更直接
+
+也就是说，`nullclaw` 的轻量 `session_meta` 第一版不需要承接 `openclaw` 那些更重的字段，比如：
+
+- delivery/channel metadata
+- CLI provider session ids
+- auth override / queue mode / TTS 等运行偏好
+
+这一轮的目标只是先把 `agent + memory + skills` 复刻链路里的 session metadata 补齐。
+
+### 19.4 `skills_snapshot_json` 最小该存什么
+
+`nullclaw` 当前 skills 是 `src/agent/prompt.zig` 里 live 扫盘并即时渲染出来的，而 `src/skills.zig` 本身已经把 skill 结构拆得很清楚了：
+
+- `name`
+- `always`
+- `available`
+- `missing_deps`
+- `path`
+- `requires_bins`
+- `requires_env`
+- `instructions`
+
+但“最小 snapshot”不应该把所有东西都原样复制进去。为了兼顾体积和 runtime 用途，我认为第一版只需要：
+
+```json
+{
+  "prompt": "<渲染后的 skills section>",
+  "skills": [
+    {
+      "name": "commit",
+      "path": "/abs/.../skills/commit",
+      "always": true,
+      "available": true,
+      "missing_deps": "",
+      "requires_bins": ["git"],
+      "requires_env": []
+    }
+  ],
+  "generated_at": "2026-03-17T00:00:00Z"
+}
+```
+
+这里最重要的字段其实是 `prompt`，因为 `nullclaw` 当前真正消费 skills 的地方不是一个独立 skill runtime，而是 system prompt 注入。
+
+为什么这个边界够“最小”：
+
+1. `prompt` 已经能冻结本 session 当时看到的 skills prompt，先解决“删掉 skill 后下次 run prompt 立即漂移”的核心问题
+2. `skills[]` 只保留足够轻的结构化描述，方便后续调试、展示和逐步补 env/runtime contract
+3. 不必把 `always=false` skill 的完整 `SKILL.md` 再复制一份，因为当前模型本来也只是通过 XML summary + `read_file` 间接消费它
+
+换句话说，第一版 snapshot 的目标不是做“完整离线技能镜像”，而是先把 **本轮 prompt 真正吃到的 skills state** 固化下来。
+
+### 19.5 `system_prompt_report_json` 最小该存什么
+
+`nullclaw` 这里不需要一上来就照搬 `openclaw` 那么完整的 `systemPromptReport`。原因是它当前 prompt builder 远没有那么复杂：
+
+- identity file 目前基本就是 `AGENTS.md`
+- tools section 只是把 tool 名称和描述列出来
+- skills 是一段 prompt section
+- 再加 workspace / datetime / runtime
+
+所以第一版 report 只要覆盖能真正支撑 provenance 和后续 warning dedupe 的字段即可，例如：
+
+```json
+{
+  "generated_at": "2026-03-17T00:00:00Z",
+  "workspace_dir": "/abs/workspace",
+  "bootstrap_files": [
+    {
+      "name": "AGENTS.md",
+      "missing": false,
+      "chars": 18234,
+      "truncated": false
+    }
+  ],
+  "skills_prompt_chars": 2410,
+  "tool_instructions_chars": 1632,
+  "tools_count": 18,
+  "warning_signatures_seen": []
+}
+```
+
+这里我刻意没有要求把整个 system prompt 文本本身持久化，因为那会显著放大体积，而且当前最直接的缺口其实是：
+
+- 本 session 当时用了哪些 bootstrap 输入
+- skills prompt 有多大
+- 有没有 truncation/warning 状态
+
+如果后续证明 `AGENTS.md` 漂移也必须被冻结，再在下一阶段加 `bootstrap_snapshot_json` 或 `system_prompt_text` 都来得及；但它不属于“轻量 `session_meta` 第一刀”的最小边界。
+
+### 19.6 最小读写接线顺序
+
+按当前代码结构，我认为最小接线顺序应该是下面这样：
+
+1. 统一 runtime 入口
+   - 先继续第 15 节的路线，让 CLI/TUI/webchat/gateway 都走同一套 `SessionManager`
+   - 否则 `session_meta` 就只会在 gateway 生效
+
+2. `SessionManager.getOrCreate(...)` 同时读取 transcript + `session_meta`
+   - transcript 仍走 `loadMessages(session_key)`
+   - metadata 新增 `loadSessionMeta(session_key)`
+   - 把结果挂到 `Session` 自身，而不是直接散落到各入口
+
+3. 首轮 prompt 构建先优先消费 snapshot
+   - 如果 `skills_snapshot_json.prompt` 存在，就优先用它替代 `prompt.zig` 里的 live skills scan
+   - 如果没有，再回退到现有 `listSkillsMerged(...)` / `listSkills(...)`
+
+4. 首轮 run 完成后写回最新 metadata
+   - 写回 `provider/model`
+   - 写回本轮生成的 `skills_snapshot_json`
+   - 写回最新 `system_prompt_report_json`
+
+5. `/new` 或等价 session reset 时同步清理
+   - 当前 `src/session.zig` 已经会 `clearMessages(session_key)` 和 `clearAutoSaved()`
+   - 最小闭环里应再补一条：清空或删除该 session 的 metadata row
+
+这个顺序有一个很重要的含义：**`session_meta` 的事实来源应该挂在 `SessionManager` 上，而不是分散到 `Agent.turn()`、CLI 参数解析、或 prompt builder 的局部状态里。**
+
+### 19.7 哪些东西现在明确“不需要持久化”
+
+如果这一节不把“不需要做什么”写清楚，后面实现时很容易又把边界做大。
+
+我认为当前最小路线里，不需要持久化这些东西：
+
+- 不需要复制 transcript 到 `session_meta`
+- 不需要把整段 system prompt 文本先落库
+- 不需要持久化 tool results / steering queue / follow-up queue
+- 不需要补一整套 `openclaw` 风格的 delivery/channel/runtime preference 字段
+- 不需要改 memory vtable
+- 不需要重做 tool vtable
+- 不需要为了这一步引入新的独立 session store 文件
+
+真正必须先补齐的只有：
+
+- `session_key -> skills snapshot`
+- `session_key -> prompt provenance/report`
+- `session_key -> runtime provider/model`
+
+### 19.8 这一刀解决什么，不解决什么
+
+如果按上面的边界做，`nullclaw` 会立刻得到两类实际收益：
+
+1. skills 不再完全由“当前磁盘现场”决定
+2. prompt provenance 第一次进入 session contract，可跨进程恢复和诊断
+
+但它仍然不会自动解决所有问题。比如：
+
+- `Agent.turn()` 的 autosave / recall / memory tools 仍要继续按第 17 节把同一条 session key 传到底
+- `AGENTS.md` 的精确冻结仍不是第一版 `session_meta` 的目标
+- CLI/TUI 如果还不走 `SessionManager`，这些 metadata 也不会自然生效
+
+所以这一节给出的其实不是“大一统最终 schema”，而是一条更现实的最小边界：
+
+- 用现有 SQLite `sessions` 表承接轻量 `session_meta`
+- 先持久化 `skills_snapshot + system_prompt_report + provider/model`
+- 让它成为 `SessionManager` 的一部分
+
+这比直接复刻 `openclaw` 的完整 session store 小很多，但已经足够把 `nullclaw` 从“只有 transcript 的 session”推进到“开始有 runtime metadata 的 session”。
