@@ -334,6 +334,10 @@ pub const Agent = struct {
     /// Parent session ID for branching (when forked from another session).
     parent_session_id: ?[]const u8 = null,
 
+    /// Borrowed durable runtime session key used for session-scoped memory I/O.
+    /// Owned by the surrounding SessionManager/Session, never freed here.
+    runtime_session_key: ?[]const u8 = null,
+
     /// Event emitter for event-driven architecture (pi-mono alignment).
     event_emitter: EventEmitter,
 
@@ -582,6 +586,7 @@ pub const Agent = struct {
                 try self.allocator.dupe(u8, sid)
             else
                 null,
+            .runtime_session_key = self.runtime_session_key,
             .event_emitter = EventEmitter.init(self.allocator),
             .hook_registry = self.hook_registry,
             .start_timestamp_ms = std.time.milliTimestamp(),
@@ -1002,7 +1007,11 @@ pub const Agent = struct {
             // Clear stale auto-saved memories to prevent re-injection
             if (self.mem) |mem| {
                 if (mem.asSqlite()) |sqlite_mem| {
-                    sqlite_mem.clearAutoSaved() catch {};
+                    if (self.runtime_session_key) |session_key| {
+                        sqlite_mem.clearAutoSavedForSession(session_key) catch {};
+                    } else {
+                        sqlite_mem.clearAutoSaved() catch {};
+                    }
                 }
             }
             return try self.allocator.dupe(u8, "Session cleared.");
@@ -1099,14 +1108,14 @@ pub const Agent = struct {
                 const save_key = std.fmt.allocPrint(self.allocator, "autosave_user_{d}", .{ts}) catch null;
                 if (save_key) |key| {
                     defer self.allocator.free(key);
-                    mem.store(key, user_message, .conversation, null) catch {};
+                    mem.store(key, user_message, .conversation, self.runtime_session_key) catch {};
                 }
             }
         }
 
         // Enrich message with memory context (always returns owned slice; ownership → history)
         const enriched = if (self.mem) |mem|
-            try memory_loader.enrichMessage(self.allocator, mem, user_message)
+            try memory_loader.enrichMessage(self.allocator, mem, user_message, self.runtime_session_key)
         else
             try self.allocator.dupe(u8, user_message);
         var free_enriched_on_error = true;
@@ -1512,7 +1521,7 @@ pub const Agent = struct {
                         const ts = @as(u64, @intCast(std.time.timestamp()));
                         const save_key = try std.fmt.allocPrint(self.allocator, "autosave_assistant_{d}", .{ts});
                         defer self.allocator.free(save_key);
-                        mem.store(save_key, summary, .daily, null) catch {};
+                        mem.store(save_key, summary, .daily, self.runtime_session_key) catch {};
                     }
                 }
 

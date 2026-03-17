@@ -458,6 +458,18 @@ pub const SqliteMemory = struct {
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
     }
 
+    /// Delete auto-saved memory entries for one durable session.
+    pub fn clearAutoSavedForSession(self: *Self, session_id: []const u8) !void {
+        const sql = "DELETE FROM memories WHERE key LIKE 'autosave_%' AND session_id = ?";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
+    }
+
     pub fn reindex(self: *Self) !void {
         var err_msg: [*c]u8 = null;
         const rc = c.sqlite3_exec(
@@ -1534,6 +1546,34 @@ test "sqlite clearAutoSaved preserves non-autosave entries" {
 
     // "autosave_like_prefix" starts with "autosave_" so it IS removed
     try std.testing.expectEqual(@as(usize, 2), try m.count());
+}
+
+test "sqlite clearAutoSavedForSession removes only matching session autosaves" {
+    var mem = try SqliteMemory.init(std.testing.allocator, ":memory:");
+    defer mem.deinit();
+    const m = mem.memory();
+
+    try m.store("autosave_user_a", "session a user", .conversation, "sess-a");
+    try m.store("autosave_assistant_a", "session a assistant", .daily, "sess-a");
+    try m.store("autosave_user_b", "session b user", .conversation, "sess-b");
+    try m.store("autosave_user_null", "global user", .conversation, null);
+    try m.store("normal_key", "keep this", .core, "sess-a");
+
+    try mem.clearAutoSavedForSession("sess-a");
+
+    try std.testing.expectEqual(@as(usize, 3), try m.count());
+
+    const preserved_normal = (try m.get(std.testing.allocator, "normal_key")).?;
+    defer preserved_normal.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("keep this", preserved_normal.content);
+
+    const preserved_b = (try m.get(std.testing.allocator, "autosave_user_b")).?;
+    defer preserved_b.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("session b user", preserved_b.content);
+
+    const preserved_null = (try m.get(std.testing.allocator, "autosave_user_null")).?;
+    defer preserved_null.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("global user", preserved_null.content);
 }
 
 test "sqlite clearAutoSaved no-op on empty" {

@@ -160,6 +160,7 @@ pub const SessionManager = struct {
         );
         agent.policy = self.policy;
         agent.hook_registry = self.hook_registry;
+        agent.runtime_session_key = owned_key;
 
         session.* = .{
             .agent = agent,
@@ -278,6 +279,8 @@ pub const SessionManager = struct {
             }
         }
 
+        session.agent.runtime_session_key = session.session_key;
+
         self.emitMessageReceivedHook(channel_type, session_key, content);
         const response = try session.agent.turn(content);
         session.turn_count += 1;
@@ -295,8 +298,6 @@ pub const SessionManager = struct {
                 if (std.mem.eql(u8, trimmed, "/new")) {
                     // Clear persisted messages on session reset
                     sqlite_mem.clearMessages(session_key) catch {};
-                    // Clear stale auto-saved memories
-                    sqlite_mem.clearAutoSaved() catch {};
                 } else if (!std.mem.startsWith(u8, trimmed, "/")) {
                     // Persist user + assistant messages (skip slash commands)
                     sqlite_mem.saveMessage(session_key, "user", content) catch {};
@@ -629,9 +630,14 @@ const TestContext = struct {
     mock_factory: *AgentFactory,
     registry: *AgentRegistry,
     sm: SessionManager,
+    sqlite_mem: ?*memory_mod.SqliteMemory = null,
 
     fn deinit(self: *TestContext, allocator: Allocator) void {
         self.sm.deinit();
+        if (self.sqlite_mem) |mem| {
+            mem.deinit();
+            allocator.destroy(mem);
+        }
         self.registry.factories.deinit(allocator);
         allocator.destroy(self.registry);
         allocator.destroy(self.mock_factory);
@@ -681,6 +687,19 @@ fn testSessionManager(allocator: Allocator, mock: *MockProvider, cfg: *const Con
             noop.observer(),
         ),
     };
+}
+
+fn testSessionManagerWithSqliteMemory(allocator: Allocator, mock: *MockProvider, cfg: *const Config) !TestContext {
+    var ctx = try testSessionManager(allocator, mock, cfg);
+    errdefer ctx.deinit(allocator);
+
+    const sqlite_mem = try allocator.create(memory_mod.SqliteMemory);
+    errdefer allocator.destroy(sqlite_mem);
+    sqlite_mem.* = try memory_mod.SqliteMemory.init(allocator, ":memory:");
+
+    ctx.sm.mem = sqlite_mem.memory();
+    ctx.sqlite_mem = sqlite_mem;
+    return ctx;
 }
 
 fn testConfig() Config {
@@ -958,6 +977,124 @@ test "processMessage different keys — independent sessions" {
     try testing.expect(sa != sb);
     try testing.expectEqual(@as(u64, 1), sa.turn_count);
     try testing.expectEqual(@as(u64, 1), sb.turn_count);
+}
+
+test "processMessage passes session key into memory recall enrichment" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManagerWithSqliteMemory(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    const mem = ctx.sqlite_mem.?.memory();
+    try mem.store("sess-a-seed", "session-a-only lore quartz-111", .core, "session:a");
+    try mem.store("sess-b-seed", "session-b-only lore quartz-111", .core, "session:b");
+
+    const resp = try ctx.sm.processMessage("telegram", "session:a", "What do you know about quartz-111?");
+    defer testing.allocator.free(resp);
+
+    const session = try ctx.sm.getOrCreate("telegram", "session:a");
+    var latest_user: ?[]const u8 = null;
+    var i = session.agent.history.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (session.agent.history.items[i].role == .user) {
+            latest_user = session.agent.history.items[i].content;
+            break;
+        }
+    }
+
+    try testing.expect(latest_user != null);
+    try testing.expect(std.mem.indexOf(u8, latest_user.?, "session-a-only lore quartz-111") != null);
+    try testing.expect(std.mem.indexOf(u8, latest_user.?, "session-b-only lore quartz-111") == null);
+}
+
+test "processMessage stores autosaves under the active session key" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManagerWithSqliteMemory(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    {
+        const resp = try ctx.sm.processMessage("telegram", "session:a", "Remember alpha clue marlin-901.");
+        defer testing.allocator.free(resp);
+    }
+    {
+        const resp = try ctx.sm.processMessage("telegram", "session:b", "Remember beta clue heron-902.");
+        defer testing.allocator.free(resp);
+    }
+
+    const mem = ctx.sqlite_mem.?.memory();
+
+    const a_entries = try mem.list(testing.allocator, null, "session:a");
+    defer memory_mod.freeEntries(testing.allocator, a_entries);
+    const b_entries = try mem.list(testing.allocator, null, "session:b");
+    defer memory_mod.freeEntries(testing.allocator, b_entries);
+
+    var saw_a = false;
+    for (a_entries) |entry| {
+        if (std.mem.indexOf(u8, entry.content, "marlin-901") != null) saw_a = true;
+        try testing.expect(std.mem.indexOf(u8, entry.content, "heron-902") == null);
+    }
+
+    var saw_b = false;
+    for (b_entries) |entry| {
+        if (std.mem.indexOf(u8, entry.content, "heron-902") != null) saw_b = true;
+        try testing.expect(std.mem.indexOf(u8, entry.content, "marlin-901") == null);
+    }
+
+    try testing.expect(saw_a);
+    try testing.expect(saw_b);
+}
+
+test "processMessage /new clears autosaves only for the active session" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManagerWithSqliteMemory(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    {
+        const resp = try ctx.sm.processMessage("telegram", "reset:a", "Remember alpha clue marlin-901.");
+        defer testing.allocator.free(resp);
+    }
+    {
+        const resp = try ctx.sm.processMessage("telegram", "reset:b", "Remember beta clue heron-902.");
+        defer testing.allocator.free(resp);
+    }
+    {
+        const resp = try ctx.sm.processMessage("telegram", "reset:a", "/new");
+        defer testing.allocator.free(resp);
+        try testing.expectEqualStrings("Session cleared.", resp);
+    }
+
+    const mem = ctx.sqlite_mem.?.memory();
+    const a_entries = try mem.recall(testing.allocator, "marlin-901", 10, "reset:a");
+    defer memory_mod.freeEntries(testing.allocator, a_entries);
+    const b_entries = try mem.recall(testing.allocator, "heron-902", 10, "reset:b");
+    defer memory_mod.freeEntries(testing.allocator, b_entries);
+
+    try testing.expectEqual(@as(usize, 0), a_entries.len);
+    try testing.expect(b_entries.len > 0);
+
+    const sqlite_mem = ctx.sqlite_mem.?;
+    const reset_a_messages = try sqlite_mem.loadMessages(testing.allocator, "reset:a");
+    defer {
+        for (reset_a_messages) |entry| {
+            testing.allocator.free(entry.role);
+            testing.allocator.free(entry.content);
+        }
+        testing.allocator.free(reset_a_messages);
+    }
+    const reset_b_messages = try sqlite_mem.loadMessages(testing.allocator, "reset:b");
+    defer {
+        for (reset_b_messages) |entry| {
+            testing.allocator.free(entry.role);
+            testing.allocator.free(entry.content);
+        }
+        testing.allocator.free(reset_b_messages);
+    }
+
+    try testing.expectEqual(@as(usize, 0), reset_a_messages.len);
+    try testing.expect(reset_b_messages.len > 0);
 }
 
 test "processFrontendTurn restores prior stream callback after success" {
