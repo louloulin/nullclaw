@@ -1,8 +1,29 @@
 # nullclaw 后续计划 (todo10.md)
 
 **生成日期**: 2026-03-17
-**基于分析**: PROMPT.md 第1-26轮全面分析 + 实跑验证 (含12轮Runtime验证)
-**当前状态**: P0 核心修复已全部完成，P1-P2 持续进行中
+**基于分析**: PROMPT.md 第1-27轮全面分析 + 实跑验证 (含12轮Runtime验证)
+**当前状态**: P0 全部完成，P1-4 skills_snapshot 已完成，P1-5~P1-10 待处理，测试有2个失败
+
+---
+
+## 🚨 当前阻塞问题：测试失败 (build.blocked)
+
+### 测试状态
+- **通过**: 3328/3336 tests
+- **失败**: 2 tests
+  - `session.test.processMessage passes session key into memory recall enrichment` - 会话记忆隔离测试失败
+  - `session.test.processMessage stores autosaves under the active session key` - autosave 会话隔离测试失败
+
+### 问题根因分析
+根据 mem-1773731266-fa9c pattern:
+- memory tools 需要 session key 传播到 Agent.executeTool()
+- 当前 memory_store/memory_recall/memory_forget 虽然注入了 backend，但 session key 没有传播
+- 导致不同 session 的记忆无法隔离
+
+### 修复方案
+- 在 Agent.executeTool() 中，将 runtime_session_key 复制到临时 ObjectMap
+- 注入隐藏的 __session_key 字段供 memory 工具使用
+- memory_forget 需要先 list() 当前 session 的 keys 再删除
 
 ---
 
@@ -94,17 +115,42 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
   - 复用 session 时从 SQLite 加载 snapshot
   - prompt.zig 优先使用缓存的 snapshot 而非重新扫描磁盘
 - **验证**: skill 变化后，相同 `-s` 的后续请求不立刻反映变化
-- **提交**: (待提交)
+- **提交**: 29a2551 agent: implement session-scoped skills_snapshot
+- **测试**: 3328/3336 通过 (2个 pre-existing session/memory 测试失败)
 
 ### [P1-5] 给 skills 增加 eligibility 视图
 - **问题**: 没有 runtime 视角的"哪些技能可用"
 - **修复**: 按 `requires_bins/requires_env/平台` 做运行时过滤
+- **实现**: 在 skills.zig 中添加 SkillEligibilityChecker，检查 bins/env 是否满足
 - **验证**: 缺少依赖的 skill 在 prompt 中标记为 unavailable
 
 ### [P1-6] 统一 skills CLI 文案与实现
 - **问题**: help 说支持 GitHub URL，但只实现了本地 path
 - **修复**: 明确只支持本地 path，或补全 GitHub 安装
+- **实现**: 更新 help 文本或实现 GitHub 安装 (克隆 + 本地安装)
 - **验证**: `skills install` 的实际行为与 help 一致
+
+### [P1-7] 实现轻量 session_meta 持久化
+- **问题**: prompt/artifact 快照未持久化，diagnostics 无消费出口
+- **实现**: 复用 SQLite sessions 表，添加 system_prompt_report_json 字段
+- **schema**: id=session_key + provider/model + skills_snapshot_json + system_prompt_report_json
+- **验证**: 新 session 后重启，skills snapshot 和 prompt report 能恢复
+
+### [P1-8] 实现 persisted report 消费者
+- **问题**: openclaw 有真实消费链，nullclaw 没有 session-scoped diagnostics surface
+- **实现**: 先实现 warning dedupe 种子来源，后续添加 /context 诊断入口
+- **验证**: 重启后 warning dedupe 能正确工作
+
+### [P1-9] 将 Webchat 接入 SessionManager
+- **问题**: daemon/webchat 路径没有 wired into SessionManager，发 chat 后没有 agent/provider 后续
+- **证据**: webchat.zig 暴露了 callback 接口，但没有 runtime 路径调用它
+- **实现**: 在 daemon 初始化时将 SessionManager 传入 webchat 通道
+- **验证**: WebSocket 发送 chat 消息后能触发 agent turn
+
+### [P1-10] 修复 Webchat 并发问题
+- **问题**: 单个 WebSocket 连接会占住 accept loop，连静态页面请求都能被拖死
+- **实现**: 将 webchat 的 acceptAndHandle 改为非阻塞，或使用独立线程
+- **验证**: 并发 HTTP 请求不因 WebSocket 连接而超时
 
 ---
 
@@ -168,9 +214,32 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ### 任务完成度汇总
 - P0: 4/4 完成 ✅
-- P1-1: 完成 ✅ | P1-2: 部分完成 ✅ | P1-3: 完成 ✅ | P1-4: 完成 ✅ | P1-5~P1-10: 待处理
+- P1-1: 完成 ✅ | P1-2: 完成 ✅ | P1-3: 完成 ✅ | P1-4: 完成 ✅ (commit 29a2551) | P1-5~P1-10: 待处理
 - P2: 5/8 待处理
 - P3: 2/2 待处理
+
+### 待处理任务详情
+| 任务ID | 描述 | 状态 | 优先级 |
+|--------|------|------|--------|
+| P1-5 | Skills eligibility 视图 | ⏳ 待实现 | P1 |
+| P1-6 | 统一 skills CLI 文案与实现 | ⏳ 待实现 | P1 |
+| P1-7 | Session-meta 持久化 | ⏳ 待实现 | P1 |
+| P1-8 | Persisted report 消费者 | ⏳ 待实现 | P1 |
+| P1-9 | Webchat 接入 SessionManager | ⏳ 待实现 | P1 |
+| P1-10 | Webchat 并发修复 | ⏳ 待实现 | P1 |
+
+### 新增 Pattern 发现
+| Pattern ID | 描述 | 状态 |
+|------------|------|------|
+| mem-1773731266-fa9c | memory tools 需要 session key 传播到 Agent.executeTool() | ⏳ 待实现 |
+| mem-1773722754-9041 | /new 是全局 autosave 清除，需要 session-scoped | ✅ 已修复 |
+| mem-1773713149-1a6c | CLI self-echo 问题（recall 在 autosave 之前） | ✅ 已修复 |
+| mem-1773720458-a8ea | /fork 导致 double-free | 🔴 待修复 |
+| mem-1773714539-1332 | webchat 未接入 SessionManager | ⏳ 待实现 |
+| mem-1773713624-fd5e | gateway memory 泄露（同 token 跨会话） | 🔴 待验证 |
+| mem-1773729243-e527 | memory tools 需要在 runtime 创建时注入 backend | ✅ 已修复 |
+| mem-1773727338-6bcd | TUI handleKey(.enter) 保持 UI-only 信号 | ✅ 已修复 |
+| mem-1773727337-fbb6 | CLI 必须在 --tui 之前解析所有 agent flags | ✅ 已修复 |
 
 ---
 
@@ -188,12 +257,15 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ### 已确认失败/待处理
 1. ~~self-echo 问题~~ - ✅ 已修复 (5069f64)
-2. codex-cli provider 因 CLI 协议变动已失配
-3. 顶层 default_model 配置被忽略
-4. Skills 快照未持久化 - P1-4 待处理
+2. codex-cli provider 因 CLI 协议变动已失配 - P2-5 待修复
+3. 顶层 default_model 配置被忽略 - P2-4 待修复
+4. ~~Skills 快照未持久化~~ - ✅ 已完成 (P1-4, commit 29a2551)
 5. ~~/new 全局重置问题~~ - ✅ 已修复 (root.zig:1010-1014)
 6. Session Meta 持久化缺失 - P1-7 待处理
 7. Webchat 未接入 SessionManager - P1-9 待处理
+8. TUI /fork double-free - 🔴 待修复 (mem-1773720458-a8ea)
+9. Session-scoped memory 测试 - 🔴 待修复 (2个测试失败)
+10. Gateway memory 跨 token 泄露 - 🔴 待验证 (mem-1773713624-fd5e)
 
 ---
 
