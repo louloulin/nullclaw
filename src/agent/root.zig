@@ -373,6 +373,7 @@ pub const Agent = struct {
 
         pub fn deinit(self: *const OwnedMessage, allocator: std.mem.Allocator) void {
             allocator.free(self.content);
+            if (self.parent_session_id) |psid| allocator.free(psid);
         }
 
         fn toChatMessage(self: *const OwnedMessage) ChatMessage {
@@ -530,13 +531,18 @@ pub const Agent = struct {
         // Generate new session ID for the fork
         const new_session_id = try generateSessionId(self.allocator);
 
+        const forked_tool_specs = try self.allocator.alloc(ToolSpec, self.tool_specs.len);
+        errdefer self.allocator.free(forked_tool_specs);
+        @memcpy(forked_tool_specs, self.tool_specs);
+
         // Create the forked agent by copying current state
         var forked = try self.allocator.create(Agent);
+        errdefer self.allocator.destroy(forked);
         forked.* = .{
             .allocator = self.allocator,
             .provider = self.provider,
             .tools = self.tools,
-            .tool_specs = self.tool_specs,
+            .tool_specs = forked_tool_specs,
             .mem = self.mem,
             .observer = self.observer,
             .model_name = self.model_name,
@@ -588,58 +594,25 @@ pub const Agent = struct {
                 .mode = self.followup_queue.mode,
             },
         };
+        errdefer forked.deinit();
 
         // Copy history from parent to forked agent
         // Mark messages with parent_session_id
-        // P0-002 Fix: Add errdefer to clean up allocated resources on failure
         for (self.history.items) |msg| {
-            const content_copy = self.allocator.dupe(u8, msg.content) catch |err| {
-                // Clean up already-copied history on failure
-                for (forked.history.items) |*copied_msg| {
-                    self.allocator.free(copied_msg.content);
-                    if (copied_msg.parent_session_id) |psid| {
-                        self.allocator.free(psid);
-                    }
-                }
-                forked.history.deinit(self.allocator);
-                return err;
-            };
+            const content_copy = try self.allocator.dupe(u8, msg.content);
             errdefer self.allocator.free(content_copy);
 
             const parent_sid = if (self.session_id) |sid|
-                self.allocator.dupe(u8, sid) catch |err| {
-                    self.allocator.free(content_copy);
-                    // Clean up already-copied history on failure
-                    for (forked.history.items) |*copied_msg| {
-                        self.allocator.free(copied_msg.content);
-                        if (copied_msg.parent_session_id) |psid| {
-                            self.allocator.free(psid);
-                        }
-                    }
-                    forked.history.deinit(self.allocator);
-                    return err;
-                }
+                try self.allocator.dupe(u8, sid)
             else
                 null;
             errdefer if (parent_sid) |psid| self.allocator.free(psid);
 
-            forked.history.append(self.allocator, .{
+            try forked.history.append(self.allocator, .{
                 .role = msg.role,
                 .content = content_copy,
                 .parent_session_id = parent_sid,
-            }) catch |err| {
-                self.allocator.free(content_copy);
-                if (parent_sid) |psid| self.allocator.free(psid);
-                // Clean up already-copied history on failure
-                for (forked.history.items) |*copied_msg| {
-                    self.allocator.free(copied_msg.content);
-                    if (copied_msg.parent_session_id) |psid| {
-                        self.allocator.free(psid);
-                    }
-                }
-                forked.history.deinit(self.allocator);
-                return err;
-            };
+            });
         }
 
         return forked;
@@ -3794,6 +3767,54 @@ test "milliTimestamp negative difference clamps to zero" {
     const clamped = @max(0, diff);
     const duration: u64 = @as(u64, @intCast(clamped));
     try std.testing.expectEqual(@as(u64, 0), duration);
+}
+
+test "Agent fork survives parent deinit with distinct tool specs" {
+    const allocator = std.testing.allocator;
+
+    var provider_impl = ScriptedProvider{ .steps = &.{} };
+    var echo_tool = StaticEchoTool{};
+    const tools = [_]Tool{echo_tool.tool()};
+
+    var agent = try makeTurnTestAgent(allocator, provider_impl.provider(), &tools);
+    var parent_alive = true;
+    defer if (parent_alive) agent.deinit();
+
+    try agent.ensureSessionId();
+    const parent_session_id = try allocator.dupe(u8, agent.session_id.?);
+    defer allocator.free(parent_session_id);
+
+    try agent.history.append(allocator, .{
+        .role = .user,
+        .content = try allocator.dupe(u8, "fork me"),
+    });
+
+    const forked_agent = try agent.fork();
+    var forked_alive = true;
+    defer if (forked_alive) {
+        forked_agent.deinit();
+        allocator.destroy(forked_agent);
+    };
+
+    try std.testing.expectEqual(@as(usize, 1), forked_agent.tool_specs.len);
+    try std.testing.expect(@intFromPtr(agent.tool_specs.ptr) != @intFromPtr(forked_agent.tool_specs.ptr));
+    try std.testing.expectEqualStrings(agent.tool_specs[0].name, forked_agent.tool_specs[0].name);
+    try std.testing.expectEqualStrings(parent_session_id, forked_agent.parent_session_id.?);
+    try std.testing.expect(!std.mem.eql(u8, parent_session_id, forked_agent.session_id.?));
+    try std.testing.expectEqual(@as(usize, 1), forked_agent.history.items.len);
+    try std.testing.expectEqualStrings(parent_session_id, forked_agent.history.items[0].parent_session_id.?);
+
+    // Match the REPL/TUI lifecycle: the old agent is destroyed before the forked agent exits later.
+    agent.deinit();
+    parent_alive = false;
+
+    const tree = try forked_agent.formatSessionTree(allocator);
+    defer allocator.free(tree);
+    try std.testing.expect(std.mem.indexOf(u8, tree, parent_session_id) != null);
+
+    forked_agent.deinit();
+    allocator.destroy(forked_agent);
+    forked_alive = false;
 }
 
 test "Agent streaming fields can be set" {
