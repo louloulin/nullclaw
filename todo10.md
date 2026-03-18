@@ -130,17 +130,21 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 - **提交**: 29a2551 agent: implement session-scoped skills_snapshot
 - **测试**: 3328/3336 通过 (2个 pre-existing session/memory 测试失败)
 
-### [P1-5] 给 skills 增加 eligibility 视图
+### [P1-5] 给 skills 增加 eligibility 视图 ✅ 已完成
 - **问题**: 没有 runtime 视角的"哪些技能可用"
-- **修复**: 按 `requires_bins/requires_env/平台` 做运行时过滤
-- **实现**: 在 skills.zig 中添加 SkillEligibilityChecker，检查 bins/env 是否满足
-- **验证**: 缺少依赖的 skill 在 prompt 中标记为 unavailable
+- **修复**: 已实现在 `src/skills.zig` 中
+  - `Skill` struct 已有 `requires_bins` 和 `requires_env` 字段
+  - `checkRequirements()` 函数检查二进制和环境变量依赖
+  - `available` 和 `missing_deps` 字段记录可用性状态
+  - `prompt.zig` 已渲染 unavailable 技能为 `available="false" missing="..."`
+- **验证**: 缺少依赖的 skill 在 prompt 中标记为 unavailable (测试已覆盖)
+- **代码位置**: `src/skills.zig:396-429` (checkRequirements), `src/agent/prompt.zig:174-179` (渲染)
 
-### [P1-6] 统一 skills CLI 文案与实现
+### [P1-6] 统一 skills CLI 文案与实现 ✅ 已完成
 - **问题**: help 说支持 GitHub URL，但只实现了本地 path
-- **修复**: 明确只支持本地 path，或补全 GitHub 安装
-- **实现**: 更新 help 文本或实现 GitHub 安装 (克隆 + 本地安装)
-- **验证**: `skills install` 的实际行为与 help 一致
+- **修复**: 更新 help 文本为 "Install from local directory path"，与实际实现一致
+- **代码位置**: src/main.zig:414, src/main.zig:451
+- **验证**: `nullclaw skills` 的 help 显示正确的文案
 
 ### [P1-7] 实现轻量 session_meta 持久化
 - **问题**: prompt/artifact 快照未持久化，diagnostics 无消费出口
@@ -226,15 +230,13 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ### 任务完成度汇总
 - P0: 4/4 完成 ✅
-- P1-1: 完成 ✅ | P1-2: 完成 ✅ | P1-3: 完成 ✅ | P1-4: 完成 ✅ (commit 29a2551) | P1-5~P1-10: 待处理
+- P1-1: 完成 ✅ | P1-2: 完成 ✅ | P1-3: 完成 ✅ | P1-4: 完成 ✅ | P1-5: 完成 ✅ | P1-6: 完成 ✅ | P1-7~P1-10: 待处理
 - P2: 5/8 待处理
 - P3: 2/2 待处理
 
 ### 待处理任务详情
 | 任务ID | 描述 | 状态 | 优先级 |
 |--------|------|------|--------|
-| P1-5 | Skills eligibility 视图 | ⏳ 待实现 | P1 |
-| P1-6 | 统一 skills CLI 文案与实现 | ⏳ 待实现 | P1 |
 | P1-7 | Session-meta 持久化 | ⏳ 待实现 | P1 |
 | P1-8 | Persisted report 消费者 | ⏳ 待实现 | P1 |
 | P1-9 | Webchat 接入 SessionManager | ⏳ 待实现 | P1 |
@@ -243,22 +245,18 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 ### 立即执行任务 (Next Actions)
 基于最新分析，需要优先处理以下任务：
 
-1. **[P0-FIX]** 修复 memory tools session key 传播 (阻塞测试)
-   - 位置: src/agent/root.zig executeTool()
-   - 验证: 2个失败的 session 测试需要通过
-   - 方案: 在 Agent.executeTool() 中将 runtime_session_key 注入临时 ObjectMap
+1. **[P1-5]** Skills eligibility 视图 ✅ 已完成 (代码已存在于 skills.zig 和 prompt.zig)
 
-2. **[P1-5]** Skills eligibility 运行时检查
-   - 位置: src/skills.zig
-   - 验证: 缺少依赖的 skill 标记为 unavailable
+2. **[P1-6]** 统一 skills CLI 文案与实现 ✅ 已完成 (更新 help 文本为本地 path)
 
 3. **[P1-9]** Webchat 接入 SessionManager
    - 位置: src/channels/webchat.zig + src/daemon.zig
    - 验证: WebSocket chat 消息触发 agent turn
 
-4. **[P1-6]** 统一 skills CLI 文案与实现
-   - 位置: src/main.zig + src/skills.zig
-   - 验证: help 与实际行为一致
+4. **[TEST-FIX]** 调查 2 个 session memory 测试失败
+   - `session.test.processMessage passes session key into memory recall enrichment`
+   - `session.test.processMessage stores autosaves under the active session key`
+   - 注: SQL 层面 session 过滤已修复，可能需要进一步调查测试 setup
 
 ### 最新 Pattern 追踪
 | Pattern ID | 描述 | 状态 | 优先级 |

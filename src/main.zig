@@ -411,7 +411,7 @@ fn runSkills(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
             \\
             \\Commands:
             \\  list                          List installed skills
-            \\  install <source>              Install from GitHub URL or path
+            \\  install <path>                Install from local directory path
             \\  remove <name>                 Remove a skill
             \\  info <name>                   Show skill details
             \\
@@ -448,7 +448,7 @@ fn runSkills(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
         }
     } else if (std.mem.eql(u8, subcmd, "install")) {
         if (sub_args.len < 2) {
-            std.debug.print("Usage: nullclaw skills install <source>\n", .{});
+            std.debug.print("Usage: nullclaw skills install <path>\n", .{});
             std.process.exit(1);
         }
         yc.skills.installSkillFromPath(allocator, sub_args[1], cfg.workspace_dir) catch |err| {
