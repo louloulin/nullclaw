@@ -632,19 +632,18 @@ pub const SqliteMemory = struct {
         if (fts_query.items.len == 0) return allocator.alloc(MemoryEntry, 0);
 
         // Build SQL with optional session_id filter
+        // Note: FTS5 content tables don't have a 'score' column - remove ORDER BY score
         const sql = if (session_id != null)
             "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id " ++
                 "FROM memories_fts f " ++
                 "JOIN memories m ON m.rowid = f.rowid " ++
                 "WHERE memories_fts MATCH ?1 AND m.session_id = ?3 " ++
-                "ORDER BY score " ++
                 "LIMIT ?2"
         else
             "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id " ++
                 "FROM memories_fts f " ++
                 "JOIN memories m ON m.rowid = f.rowid " ++
                 "WHERE memories_fts MATCH ?1 " ++
-                "ORDER BY score " ++
                 "LIMIT ?2";
 
         var stmt: ?*c.sqlite3_stmt = null;

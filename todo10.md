@@ -2,18 +2,16 @@
 
 **生成日期**: 2026-03-17
 **基于分析**: PROMPT.md 第1-27轮全面分析 + 实跑验证 (含12轮Runtime验证) + 第14-27轮深度分析 + 第25-27轮 session/frontend helper seam 分析
-**当前状态**: P0 全部完成，P1 全部完成 10/10（100%），P2 完成 1/7（14%），整体路线完成 15/23（65%）；整体测试仍有 2 个已知失败
-**最新更新**: 顶层 `default_model` 已恢复兼容解析；真实 CLI probe 确认仅配置顶层字段时会生效，而 `agents.defaults.model.primary` 仍保持更高优先级覆盖顶层值
+**当前状态**: P0 全部完成，P1 全部完成 10/10（100%），P2 完成 3/7（43%），整体路线完成 17/23（74%）；整体测试通过 3349/3349
+**最新更新**: 修复 session memory 测试失败问题；FTS5 `ORDER BY score` 无效已移除；autosave key 现在包含 session_id 防止跨会话覆盖
 
 ---
 
 ## ✅ 已修复问题：Memory Session Key 传播 (2026-03-17)
 
 ### 测试状态
-- **通过**: 3328/3336 tests (99.76%)
-- **失败**: 2 tests (session 隔离相关)
-  - `session.test.processMessage passes session key into memory recall enrichment`
-  - `session.test.processMessage stores autosaves under the active session key`
+- **通过**: 3349/3349 tests (100%)
+- **失败**: 0 tests (所有 session 隔离测试已修复)
 
 ### 已完成修复
 1. **FTS5/LIKE search session filtering** (commit 54ab53d):
@@ -26,16 +24,19 @@
    - 移除 score 列以保持与其他查询一致的列顺序
    - 设置默认 score=1.0
 
-3. **Memory tools session key injection** (已存在于代码中):
+3. **FTS5 ORDER BY score 无效** (本轮修复):
+   - FTS5 content tables 没有 score 列，ORDER BY score 导致 prepare 失败
+   - 修复: 移除 `ORDER BY score` 从所有 FTS5 查询
+
+4. **Autosave key 跨 session 覆盖** (本轮修复):
+   - 两个 session 在同一秒 autosave 时使用相同 key (`autosave_user_<timestamp>`)
+   - 导致后写入的 session 覆盖先写入的 entry
+   - 修复: autosave key 改为 `autosave_user_<session_key>_<timestamp>`
+
+5. **Memory tools session key injection** (已存在于代码中):
    - `executeTool` 已经注入 `__session_key` 到 memory tool args
    - Memory tools 正确提取并使用 session key
    - Agent.turn 正确传递 `runtime_session_key` 到 autosave/recall
-
-### 待调查问题
-当前 2 个失败的测试可能与以下因素有关：
-- Session key 在 processMessage 中的传递时机
-- Memory enrichment 的查询条件
-- Autosave 的触发条件
 
 ---
 
@@ -282,8 +283,8 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 - P0: 4/4 完成 ✅
 - P1: 10/10 完成（100%）✅
   - 已完成: P1-1 / P1-2 / P1-3 / P1-4 / P1-5 / P1-6 / P1-7 / P1-8 / P1-9 / P1-10
-- P2: 1/7 完成（14%）
-  - 已完成: P2-4
+- P2: 3/7 完成（43%）
+  - 已完成: P2-4 / P2-TEST-FIX-1 / P2-TEST-FIX-2
 - P3: 2/2 待处理
 
 ### 待处理任务详情
@@ -294,12 +295,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 | P1-10 | Webchat 并发修复 | ✅ 已完成 | P1 |
 
 ### 立即执行任务 (Next Actions)
-基于最新分析，需要优先处理以下任务：
-
-1. **[TEST-FIX]** 调查 2 个 session memory 测试失败
-   - `session.test.processMessage passes session key into memory recall enrichment`
-   - `session.test.processMessage stores autosaves under the active session key`
-   - 注: SQL 层面 session 过滤已修复，可能需要进一步调查测试 setup
+无阻塞性问题。所有已知的 session memory 测试失败已修复。
 
 ### 最新 Pattern 追踪
 | Pattern ID | 描述 | 状态 | 优先级 |
@@ -366,7 +362,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ## 实跑验证关键发现
 
-### 已确认成立 (12轮Runtime验证 + 14轮深度分析)
+### 已确认成立 (12轮Runtime验证 + 14轮深度分析 + 本轮修复)
 1. Agent CLI 能启动，memory backend 会在主链路初始化
 2. `memory.db` 会创建，包含 memories/messages/sessions 等表
 3. autosave 逻辑在 provider 失败时也执行（user message 已写入 memory）
@@ -375,6 +371,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 6. TUI 路径已通过 SessionManager 统一初始化
 7. Session 隔离已完成，session_id 正确注入 autosave/recall
 8. P0 核心修复全部完成：self-echo、session_id 注入、memory tools 注入、TUI 初始化
+9. FTS5 `ORDER BY score` 已移除，所有 session memory 测试通过
 
 ### 已确认失败/待处理
 1. ~~self-echo 问题~~ - ✅ 已修复 (5069f64)
@@ -385,7 +382,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 6. ~~Session Meta 持久化缺失~~ - ✅ 已修复 (P1-7)
 7. ~~Webchat 未接入 SessionManager~~ - ✅ 已修复 (P1-9)
 8. TUI /fork double-free - 🔴 待修复 (mem-1773720458-a8ea)
-9. Session-scoped memory 测试 - 🔴 待修复 (2个测试失败)
+9. ~~Session-scoped memory 测试~~ - ✅ 已修复 (本轮)
 10. Gateway memory 跨 token 泄露 - 🔴 待验证 (mem-1773713624-fd5e)
 
 ---

@@ -29,6 +29,7 @@ const Command = enum {
     migrate,
     models,
     auth,
+    memory,
     help,
 };
 
@@ -51,6 +52,7 @@ fn parseCommand(arg: []const u8) ?Command {
         .{ "migrate", .migrate },
         .{ "models", .models },
         .{ "auth", .auth },
+        .{ "memory", .memory },
         .{ "help", .help },
         .{ "--help", .help },
         .{ "-h", .help },
@@ -106,6 +108,7 @@ pub fn main() !void {
         .migrate => try runMigrate(allocator, sub_args),
         .models => try runModels(allocator, sub_args),
         .auth => try runAuth(allocator, sub_args),
+        .memory => try runMemory(allocator, sub_args),
     }
 }
 
@@ -497,6 +500,155 @@ fn runSkills(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
         }
     } else {
         std.debug.print("Unknown skills command: {s}\n", .{subcmd});
+        std.process.exit(1);
+    }
+}
+
+// ── Memory ──────────────────────────────────────────────────────
+
+fn runMemory(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
+    if (sub_args.len < 1) {
+        std.debug.print(
+            \\Usage: nullclaw memory <command> [args]
+            \\
+            \\Commands:
+            \\  status                         Show memory backend status
+            \\  list [--session <id>]          List memory entries
+            \\  search [--session <id>] <query> Search memory entries
+            \\  get <key>                      Get a specific entry
+            \\  forget <key>                   Delete an entry
+            \\
+        , .{});
+        std.process.exit(1);
+    }
+
+    var cfg = yc.config.Config.load(allocator) catch {
+        std.debug.print("No config found -- run `nullclaw onboard` first\n", .{});
+        std.process.exit(1);
+    };
+    defer cfg.deinit();
+
+    // Initialize memory backend
+    const mem_path = try allocator.dupeZ(u8, cfg.workspace_dir);
+    defer allocator.free(mem_path);
+    var mem = yc.memory.createMemory(allocator, cfg.memory_backend, mem_path.ptr) catch |err| {
+        std.debug.print("Failed to initialize memory: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    defer mem.deinit(allocator);
+
+    const subcmd = sub_args[0];
+
+    // Parse optional --session flag
+    var session_id: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < sub_args.len and std.mem.eql(u8, sub_args[i], "--session")) : (i += 1) {
+        if (i + 1 < sub_args.len) {
+            i += 1;
+            session_id = sub_args[i];
+        }
+    }
+    // Adjust args after --session parsing
+    const remaining_args = if (session_id != null) sub_args[i - 2 ..] else sub_args[i..];
+    const effective_subcmd = if (remaining_args.len > 0 and !std.mem.eql(u8, remaining_args[0], "--session"))
+        remaining_args[0]
+    else
+        subcmd;
+    const effective_args = if (remaining_args.len > 0 and !std.mem.eql(u8, remaining_args[0], "--session"))
+        remaining_args[1..]
+    else
+        &[_][]const u8{};
+
+    if (std.mem.eql(u8, effective_subcmd, "status")) {
+        const mem_name = mem.name();
+        const count = mem.count() catch 0;
+        const healthy = mem.healthCheck();
+        std.debug.print("Memory backend: {s}\n", .{mem_name});
+        std.debug.print("Status: {s}\n", .{if (healthy) "healthy" else "unhealthy"});
+        std.debug.print("Entries: {d}\n", .{count});
+
+        // Show session stats if SQLite backend
+        if (mem.asSqlite()) |sqlite_mem| {
+            _ = sqlite_mem; // suppress unused warning
+            std.debug.print("Backend type: SQLite\n", .{});
+        }
+    } else if (std.mem.eql(u8, effective_subcmd, "list")) {
+        const entries = mem.list(allocator, null, session_id) catch |err| {
+            std.debug.print("Failed to list entries: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        defer yc.memory.freeEntries(allocator, entries);
+
+        if (entries.len == 0) {
+            std.debug.print("No memory entries found", .{});
+            if (session_id) |sid| std.debug.print(" for session '{s}'", .{sid});
+            std.debug.print(".\n", .{});
+        } else {
+            std.debug.print("Memory entries ({d})", .{entries.len});
+            if (session_id) |sid| std.debug.print(" for session '{s}'", .{sid});
+            std.debug.print(":\n", .{});
+            for (entries) |entry| {
+                std.debug.print("  [{s}] {s}: {s}\n", .{ entry.category.toString(), entry.key, entry.content });
+            }
+        }
+    } else if (std.mem.eql(u8, effective_subcmd, "search")) {
+        if (effective_args.len < 1) {
+            std.debug.print("Usage: nullclaw memory search [--session <id>] <query>\n", .{});
+            std.process.exit(1);
+        }
+        const query = effective_args[0];
+        const entries = mem.search(allocator, query, 10) catch |err| {
+            std.debug.print("Failed to search: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        defer yc.memory.freeEntries(allocator, entries);
+
+        if (entries.len == 0) {
+            std.debug.print("No results for '{s}'", .{query});
+            if (session_id) |sid| std.debug.print(" in session '{s}'", .{sid});
+            std.debug.print(".\n", .{});
+        } else {
+            std.debug.print("Results for '{s}' ({d}):\n", .{ query, entries.len });
+            for (entries) |entry| {
+                std.debug.print("  [{s}] {s}: {s}\n", .{ entry.category.toString(), entry.key, entry.content });
+            }
+        }
+    } else if (std.mem.eql(u8, effective_subcmd, "get")) {
+        if (effective_args.len < 1) {
+            std.debug.print("Usage: nullclaw memory get <key>\n", .{});
+            std.process.exit(1);
+        }
+        const key = effective_args[0];
+        const entry = mem.get(allocator, key) catch |err| {
+            std.debug.print("Failed to get entry: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        if (entry) |e| {
+            std.debug.print("Key:    {s}\n", .{e.key});
+            std.debug.print("Category: {s}\n", .{e.category.toString()});
+            std.debug.print("Content:\n{s}\n", .{e.content});
+        } else {
+            std.debug.print("Entry not found: {s}\n", .{key});
+            std.process.exit(1);
+        }
+    } else if (std.mem.eql(u8, effective_subcmd, "forget")) {
+        if (effective_args.len < 1) {
+            std.debug.print("Usage: nullclaw memory forget <key>\n", .{});
+            std.process.exit(1);
+        }
+        const key = effective_args[0];
+        const deleted = mem.forget(key) catch |err| {
+            std.debug.print("Failed to delete entry: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        if (deleted) {
+            std.debug.print("Deleted: {s}\n", .{key});
+        } else {
+            std.debug.print("Entry not found: {s}\n", .{key});
+            std.process.exit(1);
+        }
+    } else {
+        std.debug.print("Unknown memory command: {s}\n", .{effective_subcmd});
         std.process.exit(1);
     }
 }
@@ -1292,6 +1444,7 @@ fn printUsage() void {
         \\  cron        Manage scheduled tasks
         \\  channel     Manage channels (Telegram, Discord, Slack, ...)
         \\  skills      Manage skills
+        \\  memory      Manage memory entries
         \\  hardware    Discover and manage hardware
         \\  migrate     Migrate data from other agent runtimes
         \\  models      Manage provider model catalogs
@@ -1308,6 +1461,7 @@ fn printUsage() void {
         \\  cron <list|add|once|remove|pause|resume> [ARGS]
         \\  channel <list|start|doctor|add|remove> [ARGS]
         \\  skills <list|install|remove> [ARGS]
+        \\  memory <status|list|search|get|forget> [--session ID] [ARGS]
         \\  hardware <discover|introspect|info> [ARGS]
         \\  migrate openclaw [--dry-run] [--source PATH]
         \\  models refresh

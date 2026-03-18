@@ -1120,7 +1120,11 @@ pub const Agent = struct {
         if (self.auto_save) {
             if (self.mem) |mem| {
                 const ts = @as(u64, @intCast(std.time.timestamp()));
-                const save_key = std.fmt.allocPrint(self.allocator, "autosave_user_{d}", .{ts}) catch null;
+                // Include session key in save_key to prevent cross-session overwrites
+                const save_key = if (self.runtime_session_key) |sk|
+                    std.fmt.allocPrint(self.allocator, "autosave_user_{s}_{d}", .{ sk, ts }) catch null
+                else
+                    std.fmt.allocPrint(self.allocator, "autosave_user_{d}", .{ts}) catch null;
                 if (save_key) |key| {
                     defer self.allocator.free(key);
                     mem.store(key, user_message, .conversation, self.runtime_session_key) catch {};
