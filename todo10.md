@@ -2,8 +2,8 @@
 
 **生成日期**: 2026-03-17
 **基于分析**: PROMPT.md 第1-27轮全面分析 + 实跑验证 (含12轮Runtime验证) + 第14-27轮深度分析 + 第25-27轮 session/frontend helper seam 分析
-**当前状态**: P0 全部完成，P1-4 skills_snapshot 已完成，P1-5~P1-10 待处理，测试有2个失败
-**最新更新**: 修复 memory tools session key 传播问题 (commit 54ab53d, 2f0ba6d)
+**当前状态**: P0 全部完成，P1 已完成 7/10（70%），剩余 P1-7 / P1-8 / P1-10，测试仍有 2 个失败
+**最新更新**: Webchat SessionManager 接线完成，并补齐 RFC6455 握手响应格式后通过真实 WebSocket 探针验证 chat → agent/provider → reply 主链路
 
 ---
 
@@ -157,11 +157,21 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 - **实现**: 先实现 warning dedupe 种子来源，后续添加 /context 诊断入口
 - **验证**: 重启后 warning dedupe 能正确工作
 
-### [P1-9] 将 Webchat 接入 SessionManager
+### [P1-9] 将 Webchat 接入 SessionManager ✅ 已完成
 - **问题**: daemon/webchat 路径没有 wired into SessionManager，发 chat 后没有 agent/provider 后续
 - **证据**: webchat.zig 暴露了 callback 接口，但没有 runtime 路径调用它
-- **实现**: 在 daemon 初始化时将 SessionManager 传入 webchat 通道
-- **验证**: WebSocket 发送 chat 消息后能触发 agent turn
+- **实现**:
+  - `src/daemon.zig` 提取 `wireWebchatSessionManagerCallback()`，在 daemon 的 webchat 启动路径稳定安装 callback context
+  - `src/channel_loop.zig` 导出 `handleWebchatMessage()`，让 daemon 复用统一的 `SessionManager.processMessage()` 路径
+  - `src/websocket_server.zig` 提取 `buildUpgradeResponse()`，将 101 upgrade 响应改为严格 RFC6455 `\r\n` framing，避免真实客户端握手误判
+  - 增加 daemon 级测试覆盖：有 runtime 时安装 callback、无 runtime 时跳过 wiring
+- **验证**:
+  - `zig build`
+  - `zig test -Mroot=src/websocket_server.zig /opt/homebrew/opt/sqlite/lib/libsqlite3.a -ODebug -I /opt/homebrew/opt/sqlite/include -lc --test-filter "upgrade response uses strict CRLF framing"`
+  - `zig test -Mroot=src/daemon.zig /opt/homebrew/opt/sqlite/lib/libsqlite3.a -ODebug -I /opt/homebrew/opt/sqlite/include -lc --test-filter wireWebchatSessionManagerCallback`
+  - 真实 daemon + 本地 mock provider + 原始 RFC6455 WebSocket probe：收到 `connected` 后发送 `chat`，返回 `{"type":"message","content":"webchat session ok"}`
+  - 对抗路径：发送缺少 `content` 的 `chat`，返回 `invalid_message`
+- **备注**: 101 握手格式问题已修复；剩余串行 accept loop / 生命周期问题继续归入 P1-10 处理
 
 ### [P1-10] 修复 Webchat 并发问题
 - **问题**: 单个 WebSocket 连接会占住 accept loop，连静态页面请求都能被拖死
@@ -230,7 +240,9 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ### 任务完成度汇总
 - P0: 4/4 完成 ✅
-- P1-1: 完成 ✅ | P1-2: 完成 ✅ | P1-3: 完成 ✅ | P1-4: 完成 ✅ | P1-5: 完成 ✅ | P1-6: 完成 ✅ | P1-7~P1-10: 待处理
+- P1: 7/10 完成（70%）✅
+  - 已完成: P1-1 / P1-2 / P1-3 / P1-4 / P1-5 / P1-6 / P1-9
+  - 待处理: P1-7 / P1-8 / P1-10
 - P2: 5/8 待处理
 - P3: 2/2 待处理
 
@@ -239,7 +251,6 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 |--------|------|------|--------|
 | P1-7 | Session-meta 持久化 | ⏳ 待实现 | P1 |
 | P1-8 | Persisted report 消费者 | ⏳ 待实现 | P1 |
-| P1-9 | Webchat 接入 SessionManager | ⏳ 待实现 | P1 |
 | P1-10 | Webchat 并发修复 | ⏳ 待实现 | P1 |
 
 ### 立即执行任务 (Next Actions)
@@ -249,9 +260,9 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 2. **[P1-6]** 统一 skills CLI 文案与实现 ✅ 已完成 (更新 help 文本为本地 path)
 
-3. **[P1-9]** Webchat 接入 SessionManager
-   - 位置: src/channels/webchat.zig + src/daemon.zig
-   - 验证: WebSocket chat 消息触发 agent turn
+3. **[P1-10]** 修复 Webchat 并发问题
+   - 位置: src/channels/webchat.zig + src/websocket_server.zig
+   - 验证: 标准 WebSocket 客户端握手成功，且并发 HTTP 请求不再被单连接拖死
 
 4. **[TEST-FIX]** 调查 2 个 session memory 测试失败
    - `session.test.processMessage passes session key into memory recall enrichment`
@@ -262,7 +273,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 | Pattern ID | 描述 | 状态 | 优先级 |
 |------------|------|------|--------|
 | mem-1773731266-fa9c | memory tools 需要 session key 传播 | 🔴 阻塞测试 | P0 |
-| mem-1773714539-1332 | webchat 未接入 SessionManager | ⏳ 待实现 | P1 |
+| mem-1773714539-1332 | webchat 未接入 SessionManager | ✅ 已修复 | P1 |
 | mem-1773720458-a8ea | /fork 导致 double-free | 🔴 待修复 | P1 |
 
 ### 新增 Pattern 发现
@@ -272,7 +283,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 | mem-1773722754-9041 | /new 是全局 autosave 清除，需要 session-scoped | ✅ 已修复 |
 | mem-1773713149-1a6c | CLI self-echo 问题（recall 在 autosave 之前） | ✅ 已修复 |
 | mem-1773720458-a8ea | /fork 导致 double-free | 🔴 待修复 |
-| mem-1773714539-1332 | webchat 未接入 SessionManager | ⏳ 待实现 |
+| mem-1773714539-1332 | webchat 未接入 SessionManager | ✅ 已修复 |
 | mem-1773713624-fd5e | gateway memory 泄露（同 token 跨会话） | 🔴 待验证 |
 | mem-1773729243-e527 | memory tools 需要在 runtime 创建时注入 backend | ✅ 已修复 |
 | mem-1773727338-6bcd | TUI handleKey(.enter) 保持 UI-only 信号 | ✅ 已修复 |
@@ -340,7 +351,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 4. ~~Skills 快照未持久化~~ - ✅ 已完成 (P1-4, commit 29a2551)
 5. ~~/new 全局重置问题~~ - ✅ 已修复 (root.zig:1010-1014)
 6. Session Meta 持久化缺失 - P1-7 待处理
-7. Webchat 未接入 SessionManager - P1-9 待处理
+7. ~~Webchat 未接入 SessionManager~~ - ✅ 已修复 (P1-9)
 8. TUI /fork double-free - 🔴 待修复 (mem-1773720458-a8ea)
 9. Session-scoped memory 测试 - 🔴 待修复 (2个测试失败)
 10. Gateway memory 跨 token 泄露 - 🔴 待验证 (mem-1773713624-fd5e)
@@ -369,11 +380,21 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 基于 PROMPT.md 第14轮、第23-24轮深度分析
 
-### [P1-9] 将 Webchat 接入 SessionManager
+### [P1-9] 将 Webchat 接入 SessionManager ✅ 已完成
 - **问题**: daemon/webchat 路径没有 wired into SessionManager，发 chat 后没有 agent/provider 后续
 - **分析**: webchat.zig 暴露了 callback 接口，但没有 runtime 路径调用它
-- **修复**: 在 daemon 初始化时将 SessionManager 传入 webchat 通道
-- **验证**: WebSocket 发送 chat 消息后能触发 agent turn
+- **修复**:
+  - daemon 启动 webchat 时注册 `SessionManager` callback context
+  - daemon 复用 `channel_loop.handleWebchatMessage()` 统一进入 session runtime
+  - websocket server 101 upgrade 响应改为严格 CRLF framing
+  - 用 daemon 级测试固定 wiring 行为
+- **验证**:
+  - `zig build`
+  - `zig test -Mroot=src/websocket_server.zig ... --test-filter "upgrade response uses strict CRLF framing"`
+  - 窄化 daemon 测试通过
+  - 真实原始 RFC6455 WebSocket 探针返回 assistant 消息 `webchat session ok`
+  - 缺少 `content` 的坏包返回 `invalid_message`
+- **边界**: accept loop 并发和生命周期问题仍归 P1-10
 
 ### [P1-10] 修复 Webchat 并发问题
 - **问题**: 单个 WebSocket 连接会占住 accept loop，连静态页面请求都能被拖死

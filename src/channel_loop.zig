@@ -7,6 +7,7 @@
 const std = @import("std");
 const Config = @import("config.zig").Config;
 const telegram = @import("channels/telegram.zig");
+const webchat = @import("channels/webchat.zig");
 const session_mod = @import("session.zig");
 const providers = @import("providers/root.zig");
 const agent_messaging = @import("agent/messaging.zig");
@@ -48,6 +49,56 @@ pub const TelegramLoopState = struct {
         };
     }
 };
+
+// ════════════════════════════════════════════════════════════════════════════
+// WebchatCallbackContext — context for webchat message handling
+// ════════════════════════════════════════════════════════════════════════════
+
+/// Context passed to the webchat message callback.
+/// Holds a pointer to ChannelRuntime for accessing SessionManager.
+pub const WebchatCallbackContext = struct {
+    runtime: *ChannelRuntime,
+    webchat_channel: *webchat.WebChatChannel,
+};
+
+/// Handle an incoming webchat message.
+/// This is the callback registered with WebChatChannel.setMessageCallback.
+/// It processes the message through SessionManager and sends the response back.
+pub fn handleWebchatMessage(
+    ctx: *anyopaque,
+    session_id: []const u8,
+    content: []const u8,
+) void {
+    const cb_ctx: *WebchatCallbackContext = @ptrCast(@alignCast(ctx));
+    const runtime = cb_ctx.runtime;
+    const wc = cb_ctx.webchat_channel;
+
+    log.debug("Webchat message from session={s}: {s}", .{ session_id, content });
+
+    // Construct session key: webchat:<session_id>
+    var key_buf: [128]u8 = undefined;
+    const session_key = std.fmt.bufPrint(&key_buf, "webchat:{s}", .{session_id}) catch {
+        wc.sendErrorToClient(session_id, "internal_error", "Session key too long") catch {};
+        return;
+    };
+
+    // Process message through SessionManager
+    const reply = runtime.session_mgr.processMessage("webchat", session_key, content) catch |err| {
+        log.err("Webchat agent error: {}", .{err});
+        const err_msg: []const u8 = switch (err) {
+            error.OutOfMemory => "Out of memory.",
+            else => "An error occurred processing your message.",
+        };
+        wc.sendErrorToClient(session_id, "agent_error", err_msg) catch {};
+        return;
+    };
+    defer runtime.allocator.free(reply);
+
+    // Send response back to client
+    wc.sendMessage(session_id, reply) catch |err| {
+        log.warn("Webchat send error: {}", .{err});
+    };
+}
 
 // Re-export centralized ProviderHolder from providers module.
 pub const ProviderHolder = providers.ProviderHolder;

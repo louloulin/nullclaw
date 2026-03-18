@@ -348,6 +348,8 @@ fn channelSupervisorThread(
         // SupervisedChannel wrapper
         webchat_supervised = dispatch.spawnSupervisedChannel(wc.channel(), 5);
 
+        _ = wireWebchatSessionManagerCallback(allocator, channel_rt, wc);
+
         // Start the WebChat server (listens for incoming WebSocket connections)
         wc.channel().start() catch |err| {
             log.err("Failed to start WebChat channel: {}", .{err});
@@ -592,6 +594,25 @@ fn runWebchatLoop(webchat_ch: *webchat.WebChatChannel) void {
         };
     }
     log.info("WebChat accept loop exiting", .{});
+}
+
+fn wireWebchatSessionManagerCallback(
+    allocator: std.mem.Allocator,
+    runtime: ?*channel_loop.ChannelRuntime,
+    webchat_channel: *webchat.WebChatChannel,
+) ?*channel_loop.WebchatCallbackContext {
+    const rt = runtime orelse return null;
+    const cb_ctx = allocator.create(channel_loop.WebchatCallbackContext) catch {
+        log.warn("Failed to alloc webchat callback context", .{});
+        return null;
+    };
+    cb_ctx.* = .{
+        .runtime = rt,
+        .webchat_channel = webchat_channel,
+    };
+    webchat_channel.setMessageCallback(cb_ctx, channel_loop.handleWebchatMessage);
+    log.info("WebChat message callback wired to SessionManager", .{});
+    return cb_ctx;
 }
 
 /// Spawn a Telegram polling thread.
@@ -895,6 +916,31 @@ test "channelSupervisorThread respects shutdown" {
 
     // Channel component should have been marked running before the loop
     try std.testing.expect(state.components[0].?.running);
+}
+
+test "wireWebchatSessionManagerCallback installs daemon webchat callback" {
+    var runtime: channel_loop.ChannelRuntime = undefined;
+    var channel = webchat.WebChatChannel.init(std.testing.allocator, .{}, "test-version");
+    defer channel.deinit();
+
+    const cb_ctx = wireWebchatSessionManagerCallback(std.testing.allocator, &runtime, &channel) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.destroy(cb_ctx);
+    const cb_ctx_anyopaque: *anyopaque = @ptrCast(cb_ctx);
+
+    try std.testing.expect(channel.on_message_ctx == cb_ctx_anyopaque);
+    try std.testing.expect(channel.on_message_fn == channel_loop.handleWebchatMessage);
+    try std.testing.expect(cb_ctx.runtime == &runtime);
+    try std.testing.expect(cb_ctx.webchat_channel == &channel);
+}
+
+test "wireWebchatSessionManagerCallback skips wiring without runtime" {
+    var channel = webchat.WebChatChannel.init(std.testing.allocator, .{}, "test-version");
+    defer channel.deinit();
+
+    const cb_ctx = wireWebchatSessionManagerCallback(std.testing.allocator, null, &channel);
+    try std.testing.expect(cb_ctx == null);
+    try std.testing.expect(channel.on_message_ctx == null);
+    try std.testing.expect(channel.on_message_fn == null);
 }
 
 test "DaemonState supports all supervised components" {

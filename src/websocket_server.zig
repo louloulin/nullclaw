@@ -15,6 +15,18 @@ const log = std.log.scoped(.ws_server);
 /// RFC 6455 handshake magic string.
 pub const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+fn buildUpgradeResponse(buf: []u8, accept_key: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "HTTP/1.1 101 Switching Protocols\r\n" ++
+            "Upgrade: websocket\r\n" ++
+            "Connection: Upgrade\r\n" ++
+            "Sec-WebSocket-Accept: {s}\r\n" ++
+            "\r\n",
+        .{accept_key},
+    );
+}
+
 /// WebSocket opcodes (RFC 6455 §5.2).
 pub const Opcode = enum(u4) {
     continuation = 0,
@@ -202,13 +214,7 @@ pub fn acceptConnection(
 
         // Send 101 Switching Protocols response
         var resp_buf: [512]u8 = undefined;
-        const resp = std.fmt.bufPrint(&resp_buf,
-            \\HTTP/1.1 101 Switching Protocols\r\n
-            \\Upgrade: websocket\r\n
-            \\Connection: Upgrade\r\n
-            \\Sec-WebSocket-Accept: {s}\r\n
-            \\\r\n
-        , .{accept_key}) catch return error.BufferTooSmall;
+        const resp = buildUpgradeResponse(&resp_buf, &accept_key) catch return error.BufferTooSmall;
 
         stream.writeAll(resp) catch |err| {
             return err;
@@ -667,6 +673,22 @@ test "ws_server accept key matches RFC 6455 test vector" {
     const key = "dGhlIHNhbXBsZSBub25jZQ==";
     const accept = computeAcceptKey(key);
     try std.testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", &accept);
+}
+
+test "ws_server upgrade response uses strict CRLF framing" {
+    const accept = computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==");
+
+    var resp_buf: [256]u8 = undefined;
+    const resp = try buildUpgradeResponse(&resp_buf, &accept);
+
+    try std.testing.expectEqualStrings(
+        "HTTP/1.1 101 Switching Protocols\r\n" ++
+            "Upgrade: websocket\r\n" ++
+            "Connection: Upgrade\r\n" ++
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n" ++
+            "\r\n",
+        resp,
+    );
 }
 
 test "ws_server extractHeader basic" {
