@@ -8,7 +8,7 @@ const ChatMessage = root.ChatMessage;
 
 /// Provider that delegates to the `codex` CLI (OpenAI Codex).
 ///
-/// Runs `codex --quiet <prompt>` and reads stdout as plain text.
+/// Runs `codex exec <prompt>` and reads stdout as plain text.
 pub const CodexCliProvider = struct {
     allocator: std.mem.Allocator,
     model: []const u8,
@@ -84,7 +84,7 @@ pub const CodexCliProvider = struct {
     fn runCodex(allocator: std.mem.Allocator, prompt: []const u8) ![]const u8 {
         const argv = [_][]const u8{
             CLI_NAME,
-            "--quiet",
+            "exec",
             prompt,
         };
 

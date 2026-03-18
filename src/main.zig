@@ -1481,5 +1481,6 @@ test "parse known commands" {
     try std.testing.expectEqual(.migrate, parseCommand("migrate").?);
     try std.testing.expectEqual(.models, parseCommand("models").?);
     try std.testing.expectEqual(.auth, parseCommand("auth").?);
+    try std.testing.expectEqual(.memory, parseCommand("memory").?);
     try std.testing.expect(parseCommand("unknown") == null);
 }
