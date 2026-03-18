@@ -565,7 +565,15 @@ pub const SqliteMemory = struct {
 
         if (fts_query.items.len == 0) return allocator.alloc(MemoryEntry, 0);
 
-        const sql =
+        // Build SQL with optional session_id filter
+        const sql = if (session_id != null)
+            "SELECT m.id, m.key, m.content, m.category, m.created_at, bm25(memories_fts) as score, m.session_id " ++
+            "FROM memories_fts f " ++
+            "JOIN memories m ON m.rowid = f.rowid " ++
+            "WHERE memories_fts MATCH ?1 AND m.session_id = ?3 " ++
+            "ORDER BY score " ++
+            "LIMIT ?2"
+        else
             "SELECT m.id, m.key, m.content, m.category, m.created_at, bm25(memories_fts) as score, m.session_id " ++
             "FROM memories_fts f " ++
             "JOIN memories m ON m.rowid = f.rowid " ++
@@ -583,6 +591,9 @@ pub const SqliteMemory = struct {
         const fts_z = fts_query.items[0 .. fts_query.items.len - 1];
         _ = c.sqlite3_bind_text(stmt, 1, fts_z.ptr, @intCast(fts_z.len), SQLITE_STATIC);
         _ = c.sqlite3_bind_int64(stmt, 2, @intCast(limit));
+        if (session_id) |sid| {
+            _ = c.sqlite3_bind_text(stmt, 3, sid.ptr, @intCast(sid.len), SQLITE_STATIC);
+        }
 
         var entries: std.ArrayList(MemoryEntry) = .empty;
         errdefer {
@@ -596,13 +607,6 @@ pub const SqliteMemory = struct {
                 const score_raw = c.sqlite3_column_double(stmt.?, 5);
                 var entry = try readEntryFromRow(stmt.?, allocator);
                 entry.score = -score_raw; // BM25 returns negative (lower = better)
-                // Filter by session_id if requested
-                if (session_id) |sid| {
-                    if (entry.session_id == null or !std.mem.eql(u8, entry.session_id.?, sid)) {
-                        entry.deinit(allocator);
-                        continue;
-                    }
-                }
                 try entries.append(allocator, entry);
             } else break;
         }
@@ -624,19 +628,27 @@ pub const SqliteMemory = struct {
         var sql_buf: std.ArrayList(u8) = .empty;
         defer sql_buf.deinit(allocator);
 
-        try sql_buf.appendSlice(allocator, "SELECT id, key, content, category, created_at, session_id FROM memories WHERE ");
+        // Calculate parameter offset based on whether session_id is present
+        const param_offset: usize = if (session_id != null) 1 else 0;
+
+        // Build SQL with optional session_id filter
+        if (session_id != null) {
+            try sql_buf.appendSlice(allocator, "SELECT id, key, content, category, created_at, session_id FROM memories WHERE session_id = ?1 AND (");
+        } else {
+            try sql_buf.appendSlice(allocator, "SELECT id, key, content, category, created_at, session_id FROM memories WHERE (");
+        }
 
         for (keywords.items, 0..) |_, i| {
             if (i > 0) try sql_buf.appendSlice(allocator, " OR ");
             try sql_buf.appendSlice(allocator, "(content LIKE ?");
-            try appendInt(&sql_buf, allocator, i * 2 + 1);
+            try appendInt(&sql_buf, allocator, i * 2 + param_offset + 1);
             try sql_buf.appendSlice(allocator, " OR key LIKE ?");
-            try appendInt(&sql_buf, allocator, i * 2 + 2);
+            try appendInt(&sql_buf, allocator, i * 2 + param_offset + 2);
             try sql_buf.appendSlice(allocator, ")");
         }
 
-        try sql_buf.appendSlice(allocator, " ORDER BY updated_at DESC LIMIT ?");
-        try appendInt(&sql_buf, allocator, keywords.items.len * 2 + 1);
+        try sql_buf.appendSlice(allocator, ") ORDER BY updated_at DESC LIMIT ?");
+        try appendInt(&sql_buf, allocator, keywords.items.len * 2 + param_offset + 1);
         try sql_buf.append(allocator, 0);
 
         var stmt: ?*c.sqlite3_stmt = null;
@@ -650,13 +662,18 @@ pub const SqliteMemory = struct {
             like_bufs.deinit(allocator);
         }
 
+        // Bind session_id parameter first if present
+        if (session_id) |sid| {
+            _ = c.sqlite3_bind_text(stmt, 1, sid.ptr, @intCast(sid.len), SQLITE_STATIC);
+        }
+
         for (keywords.items, 0..) |word, i| {
             const like = try std.fmt.allocPrint(allocator, "%{s}%", .{word});
             try like_bufs.append(allocator, like);
-            _ = c.sqlite3_bind_text(stmt, @intCast(i * 2 + 1), like.ptr, @intCast(like.len), SQLITE_STATIC);
-            _ = c.sqlite3_bind_text(stmt, @intCast(i * 2 + 2), like.ptr, @intCast(like.len), SQLITE_STATIC);
+            _ = c.sqlite3_bind_text(stmt, @intCast(i * 2 + param_offset + 1), like.ptr, @intCast(like.len), SQLITE_STATIC);
+            _ = c.sqlite3_bind_text(stmt, @intCast(i * 2 + param_offset + 2), like.ptr, @intCast(like.len), SQLITE_STATIC);
         }
-        _ = c.sqlite3_bind_int64(stmt, @intCast(keywords.items.len * 2 + 1), @intCast(limit));
+        _ = c.sqlite3_bind_int64(stmt, @intCast(keywords.items.len * 2 + param_offset + 1), @intCast(limit));
 
         var entries: std.ArrayList(MemoryEntry) = .empty;
         errdefer {
@@ -669,13 +686,6 @@ pub const SqliteMemory = struct {
             if (rc == c.SQLITE_ROW) {
                 var entry = try readEntryFromRow(stmt.?, allocator);
                 entry.score = 1.0;
-                // Filter by session_id if requested
-                if (session_id) |sid| {
-                    if (entry.session_id == null or !std.mem.eql(u8, entry.session_id.?, sid)) {
-                        entry.deinit(allocator);
-                        continue;
-                    }
-                }
                 try entries.append(allocator, entry);
             } else break;
         }
