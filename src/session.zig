@@ -93,6 +93,40 @@ pub const FrontendSessionState = struct {
     }
 };
 
+const session_help_text =
+    \\Available commands:
+    \\  /new - Clear conversation history and start fresh
+    \\  /help - Show this help message
+    \\  /status - Show current model, provider and session stats
+    \\  /context - Show prompt context facts for this session
+    \\  /context json - Show the same prompt context facts as JSON
+    \\  /model <name> - Switch to a different model
+    \\  exit, quit - Exit interactive mode
+;
+
+const context_help_text =
+    \\Session context diagnostics:
+    \\  /context - Show the latest prompt context facts for this session
+    \\  /context json - Show the same prompt context facts as JSON
+;
+
+const SystemPromptReport = struct {
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    workspace_dir: []const u8 = "",
+    tool_count: usize = 0,
+    system_prompt_chars: usize = 0,
+    skills_snapshot_present: bool = false,
+    skills_snapshot_chars: usize = 0,
+    built_at: i64 = 0,
+};
+
+const ContextReportEnvelope = struct {
+    source: []const u8,
+    session_key: []const u8,
+    report: SystemPromptReport,
+};
+
 // ═══════════════════════════════════════════════════════════════════════════
 // SessionManager
 // ═══════════════════════════════════════════════════════════════════════════
@@ -314,6 +348,12 @@ pub const SessionManager = struct {
         const trimmed = std.mem.trim(u8, content, " \t\r\n");
 
         self.emitMessageReceivedHook(channel_type, session_key, content);
+        if (try self.handleSessionCommand(session, session_key, trimmed)) |response| {
+            session.turn_count += 1;
+            session.last_active = std.time.timestamp();
+            return response;
+        }
+
         const response = try session.agent.turn(content);
         session.turn_count += 1;
         session.last_active = std.time.timestamp();
@@ -503,6 +543,116 @@ pub const SessionManager = struct {
             .built_at = std.time.timestamp(),
         };
         return try std.json.Stringify.valueAlloc(self.allocator, report, .{});
+    }
+
+    fn handleSessionCommand(
+        self: *SessionManager,
+        session: *Session,
+        session_key: []const u8,
+        trimmed: []const u8,
+    ) !?[]const u8 {
+        if (!std.mem.startsWith(u8, trimmed, "/")) return null;
+
+        if (std.mem.eql(u8, trimmed, "/help")) {
+            return try self.allocator.dupe(u8, session_help_text);
+        }
+
+        if (std.mem.eql(u8, trimmed, "/context") or std.mem.eql(u8, trimmed, "/context list")) {
+            return try self.buildContextResponse(session, session_key, false);
+        }
+
+        if (std.mem.eql(u8, trimmed, "/context json")) {
+            return try self.buildContextResponse(session, session_key, true);
+        }
+
+        if (std.mem.eql(u8, trimmed, "/context help")) {
+            return try self.allocator.dupe(u8, context_help_text);
+        }
+
+        if (std.mem.startsWith(u8, trimmed, "/context ")) {
+            return try self.allocator.dupe(u8, "Unknown /context mode. Use /context or /context json.");
+        }
+
+        return null;
+    }
+
+    fn buildContextResponse(
+        self: *SessionManager,
+        session: *Session,
+        session_key: []const u8,
+        json_output: bool,
+    ) ![]const u8 {
+        if (session.meta.system_prompt_report_json) |report_json| {
+            return try self.formatContextReport(session_key, "persisted", report_json, json_output);
+        }
+
+        const estimated_report = try self.buildSystemPromptReport(session);
+        defer self.allocator.free(estimated_report);
+        return try self.formatContextReport(session_key, "estimate", estimated_report, json_output);
+    }
+
+    fn formatContextReport(
+        self: *SessionManager,
+        session_key: []const u8,
+        source: []const u8,
+        report_json: []const u8,
+        json_output: bool,
+    ) ![]const u8 {
+        var parsed = try std.json.parseFromSlice(SystemPromptReport, self.allocator, report_json, .{
+            .ignore_unknown_fields = true,
+        });
+        defer parsed.deinit();
+
+        const report = parsed.value;
+        const workspace_dir = if (report.workspace_dir.len > 0)
+            report.workspace_dir
+        else
+            self.config.workspace_dir;
+
+        if (json_output) {
+            return try std.json.Stringify.valueAlloc(self.allocator, ContextReportEnvelope{
+                .source = source,
+                .session_key = session_key,
+                .report = .{
+                    .provider = report.provider,
+                    .model = report.model,
+                    .workspace_dir = workspace_dir,
+                    .tool_count = report.tool_count,
+                    .system_prompt_chars = report.system_prompt_chars,
+                    .skills_snapshot_present = report.skills_snapshot_present,
+                    .skills_snapshot_chars = report.skills_snapshot_chars,
+                    .built_at = report.built_at,
+                },
+            }, .{
+                .whitespace = .indent_2,
+            });
+        }
+
+        const source_line = if (std.mem.eql(u8, source, "persisted"))
+            "persisted"
+        else
+            "estimate (no persisted run report yet)";
+        const skills_line = if (report.skills_snapshot_present)
+            try std.fmt.allocPrint(self.allocator, "present ({d} chars)", .{report.skills_snapshot_chars})
+        else
+            try self.allocator.dupe(u8, "absent");
+        defer self.allocator.free(skills_line);
+
+        return try std.fmt.allocPrint(
+            self.allocator,
+            "Context report\nSource: {s}\nSession: {s}\nProvider: {s}\nModel: {s}\nWorkspace: {s}\nSystem prompt: {d} chars\nTools loaded: {d}\nSkills snapshot: {s}\nBuilt at (unix): {d}\nUse /context json for machine-readable output.",
+            .{
+                source_line,
+                session_key,
+                report.provider,
+                report.model,
+                workspace_dir,
+                report.system_prompt_chars,
+                report.tool_count,
+                skills_line,
+                report.built_at,
+            },
+        );
     }
 
     fn persistSystemPromptReport(self: *SessionManager, session: *Session, session_key: []const u8) !void {
@@ -1283,6 +1433,63 @@ test "processMessage persists system prompt report into session meta and sqlite"
 
     try testing.expect(persisted != null);
     try testing.expect(std.mem.indexOf(u8, persisted.?, "\"workspace_dir\":\"/tmp/yc_test\"") != null);
+}
+
+test "processMessage /context returns persisted report facts" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManagerWithSqliteMemory(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    {
+        const resp = try ctx.sm.processMessage("telegram", "prompt:context", "hello report");
+        defer testing.allocator.free(resp);
+    }
+
+    const context_resp = try ctx.sm.processMessage("telegram", "prompt:context", "/context");
+    defer testing.allocator.free(context_resp);
+
+    try testing.expect(std.mem.indexOf(u8, context_resp, "Source: persisted") != null);
+    try testing.expect(std.mem.indexOf(u8, context_resp, "Provider: mock") != null);
+    try testing.expect(std.mem.indexOf(u8, context_resp, "Model: mock_model") != null);
+    try testing.expect(std.mem.indexOf(u8, context_resp, "Session: prompt:context") != null);
+}
+
+test "processMessage /context json falls back to estimate without persisting" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManagerWithSqliteMemory(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    const context_resp = try ctx.sm.processMessage("telegram", "prompt:estimate", "/context json");
+    defer testing.allocator.free(context_resp);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, context_resp, .{});
+    defer parsed.deinit();
+
+    const root = parsed.value;
+    try testing.expectEqualStrings("estimate", root.object.get("source").?.string);
+    try testing.expectEqualStrings("prompt:estimate", root.object.get("session_key").?.string);
+
+    const report = root.object.get("report").?.object;
+    try testing.expectEqualStrings("mock", report.get("provider").?.string);
+    try testing.expectEqualStrings("mock_model", report.get("model").?.string);
+    try testing.expectEqual(@as(i64, 0), report.get("system_prompt_chars").?.integer);
+
+    const session = try ctx.sm.getOrCreate("telegram", "prompt:estimate");
+    try testing.expect(session.meta.system_prompt_report_json == null);
+}
+
+test "processMessage /help advertises /context" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManager(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    const response = try ctx.sm.processMessage("telegram", "help:context", "/help");
+    defer testing.allocator.free(response);
+
+    try testing.expect(std.mem.indexOf(u8, response, "/context - Show prompt context facts for this session") != null);
 }
 
 test "processMessage /new clears persisted system prompt report" {

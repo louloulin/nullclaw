@@ -102,6 +102,7 @@ fn buildTuiSessionBanner(
         \\Commands:
         \\  /new - Reset the current session
         \\  /clear - Clear visible chat only
+        \\  /context - Show prompt context facts for this session
         \\  /theme - Toggle dark/light theme
         \\  /tree - Display session tree
         \\  /fork - Create a new session branch
@@ -822,11 +823,20 @@ fn handleTuiSlashCommand(
             \\Available commands:
             \\  /new - Reset the current session
             \\  /clear - Clear visible chat only
+            \\  /context - Show prompt context facts for this session
             \\  /theme - Toggle dark/light theme
             \\  /help - Show this help
             \\  /tree - Display session tree
             \\  /fork - Create a new session branch
         );
+    } else if (std.mem.eql(u8, command, "/context") or std.mem.eql(u8, command, "/context json")) {
+        const response = session_mgr.processFrontendTurn(local_channel_type, session_key, command, .{}) catch |err| {
+            try addTuiAssistantFormattedMessage(app, allocator, "Error: Failed to inspect context: {}", .{err});
+            return;
+        };
+        defer allocator.free(response);
+
+        try app.chat_view.addMessage(.assistant, response);
     } else if (std.mem.startsWith(u8, command, "/tree")) {
         // Display session tree
         var state = session_mgr.getFrontendSessionState(local_channel_type, session_key) catch {
@@ -953,6 +963,7 @@ test "buildTuiSessionBanner includes durable session key and branch" {
     try std.testing.expect(std.mem.indexOf(u8, banner, "Branch: branch-a") != null);
     try std.testing.expect(std.mem.indexOf(u8, banner, "/new - Reset the current session") != null);
     try std.testing.expect(std.mem.indexOf(u8, banner, "/clear - Clear visible chat only") != null);
+    try std.testing.expect(std.mem.indexOf(u8, banner, "/context - Show prompt context facts for this session") != null);
 }
 
 test "toggleTuiThemeCommand switches to light theme and marks redraw" {

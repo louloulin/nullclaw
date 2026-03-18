@@ -2,8 +2,8 @@
 
 **生成日期**: 2026-03-17
 **基于分析**: PROMPT.md 第1-27轮全面分析 + 实跑验证 (含12轮Runtime验证) + 第14-27轮深度分析 + 第25-27轮 session/frontend helper seam 分析
-**当前状态**: P0 全部完成，P1 已完成 8/10（80%），剩余 P1-8 / P1-10，测试仍有 2 个失败
-**最新更新**: session_meta 轻量持久化已接入 SQLite `sessions` 表；真实 CLI 重启探针确认 `system_prompt_report` 首次写入、同 session 重入复用、`/new` 清空、下一次 turn 重建均成立
+**当前状态**: P0 全部完成，P1 已完成 9/10（90%），仅剩 P1-10，测试仍有 2 个失败
+**最新更新**: persisted `system_prompt_report` 已接入 session-scoped `/context` 消费面；真实 CLI 跨进程探针确认同 session `/context` 读取 persisted report、fresh session `/context json` 明确回退 `estimate`、未知 mode 返回 `Unknown /context mode`
 
 ---
 
@@ -58,9 +58,9 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 1. **Memory self-echo** ✅ 已修复: 当前 turn 用户消息被 autosave 后立即 recall，导致被错误回灌为 `[Memory context]` - 已通过调整 autosave/recall 顺序解决
 2. **Session 隔离** ✅ 已修复: `-s` 参数是显示标签，`session_id` 实际为 null，导致跨 session 污染 - 已通过 session runtime 统一解决
 3. **Gateway memory 泄露** ⏳ 待验证: 同一 bearer token 的请求能通过 memory recall 获取其他 token 的内容
-4. **Skills 快照缺失** ⏳ 待处理: skills 每次 Agent 创建时重新扫描磁盘，不是 session state
-5. **Session Meta 持久化** ✅ 已修复: prompt provenance 已持久化到 `sessions.system_prompt_report`，剩余 diagnostics 消费面归入 P1-8
-6. **/new 全局重置** ⏳ 待修复: 当前是全局 autosave 清除，非 session-scoped
+4. **Skills 快照缺失** ✅ 已修复: skills snapshot 已进入 session state 并可跨进程恢复
+5. **Session Meta 持久化** ✅ 已修复: prompt provenance 已持久化到 `sessions.system_prompt_report`，并通过 session-scoped `/context` 消费
+6. **/new 全局重置** ✅ 已修复: `/new` 已改为 session-scoped reset，不再全局清空 autosave
 
 ---
 
@@ -162,10 +162,20 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
   - `zig build`
   - 真实 CLI probe：第一次 `agent -s prompt-meta-e2e -m ...` 后 `sessions.system_prompt_report` 非空；第二次同 session 重入 report 完全不变；`/new` 后列为 `NULL`；下一次正常 turn 重新生成新 report
 
-### [P1-8] 实现 persisted report 消费者
+### [P1-8] 实现 persisted report 消费者 ✅ 已完成
 - **问题**: openclaw 有真实消费链，nullclaw 没有 session-scoped diagnostics surface
-- **实现**: 先实现 warning dedupe 种子来源，后续添加 /context 诊断入口
-- **验证**: 重启后 warning dedupe 能正确工作
+- **实现**:
+  - `src/session.zig` 在 `SessionManager.processMessageInternal()` 增加 session-aware `/context` 命令，优先消费 `session.meta.system_prompt_report_json`
+  - 当 persisted report 不存在时，`/context` 明确回退到 `estimate`，避免无声伪装成真实 run report
+  - 支持 `/context json` 机器可读输出，并对未知 mode 返回显式错误
+  - session-managed `/help`、TUI `/help`、TUI banner 与 slash autocomplete 同步暴露 `/context`
+- **验证**:
+  - `zig test -Mroot=src/root.zig /opt/homebrew/opt/sqlite/lib/libsqlite3.a -ODebug -I /opt/homebrew/opt/sqlite/include -lc --test-filter "processMessage /context returns persisted report facts"`
+  - `zig test -Mroot=src/root.zig /opt/homebrew/opt/sqlite/lib/libsqlite3.a -ODebug -I /opt/homebrew/opt/sqlite/include -lc --test-filter "processMessage /context json falls back to estimate without persisting"`
+  - `zig test -Mroot=src/root.zig /opt/homebrew/opt/sqlite/lib/libsqlite3.a -ODebug -I /opt/homebrew/opt/sqlite/include -lc --test-filter "processMessage /help advertises /context"`
+  - `zig test -Mroot=src/root.zig /opt/homebrew/opt/sqlite/lib/libsqlite3.a -ODebug -I /opt/homebrew/opt/sqlite/include -lc --test-filter "buildTuiSessionBanner includes durable session key and branch"`
+  - `zig build`
+  - 真实 CLI probe：先用本地 compatible mock provider 跑一次正常 turn，再跨进程执行 `agent -s ctx-e2e-live -m "/context"`，返回 `Source: persisted`；fresh session 执行 `agent -s ctx-e2e-fresh -m "/context json"` 返回 `source = estimate`；`/context detail` 返回 `Unknown /context mode`；mock provider 请求计数保持 `1`
 
 ### [P1-9] 将 Webchat 接入 SessionManager ✅ 已完成
 - **问题**: daemon/webchat 路径没有 wired into SessionManager，发 chat 后没有 agent/provider 后续
@@ -250,9 +260,9 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ### 任务完成度汇总
 - P0: 4/4 完成 ✅
-- P1: 8/10 完成（80%）✅
-  - 已完成: P1-1 / P1-2 / P1-3 / P1-4 / P1-5 / P1-6 / P1-7 / P1-9
-  - 待处理: P1-8 / P1-10
+- P1: 9/10 完成（90%）✅
+  - 已完成: P1-1 / P1-2 / P1-3 / P1-4 / P1-5 / P1-6 / P1-7 / P1-8 / P1-9
+  - 待处理: P1-10
 - P2: 5/8 待处理
 - P3: 2/2 待处理
 
@@ -260,21 +270,17 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 | 任务ID | 描述 | 状态 | 优先级 |
 |--------|------|------|--------|
 | P1-7 | Session-meta 持久化 | ✅ 已完成 | P1 |
-| P1-8 | Persisted report 消费者 | ⏳ 待实现 | P1 |
+| P1-8 | Persisted report 消费者 | ✅ 已完成 | P1 |
 | P1-10 | Webchat 并发修复 | ⏳ 待实现 | P1 |
 
 ### 立即执行任务 (Next Actions)
 基于最新分析，需要优先处理以下任务：
 
-1. **[P1-8]** 实现 persisted report 消费者
-   - 位置: `src/session.zig` + `src/agent/cli.zig` / `src/main.zig`
-   - 目标: 给已持久化的 `system_prompt_report` 增加最小 session-scoped diagnostics surface，优先考虑 `/context` 风格读取入口
-
-2. **[P1-10]** 修复 Webchat 并发问题
+1. **[P1-10]** 修复 Webchat 并发问题
    - 位置: src/channels/webchat.zig + src/websocket_server.zig
    - 验证: 标准 WebSocket 客户端握手成功，且并发 HTTP 请求不再被单连接拖死
 
-3. **[TEST-FIX]** 调查 2 个 session memory 测试失败
+2. **[TEST-FIX]** 调查 2 个 session memory 测试失败
    - `session.test.processMessage passes session key into memory recall enrichment`
    - `session.test.processMessage stores autosaves under the active session key`
    - 注: SQL 层面 session 过滤已修复，可能需要进一步调查测试 setup
@@ -384,10 +390,16 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
   - focused session/sqlite tests 全部通过
   - 真实 CLI probe 验证 report 跨进程复用且 `/new` 后重建
 
-### [P1-8] 实现 persisted report 消费者
+### [P1-8] 实现 persisted report 消费者 ✅ 已完成
 - **问题**: openclaw 有真实消费链，nullclaw 没有 session-scoped diagnostics surface
-- **修复**: 先实现 warning dedupe 种子来源，后续添加 /context 诊断入口
-- **验证**: 重启后 warning dedupe 能正确工作
+- **修复**:
+  - `SessionManager` 新增 session-scoped `/context` 命令，优先读取 persisted `system_prompt_report`
+  - 无 persisted report 时改为显式 `estimate` fallback，而不是无提示地混用临时值
+  - 补 `/context json` 机器可读输出，CLI/TUI 帮助与 TUI autocomplete 同步暴露 `/context`
+- **验证**:
+  - focused `/context` / help / TUI banner tests 全部通过
+  - `zig build` 通过
+  - 真实 CLI probe：跨进程 `/context` 命中 persisted report，fresh session `/context json` 为 `estimate`，未知 mode 返回显式错误，provider 请求计数不增加
 
 ---
 

@@ -133,6 +133,7 @@ pub const Autocomplete = struct {
 pub fn getSlashCommands() []const []const u8 {
     return &[_][]const u8{
         "/help",
+        "/context",
         "/clear",
         "/new",
         "/theme",
