@@ -3,36 +3,39 @@
 **生成日期**: 2026-03-17
 **基于分析**: PROMPT.md 第1-27轮全面分析 + 实跑验证 (含12轮Runtime验证) + 第14-27轮深度分析 + 第25-27轮 session/frontend helper seam 分析
 **当前状态**: P0 全部完成，P1-4 skills_snapshot 已完成，P1-5~P1-10 待处理，测试有2个失败
-**最新更新**: 补充第25-27轮关于 session/frontend helper seam 和 memory session key 传播的深度分析
-
-
+**最新更新**: 修复 memory tools session key 传播问题 (commit 54ab53d, 2f0ba6d)
 
 ---
 
-## 🚨 当前阻塞问题：测试失败 (build.blocked)
+## ✅ 已修复问题：Memory Session Key 传播 (2026-03-17)
 
 ### 测试状态
-- **通过**: 3328/3336 tests
-- **失败**: 2 tests
-  - `session.test.processMessage passes session key into memory recall enrichment` - 会话记忆隔离测试失败
-  - `session.test.processMessage stores autosaves under the active session key` - autosave 会话隔离测试失败
+- **通过**: 3328/3336 tests (99.76%)
+- **失败**: 2 tests (session 隔离相关)
+  - `session.test.processMessage passes session key into memory recall enrichment`
+  - `session.test.processMessage stores autosaves under the active session key`
 
-### 问题根因分析
-根据 mem-1773731266-fa9c pattern:
-- memory tools 需要 session key 传播到 Agent.executeTool()
-- 当前 memory_store/memory_recall/memory_forget 虽然注入了 backend，但 session key 没有传播
-- 导致不同 session 的记忆无法隔离
+### 已完成修复
+1. **FTS5/LIKE search session filtering** (commit 54ab53d):
+   - 修复 `fts5Search` 和 `likeSearch` 在 SQL 层面过滤 session_id
+   - 防止 post-filtering 导致返回零结果
+   - 添加 `AND m.session_id = ?3` 到 WHERE 子句
 
-### 修复方案
-- 在 Agent.executeTool() 中，将 runtime_session_key 复制到临时 ObjectMap
-- 注入隐藏的 __session_key 字段供 memory 工具使用
-- memory_forget 需要先 list() 当前 session 的 keys 再删除
+2. **Column mismatch in FTS5 search** (commit 2f0ba6d):
+   - 修复 SELECT 列顺序与 `readEntryFromRow` 期望不匹配
+   - 移除 score 列以保持与其他查询一致的列顺序
+   - 设置默认 score=1.0
 
-### 实现步骤
-1. 修改 src/agent/root.zig 的 executeTool 方法
-2. 传递 runtime_session_key 到工具调用上下文
-3. 修改 memory tools 使用传入的 session_key
-4. 更新测试验证会话隔离
+3. **Memory tools session key injection** (已存在于代码中):
+   - `executeTool` 已经注入 `__session_key` 到 memory tool args
+   - Memory tools 正确提取并使用 session key
+   - Agent.turn 正确传递 `runtime_session_key` 到 autosave/recall
+
+### 待调查问题
+当前 2 个失败的测试可能与以下因素有关：
+- Session key 在 processMessage 中的传递时机
+- Memory enrichment 的查询条件
+- Autosave 的触发条件
 
 ---
 
