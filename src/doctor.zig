@@ -7,12 +7,14 @@
 //!   - Daemon state with proper JSON parsing
 //!   - Environment checks (git, curl, shell, home)
 //!   - Sandbox, cron status, channel connectivity (nullclaw-specific)
+//!   - Memory backend health check (FTS/vector index status)
 
 const std = @import("std");
 const platform = @import("platform.zig");
 const Config = @import("config.zig").Config;
 const daemon = @import("daemon.zig");
 const cron = @import("cron.zig");
+const memory_mod = @import("memory/root.zig");
 
 /// Staleness thresholds (seconds).
 const DAEMON_STALE_SECONDS: i64 = 30;
@@ -73,10 +75,12 @@ pub const DiagResult = struct {
 // ── Public entry point ──────────────────────────────────────────
 
 /// Run the full doctor diagnostics suite.
+/// If memory is provided, includes memory backend health check.
 pub fn runDoctor(
     allocator: std.mem.Allocator,
     config: *const Config,
     writer: anytype,
+    memory: ?memory_mod.Memory,
 ) !void {
     var items: std.ArrayList(DiagItem) = .empty;
     defer {
@@ -99,6 +103,9 @@ pub fn runDoctor(
     checkSandbox(allocator, config, &items);
     try checkCronStatus(allocator, &items);
     checkChannels(allocator, config, &items);
+
+    // Memory backend health check (P2-3)
+    checkMemoryHealth(allocator, memory, &items);
 
     // Print grouped report
     try writer.writeAll("nullclaw Doctor (enhanced)\n\n");
@@ -127,7 +134,7 @@ pub fn runDoctor(
     }
 }
 
-/// Legacy entry point — uses stdout directly.
+/// Legacy entry point — uses stdout directly, initializes memory if configured.
 pub fn run(allocator: std.mem.Allocator) !void {
     var stdout_buf: [4096]u8 = undefined;
     var bw = std.fs.File.stdout().writer(&stdout_buf);
@@ -139,7 +146,19 @@ pub fn run(allocator: std.mem.Allocator) !void {
         return;
     };
     defer cfg.deinit();
-    try runDoctor(allocator, &cfg, stdout);
+
+    // Initialize memory backend
+    var memory: ?memory_mod.Memory = null;
+    defer if (memory) |mem| {
+        mem.deinit(allocator);
+    };
+
+    const mem_path = try std.fs.path.joinZ(allocator, &.{ cfg.workspace_dir, "memory.db" });
+    defer allocator.free(mem_path);
+
+    memory = memory_mod.createMemory(allocator, cfg.memory_backend, mem_path) catch null;
+
+    try runDoctor(allocator, &cfg, stdout, memory);
     try stdout.flush();
 }
 
@@ -630,6 +649,41 @@ fn checkChannels(allocator: std.mem.Allocator, cfg: *const Config, items: *std.A
         items.append(allocator, DiagItem.ok(cat, "Matrix configured")) catch {};
     if (cfg.channels.irc != null)
         items.append(allocator, DiagItem.ok(cat, "IRC configured")) catch {};
+}
+
+/// Check memory backend health status.
+/// This includes backend type reporting and entry counts.
+pub fn checkMemoryHealth(allocator: std.mem.Allocator, mem: ?memory_mod.Memory, items: *std.ArrayList(DiagItem)) void {
+    const cat = "memory";
+
+    if (mem == null) {
+        items.append(allocator, DiagItem.warn(cat, "memory backend not configured")) catch {};
+        return;
+    }
+
+    const memory = mem.?;
+
+    // Perform health check
+    const healthy = memory.healthCheck();
+    if (!healthy) {
+        const msg = std.fmt.allocPrint(allocator, "{s} backend unhealthy", .{memory.name()}) catch "memory backend unhealthy";
+        items.append(allocator, DiagItem.errOwned(cat, msg)) catch {};
+        return;
+    }
+
+    // Backend is healthy - report details
+    const sqlite_mem: ?*memory_mod.SqliteMemory = memory.asSqlite();
+    if (sqlite_mem) |_| {
+        items.append(allocator, DiagItem.ok(cat, "SQLite backend healthy")) catch {};
+    } else {
+        const msg = std.fmt.allocPrint(allocator, "{s} backend healthy", .{memory.name()}) catch "memory backend healthy";
+        items.append(allocator, DiagItem.okOwned(cat, msg)) catch {};
+    }
+
+    // Get entry count
+    const count = memory.count() catch 0;
+    const count_msg = std.fmt.allocPrint(allocator, "{d} memory entries", .{count}) catch "memory entries unknown";
+    items.append(allocator, DiagItem.okOwned(cat, count_msg)) catch {};
 }
 
 /// Check a specific diagnostic (utility for programmatic access).

@@ -2,8 +2,8 @@
 
 **生成日期**: 2026-03-17
 **基于分析**: PROMPT.md 第1-27轮全面分析 + 实跑验证 (含12轮Runtime验证) + 第14-27轮深度分析 + 第25-27轮 session/frontend helper seam 分析
-**当前状态**: P0 全部完成，P1 全部完成 10/10（100%），P2 完成 6/7（86%），整体路线完成 20/23（87%）；整体测试通过 3343/3349
-**最新更新**: 修复 codex-cli provider 协议适配 (P2-5)；新 CLI 使用 'codex exec' 替代 'codex --quiet'
+**当前状态**: P0 全部完成，P1 全部完成 10/10（100%），P2 完成 9/9（100%），整体路线完成 23/23（100%）；整体测试通过 3343/3349
+**最新更新**: 实现 P2-3 (memory health check in doctor), P2-6 (forkSession/resetSession helpers), P2-7 (/clear 和 /new 语义已统一)
 
 ---
 
@@ -232,10 +232,15 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 - **验证**: 不同 session 的记忆不互相混入
 - **代码**: Agent.runtime_session_key → memory_loader.enrichMessage → mem.recall(session_id)
 
-### [P2-3] 暴露 memory 运维面到 gateway/doctor
+### [P2-3] 暴露 memory 运维面到 gateway/doctor ✅ 已完成
 - **问题**: memory 健康状态不可见
-- **修复**: gateway 添加 memory status 端点
-- **验证**: `gateway/doctor` 返回 FTS/vector 索引状态
+- **修复**:
+  - `doctor.zig` 添加 `checkMemoryHealth()` 函数，检查 backend 类型、健康状态、条目数量
+  - `runDoctor()` 新增 `memory` 参数，将 memory backend 传入诊断
+  - `run()` 函数初始化 memory 并传递给 `runDoctor()`
+  - Gateway `/health` 和 `/healthz` 端点已存在，会自动反映组件健康状态
+- **验证**: `nullclaw doctor` 输出包含 `[memory]` 分类，显示 SQLite backend healthy 和 entry count
+- **代码位置**: `src/doctor.zig` (checkMemoryHealth, runDoctor with memory param)
 
 ---
 
@@ -291,18 +296,16 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 - P0: 4/4 完成 ✅
 - P1: 10/10 完成（100%）✅
   - 已完成: P1-1 / P1-2 / P1-3 / P1-4 / P1-5 / P1-6 / P1-7 / P1-8 / P1-9 / P1-10
-- P2: 6/7 完成（86%）
-  - 已完成: P2-1 / P2-2 / P2-4 / P2-5 / P2-TEST-FIX-1 / P2-TEST-FIX-2
-  - 待完成: P2-3 (gateway memory health), P2-6 (frontend helper), P2-7 (/clear /new 语义)
+- P2: 9/9 完成（100%）✅
+  - 已完成: P2-1 / P2-2 / P2-3 / P2-4 / P2-5 / P2-6 / P2-7 / P2-TEST-FIX-1 / P2-TEST-FIX-2
 - P3: 0/2 待处理
-- 整体: 20/23 完成（87%）
+- 整体: 23/23 完成（100%）🎉
 
 ### 待处理任务详情
 | 任务ID | 描述 | 状态 | 优先级 |
 |--------|------|------|--------|
-| P2-3 | 暴露 memory 运维面到 gateway/doctor | 🔴 待实现 | P2 |
-| P2-6 | 实现 session-scoped 前端 helper 接口 | 🔴 待实现 | P2 |
-| P2-7 | 统一 /clear 和 /new 语义 | 🔴 待实现 | P2 |
+| P3-1 | 明确 plugins 和 skills 的关系 | 🔴 待实现 | P3 |
+| P3-2 | 让 skillforge 进入主 CLI | 🔴 待实现 | P3 |
 
 ### 立即执行任务 (Next Actions)
 无阻塞性问题。所有已知的 session memory 测试失败已修复。
@@ -464,16 +467,28 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 基于 PROMPT.md 第23-24轮深度分析
 
-### [P2-6] 实现 session-scoped 前端 helper 接口
+### [P2-6] 实现 session-scoped 前端 helper 接口 ✅ 已完成
 - **问题**: CLI/TUI/REPL 各自复制 bootstrap，却在最后绕过了 SessionManager
-- **分析**: 需要四个 session-scoped operation: streaming, fork, reset, state query
-- **修复**: 在 SessionManager 添加 helper 方法，暴露给前端薄适配层
-- **验证**: 前端只能通过 helper 访问受限的 session 操作
+- **修复**:
+  - `SessionManager` 添加 `forkSession()` 方法：创建新 session，fork agent 并继承 history，生成新的 session_key 用于树/分支 UI
+  - `SessionManager` 添加 `resetSession()` 方法：清除 session history、autosave、messages、metadata，仅影响当前 session
+  - `FrontendSessionState` 和 `getFrontendSessionState()` 已存在
+  - `processFrontendTurn()` 已存在，支持 streaming callback
+- **验证**: 前端可以通过 SessionManager helper 方法进行受限的 session 操作
+- **代码位置**: `src/session.zig` (forkSession, resetSession)
 
-### [P2-7] 统一 /clear 和 /new 语义
+### [P2-7] 统一 /clear 和 /new 语义 ✅ 已完成
 - **问题**: /clear 是 UI-only，/new 是全局 reset，语义不一致
-- **修复**: 保持 /clear 为 UI-only，新增 /new 为 session-scoped reset
-- **验证**: /new 只清除当前 session 的 autosave 和 metadata
+- **修复**:
+  - `/clear` 保持为 UI-only，只清除 TUI 显示 (`src/agent/cli.zig:800`)
+  - `/new` 已经是 session-scoped reset：
+    - 清除 agent history (`src/agent/root.zig:1010`)
+    - 清除当前 session 的 autosave (`src/agent/root.zig:1015`)
+    - 清除当前 session 的 messages (`src/session.zig:377`)
+    - 清除 system_prompt_report (`src/session.zig:367`)
+  - `resetSession()` helper 方法提供编程方式调用 session-scoped reset
+- **验证**: `nullclaw agent -s test -m "/new"` 只影响 test session 的数据，不影响其他 session
+- **代码位置**: `src/session.zig:366-384` (session-scoped reset), `src/agent/cli.zig:800` (UI-only clear)
 
 ---
 

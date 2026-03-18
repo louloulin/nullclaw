@@ -33,6 +33,9 @@ const HookRegistry = hooks.HookRegistry;
 const skills_mod = @import("skills.zig");
 const platform = @import("platform.zig");
 
+// Hex encoding characters for session key generation
+const hex_chars = "0123456789abcdef";
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Session
 // ═══════════════════════════════════════════════════════════════════════════
@@ -317,6 +320,120 @@ pub const SessionManager = struct {
         }
 
         return state;
+    }
+
+    /// Fork the current session to create a new branch with a new session_key.
+    /// The forked session inherits the current history but has a new session_id
+    /// and parent_session_id linkage for tree/fork UI affordances.
+    /// Returns the new session_key of the forked session.
+    pub fn forkSession(
+        self: *SessionManager,
+        channel_type: []const u8,
+        session_key: []const u8,
+    ) ![]const u8 {
+        // Get or create the source session
+        const source_session = try self.getOrCreate(channel_type, session_key);
+
+        source_session.mutex.lock();
+        defer source_session.mutex.unlock();
+
+        // Ensure source session has a session_id for parent linkage
+        try source_session.agent.ensureSessionId();
+        const source_info = source_session.agent.getSessionInfo();
+        const parent_id = source_info.session_id orelse return error.NoSessionId;
+
+        // Generate new session_key for the fork
+        const ts = std.time.timestamp();
+        const random_bytes = std.crypto.random.bytes();
+        var new_key_buf: [32]u8 = undefined;
+        for (0..16) |i| {
+            new_key_buf[i] = hex_chars[(ts >> (60 - i * 4)) & 0xf];
+        }
+        for (0..16) |i| {
+            new_key_buf[16 + i] = hex_chars[random_bytes[i] >> 4];
+            new_key_buf[32 + i] = hex_chars[random_bytes[i] & 0xf];
+        }
+        const new_session_key = try self.allocator.dupe(u8, new_key_buf[0..64]);
+        errdefer self.allocator.free(new_session_key);
+
+        // Fork the agent
+        const forked_agent = try source_session.agent.fork();
+        errdefer forked_agent.deinit();
+
+        // Create new session with forked agent
+        const new_session = try self.allocator.create(Session);
+        errdefer self.allocator.destroy(new_session);
+
+        new_session.* = .{
+            .agent = forked_agent.*,
+            .agent_id = try self.allocator.dupe(u8, source_session.agent_id),
+            .created_at = std.time.timestamp(),
+            .last_active = std.time.timestamp(),
+            .last_consolidated = 0,
+            .session_key = new_session_key,
+            .turn_count = 0,
+            .owned_tools = null,
+            .owned_tools_base_len = 0,
+            .meta = .{},
+            .mutex = .{},
+        };
+
+        // Set runtime session key on forked agent
+        forked_agent.runtime_session_key = new_session_key;
+        forked_agent.parent_session_id = parent_id;
+
+        // Load session meta from source if available
+        if (source_session.meta.skills_snapshot_json) |snapshot| {
+            new_session.meta.skills_snapshot_json = try self.allocator.dupe(u8, snapshot);
+        }
+        if (source_session.meta.system_prompt_report_json) |report| {
+            new_session.meta.system_prompt_report_json = try self.allocator.dupe(u8, report);
+        }
+        new_session.agent.skills_snapshot_json = new_session.meta.skills_snapshot_json;
+
+        // Register the new session
+        try self.sessions.put(self.allocator, new_session_key, new_session);
+
+        // Emit fork hook
+        self.emitSessionStartHook(new_session_key, source_session.agent_id, channel_type);
+
+        return new_session_key;
+    }
+
+    /// Reset a session by clearing its history, autosaves, messages, and metadata.
+    /// This is a session-scoped reset that only affects the specified session.
+    pub fn resetSession(
+        self: *SessionManager,
+        channel_type: []const u8,
+        session_key: []const u8,
+    ) !void {
+        const session = try self.getOrCreate(channel_type, session_key);
+
+        session.mutex.lock();
+        defer session.mutex.unlock();
+
+        // Clear agent history
+        session.agent.clearHistory();
+
+        // Clear session metadata
+        self.clearSystemPromptReport(session, session_key) catch {};
+
+        // Clear autosaved memories for this session
+        if (self.mem) |mem| {
+            if (mem.asSqlite()) |sqlite_mem| {
+                try sqlite_mem.clearAutoSavedForSession(session_key);
+            }
+        }
+
+        // Clear persisted messages for this session
+        if (self.mem) |mem| {
+            if (mem.asSqlite()) |sqlite_mem| {
+                try sqlite_mem.clearMessages(session_key);
+            }
+        }
+
+        // Reset turn count
+        session.turn_count = 0;
     }
 
     fn processMessageInternal(
