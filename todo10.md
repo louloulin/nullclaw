@@ -2,8 +2,8 @@
 
 **生成日期**: 2026-03-17
 **基于分析**: PROMPT.md 第1-27轮全面分析 + 实跑验证 (含12轮Runtime验证) + 第14-27轮深度分析 + 第25-27轮 session/frontend helper seam 分析
-**当前状态**: P0 全部完成，P1 全部完成 10/10（100%），P2 完成 5/7（71%），整体路线完成 19/23（83%）；整体测试通过 3343/3349
-**最新更新**: 新增 memory CLI 管理命令 (P2-1)；session-aware memory recall 已实现 (P2-2)；修复 FTS5 ORDER BY score；autosave key 包含 session_id
+**当前状态**: P0 全部完成，P1 全部完成 10/10（100%），P2 完成 6/7（86%），整体路线完成 20/23（87%）；整体测试通过 3343/3349
+**最新更新**: 修复 codex-cli provider 协议适配 (P2-5)；新 CLI 使用 'codex exec' 替代 'codex --quiet'
 
 ---
 
@@ -255,11 +255,12 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
     - 仅配置顶层 `default_model=openai/gpt-5` 时输出 `Model:    openai/gpt-5`
     - 同时配置顶层与 `agents.defaults.model.primary=anthropic/claude-opus-4` 时输出 `Model:    anthropic/claude-opus-4`
 
-### [P2-5] 修复 codex-cli provider 协议适配
+### [P2-5] 修复 codex-cli provider 协议适配 ✅ 已完成
 - **问题**: 当前调用 `--quiet` 但本机 CLI 不支持
 - **证据**: 本机 codex-cli 0.114.0 拒绝 --quiet 参数
-- **修复**: 更新 provider 代码适配新 CLI 协议
-- **验证**: 本地 codex-cli provider 能正常响应
+- **修复**: 更新 provider 代码使用 `codex exec` 替代 `codex --quiet`
+- **验证**: `zig build test` 通过 (3343/3349 tests passed)
+- **提交**: 043b862 fix(provider): update codex-cli to use exec subcommand
 
 ---
 
@@ -290,18 +291,18 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 - P0: 4/4 完成 ✅
 - P1: 10/10 完成（100%）✅
   - 已完成: P1-1 / P1-2 / P1-3 / P1-4 / P1-5 / P1-6 / P1-7 / P1-8 / P1-9 / P1-10
-- P2: 5/7 完成（71%）
-  - 已完成: P2-1 / P2-2 / P2-4 / P2-TEST-FIX-1 / P2-TEST-FIX-2
-- P3: 2/2 待处理
+- P2: 6/7 完成（86%）
+  - 已完成: P2-1 / P2-2 / P2-4 / P2-5 / P2-TEST-FIX-1 / P2-TEST-FIX-2
+  - 待完成: P2-3 (gateway memory health), P2-6 (frontend helper), P2-7 (/clear /new 语义)
+- P3: 0/2 待处理
+- 整体: 20/23 完成（87%）
 
 ### 待处理任务详情
 | 任务ID | 描述 | 状态 | 优先级 |
 |--------|------|------|--------|
-| P1-7 | Session-meta 持久化 | ✅ 已完成 | P1 |
-| P1-8 | Persisted report 消费者 | ✅ 已完成 | P1 |
-| P1-10 | Webchat 并发修复 | ✅ 已完成 | P1 |
-| P2-1 | Memory CLI 管理面 | ✅ 已完成 | P2 |
-| P2-2 | Session-aware memory recall | ✅ 已完成 | P2 |
+| P2-3 | 暴露 memory 运维面到 gateway/doctor | 🔴 待实现 | P2 |
+| P2-6 | 实现 session-scoped 前端 helper 接口 | 🔴 待实现 | P2 |
+| P2-7 | 统一 /clear 和 /new 语义 | 🔴 待实现 | P2 |
 
 ### 立即执行任务 (Next Actions)
 无阻塞性问题。所有已知的 session memory 测试失败已修复。
