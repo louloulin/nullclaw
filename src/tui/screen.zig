@@ -43,11 +43,10 @@ pub const ScreenBuffer = struct {
         self.height = height;
         try self.lines.ensureTotalCapacity(self.allocator, height);
 
-        const empty_line = try self.allocator.alloc(u8, width);
-        @memset(empty_line, ' ');
-
         var i: u32 = 0;
         while (i < height) : (i += 1) {
+            const empty_line = try self.allocator.alloc(u8, width);
+            @memset(empty_line, ' ');
             try self.lines.append(self.allocator, empty_line);
         }
     }
