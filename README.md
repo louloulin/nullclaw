@@ -180,7 +180,7 @@ nullclaw enforces security at **every layer**.
 
 Config: `~/.nullclaw/config.json` (created by `onboard`)
 
-> **OpenClaw compatible:** nullclaw uses the same config structure as [OpenClaw](https://github.com/openclaw/openclaw) (snake_case). Providers live under `models.providers`, the default model under `agents.defaults.model.primary`, and channels use `accounts` wrappers.
+> **OpenClaw compatible:** nullclaw uses the same config structure as [OpenClaw](https://github.com/openclaw/openclaw) (snake_case). Providers live under `models.providers`, the default model lives under `agents.defaults.model.primary`, and `default_model` is also accepted at the top level for compatibility. Channels use `accounts` wrappers.
 
 ```json
 {

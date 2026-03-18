@@ -2,8 +2,8 @@
 
 **生成日期**: 2026-03-17
 **基于分析**: PROMPT.md 第1-27轮全面分析 + 实跑验证 (含12轮Runtime验证) + 第14-27轮深度分析 + 第25-27轮 session/frontend helper seam 分析
-**当前状态**: P0 全部完成，P1 全部完成 10/10（100%），整体测试仍有 2 个已知失败
-**最新更新**: Webchat 并发 accept loop 已改为 accept-thread + detached connection worker；真实 daemon 探针确认一个活跃 WebSocket 不再阻塞并发 HTTP 请求，正常 `chat` 仍返回 assistant 消息，坏 `chat` 包仍返回 `invalid_message`
+**当前状态**: P0 全部完成，P1 全部完成 10/10（100%），P2 完成 1/7（14%），整体路线完成 15/23（65%）；整体测试仍有 2 个已知失败
+**最新更新**: 顶层 `default_model` 已恢复兼容解析；真实 CLI probe 确认仅配置顶层字段时会生效，而 `agents.defaults.model.primary` 仍保持更高优先级覆盖顶层值
 
 ---
 
@@ -233,11 +233,19 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ## 阶段五：配置与边界修复 (P2)
 
-### [P2-4] 修复顶层 default_model 解析
+### [P2-4] 修复顶层 default_model 解析 ✅ 已完成
 - **问题**: 配置的顶层 `default_model` 被忽略
 - **证据**: 实跑验证显示配置了 top-level default_model 但 /status 显示不同模型
-- **修复**: 让 `config_parse.zig` 也解析顶层字段
-- **验证**: 设置后 `/status` 显示正确模型
+- **修复**:
+  - `src/config_parse.zig` 现在接受顶层 `default_model`
+  - `agents.defaults.model.primary` 仍保持更高优先级，避免破坏当前文档化结构
+  - `README.md` 补充兼容说明，明确两种写法都可读
+- **验证**:
+  - `zig test -Mroot=src/config.zig -lc --test-filter "default_model"`
+  - `zig build`
+  - 真实 CLI probe：隔离 `HOME` 后运行 `./zig-out/bin/nullclaw models list`
+    - 仅配置顶层 `default_model=openai/gpt-5` 时输出 `Model:    openai/gpt-5`
+    - 同时配置顶层与 `agents.defaults.model.primary=anthropic/claude-opus-4` 时输出 `Model:    anthropic/claude-opus-4`
 
 ### [P2-5] 修复 codex-cli provider 协议适配
 - **问题**: 当前调用 `--quiet` 但本机 CLI 不支持
@@ -274,7 +282,8 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 - P0: 4/4 完成 ✅
 - P1: 10/10 完成（100%）✅
   - 已完成: P1-1 / P1-2 / P1-3 / P1-4 / P1-5 / P1-6 / P1-7 / P1-8 / P1-9 / P1-10
-- P2: 5/8 待处理
+- P2: 1/7 完成（14%）
+  - 已完成: P2-4
 - P3: 2/2 待处理
 
 ### 待处理任务详情
@@ -370,7 +379,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 ### 已确认失败/待处理
 1. ~~self-echo 问题~~ - ✅ 已修复 (5069f64)
 2. codex-cli provider 因 CLI 协议变动已失配 - P2-5 待修复
-3. 顶层 default_model 配置被忽略 - P2-4 待修复
+3. ~~顶层 default_model 配置被忽略~~ - ✅ 已修复 (P2-4)
 4. ~~Skills 快照未持久化~~ - ✅ 已完成 (P1-4, commit 29a2551)
 5. ~~/new 全局重置问题~~ - ✅ 已修复 (root.zig:1010-1014)
 6. ~~Session Meta 持久化缺失~~ - ✅ 已修复 (P1-7)

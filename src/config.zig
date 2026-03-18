@@ -1020,6 +1020,28 @@ test "parse agents.defaults.model.primary" {
     allocator.free(cfg.default_model.?);
 }
 
+test "parse top-level default_model" {
+    const allocator = std.testing.allocator;
+    const json =
+        \\{"default_model": "openai/gpt-5"}
+    ;
+    var cfg = Config{ .workspace_dir = "/tmp/yc", .config_path = "/tmp/yc/config.json", .allocator = allocator };
+    try cfg.parseJson(json);
+    try std.testing.expectEqualStrings("openai/gpt-5", cfg.default_model.?);
+    allocator.free(cfg.default_model.?);
+}
+
+test "agents.defaults.model.primary overrides top-level default_model" {
+    const allocator = std.testing.allocator;
+    const json =
+        \\{"default_model": "openai/gpt-5", "agents": {"defaults": {"model": {"primary": "anthropic/claude-opus-4"}}}}
+    ;
+    var cfg = Config{ .workspace_dir = "/tmp/yc", .config_path = "/tmp/yc/config.json", .allocator = allocator };
+    try cfg.parseJson(json);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-4", cfg.default_model.?);
+    allocator.free(cfg.default_model.?);
+}
+
 test "parse agents.list with model object" {
     const allocator = std.testing.allocator;
     const json =

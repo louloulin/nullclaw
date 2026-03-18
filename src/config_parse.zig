@@ -25,12 +25,15 @@ pub fn parseJson(self: *Config, content: []const u8) !void {
     defer parsed.deinit();
 
     const root = parsed.value.object;
+    var parsed_default_model: ?[]const u8 = null;
 
     // Top-level fields
     if (root.get("default_provider")) |v| {
         if (v == .string) self.default_provider = try self.allocator.dupe(u8, v.string);
     }
-    // default_model parsed below from agents.defaults.model.primary
+    if (root.get("default_model")) |v| {
+        if (v == .string) parsed_default_model = v.string;
+    }
     if (root.get("default_temperature")) |v| {
         if (v == .float) self.default_temperature = v.float;
         if (v == .integer) self.default_temperature = @floatFromInt(v.integer);
@@ -79,14 +82,14 @@ pub fn parseJson(self: *Config, content: []const u8) !void {
     // Agents section: agents.defaults.model.primary + agents.defaults.heartbeat + agents.list[]
     if (root.get("agents")) |agents_val| {
         if (agents_val == .object) {
-            // agents.defaults.model.primary → self.default_model
+            // agents.defaults.model.primary overrides top-level default_model
             // agents.defaults.heartbeat → self.heartbeat
             if (agents_val.object.get("defaults")) |defaults| {
                 if (defaults == .object) {
                     if (defaults.object.get("model")) |mdl| {
                         if (mdl == .object) {
                             if (mdl.object.get("primary")) |v| {
-                                if (v == .string) self.default_model = try self.allocator.dupe(u8, v.string);
+                                if (v == .string) parsed_default_model = v.string;
                             }
                         }
                     }
@@ -172,6 +175,10 @@ pub fn parseJson(self: *Config, content: []const u8) !void {
                 }
             }
         }
+    }
+
+    if (parsed_default_model) |model| {
+        self.default_model = try self.allocator.dupe(u8, model);
     }
 
     // MCP servers (object-of-objects format, compatible with Claude Desktop / Cursor)
