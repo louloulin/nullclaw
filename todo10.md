@@ -2,8 +2,8 @@
 
 **生成日期**: 2026-03-17
 **基于分析**: PROMPT.md 第1-27轮全面分析 + 实跑验证 (含12轮Runtime验证) + 第14-27轮深度分析 + 第25-27轮 session/frontend helper seam 分析
-**当前状态**: P0 全部完成，P1 已完成 7/10（70%），剩余 P1-7 / P1-8 / P1-10，测试仍有 2 个失败
-**最新更新**: Webchat SessionManager 接线完成，并补齐 RFC6455 握手响应格式后通过真实 WebSocket 探针验证 chat → agent/provider → reply 主链路
+**当前状态**: P0 全部完成，P1 已完成 8/10（80%），剩余 P1-8 / P1-10，测试仍有 2 个失败
+**最新更新**: session_meta 轻量持久化已接入 SQLite `sessions` 表；真实 CLI 重启探针确认 `system_prompt_report` 首次写入、同 session 重入复用、`/new` 清空、下一次 turn 重建均成立
 
 ---
 
@@ -59,7 +59,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 2. **Session 隔离** ✅ 已修复: `-s` 参数是显示标签，`session_id` 实际为 null，导致跨 session 污染 - 已通过 session runtime 统一解决
 3. **Gateway memory 泄露** ⏳ 待验证: 同一 bearer token 的请求能通过 memory recall 获取其他 token 的内容
 4. **Skills 快照缺失** ⏳ 待处理: skills 每次 Agent 创建时重新扫描磁盘，不是 session state
-5. **Session Meta 持久化** ⏳ 待处理: prompt/artifact 快照未持久化，diagnostics 无消费出口
+5. **Session Meta 持久化** ✅ 已修复: prompt provenance 已持久化到 `sessions.system_prompt_report`，剩余 diagnostics 消费面归入 P1-8
 6. **/new 全局重置** ⏳ 待修复: 当前是全局 autosave 清除，非 session-scoped
 
 ---
@@ -146,11 +146,21 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 - **代码位置**: src/main.zig:414, src/main.zig:451
 - **验证**: `nullclaw skills` 的 help 显示正确的文案
 
-### [P1-7] 实现轻量 session_meta 持久化
+### [P1-7] 实现轻量 session_meta 持久化 ✅ 已完成
 - **问题**: prompt/artifact 快照未持久化，diagnostics 无消费出口
-- **实现**: 复用 SQLite sessions 表，添加 system_prompt_report_json 字段
-- **schema**: id=session_key + provider/model + skills_snapshot_json + system_prompt_report_json
-- **验证**: 新 session 后重启，skills snapshot 和 prompt report 能恢复
+- **实现**:
+  - 复用 SQLite `sessions` 表，新增 `system_prompt_report` 列，保留 `provider/model/skills_snapshot` 作为同一 session_meta contract
+  - `src/session.zig` 引入最小 `SessionMeta`，统一承载 `skills_snapshot_json` 与 `system_prompt_report_json`
+  - `SessionManager` 在首次正常 turn 后基于已注入的 system prompt 构建最小 JSON report，并写回 SQLite
+  - `SessionManager.getOrCreate()` 在 fresh process / new manager 路径先加载已有 session_meta，再决定是否重建 skills snapshot
+  - `/new` 时清空当前 session 的 persisted report，避免下一次 turn 继续复用过期 prompt provenance
+- **schema**: `id=session_key + provider/model + skills_snapshot + system_prompt_report`
+- **验证**:
+  - `zig test -Mroot=src/session.zig /opt/homebrew/opt/sqlite/lib/libsqlite3.a -ODebug -I /opt/homebrew/opt/sqlite/include -lc --test-filter "system prompt report"`
+  - `zig test -Mroot=src/session.zig /opt/homebrew/opt/sqlite/lib/libsqlite3.a -ODebug -I /opt/homebrew/opt/sqlite/include -lc --test-filter "reloads persisted session meta after manager restart"`
+  - `zig test -Mroot=src/root.zig /opt/homebrew/opt/sqlite/lib/libsqlite3.a -ODebug -I /opt/homebrew/opt/sqlite/include -lc --test-filter "saveSystemPromptReport round-trips provider model and clears"`
+  - `zig build`
+  - 真实 CLI probe：第一次 `agent -s prompt-meta-e2e -m ...` 后 `sessions.system_prompt_report` 非空；第二次同 session 重入 report 完全不变；`/new` 后列为 `NULL`；下一次正常 turn 重新生成新 report
 
 ### [P1-8] 实现 persisted report 消费者
 - **问题**: openclaw 有真实消费链，nullclaw 没有 session-scoped diagnostics surface
@@ -240,31 +250,31 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ### 任务完成度汇总
 - P0: 4/4 完成 ✅
-- P1: 7/10 完成（70%）✅
-  - 已完成: P1-1 / P1-2 / P1-3 / P1-4 / P1-5 / P1-6 / P1-9
-  - 待处理: P1-7 / P1-8 / P1-10
+- P1: 8/10 完成（80%）✅
+  - 已完成: P1-1 / P1-2 / P1-3 / P1-4 / P1-5 / P1-6 / P1-7 / P1-9
+  - 待处理: P1-8 / P1-10
 - P2: 5/8 待处理
 - P3: 2/2 待处理
 
 ### 待处理任务详情
 | 任务ID | 描述 | 状态 | 优先级 |
 |--------|------|------|--------|
-| P1-7 | Session-meta 持久化 | ⏳ 待实现 | P1 |
+| P1-7 | Session-meta 持久化 | ✅ 已完成 | P1 |
 | P1-8 | Persisted report 消费者 | ⏳ 待实现 | P1 |
 | P1-10 | Webchat 并发修复 | ⏳ 待实现 | P1 |
 
 ### 立即执行任务 (Next Actions)
 基于最新分析，需要优先处理以下任务：
 
-1. **[P1-5]** Skills eligibility 视图 ✅ 已完成 (代码已存在于 skills.zig 和 prompt.zig)
+1. **[P1-8]** 实现 persisted report 消费者
+   - 位置: `src/session.zig` + `src/agent/cli.zig` / `src/main.zig`
+   - 目标: 给已持久化的 `system_prompt_report` 增加最小 session-scoped diagnostics surface，优先考虑 `/context` 风格读取入口
 
-2. **[P1-6]** 统一 skills CLI 文案与实现 ✅ 已完成 (更新 help 文本为本地 path)
-
-3. **[P1-10]** 修复 Webchat 并发问题
+2. **[P1-10]** 修复 Webchat 并发问题
    - 位置: src/channels/webchat.zig + src/websocket_server.zig
    - 验证: 标准 WebSocket 客户端握手成功，且并发 HTTP 请求不再被单连接拖死
 
-4. **[TEST-FIX]** 调查 2 个 session memory 测试失败
+3. **[TEST-FIX]** 调查 2 个 session memory 测试失败
    - `session.test.processMessage passes session key into memory recall enrichment`
    - `session.test.processMessage stores autosaves under the active session key`
    - 注: SQL 层面 session 过滤已修复，可能需要进一步调查测试 setup
@@ -350,7 +360,7 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 3. 顶层 default_model 配置被忽略 - P2-4 待修复
 4. ~~Skills 快照未持久化~~ - ✅ 已完成 (P1-4, commit 29a2551)
 5. ~~/new 全局重置问题~~ - ✅ 已修复 (root.zig:1010-1014)
-6. Session Meta 持久化缺失 - P1-7 待处理
+6. ~~Session Meta 持久化缺失~~ - ✅ 已修复 (P1-7)
 7. ~~Webchat 未接入 SessionManager~~ - ✅ 已修复 (P1-9)
 8. TUI /fork double-free - 🔴 待修复 (mem-1773720458-a8ea)
 9. Session-scoped memory 测试 - 🔴 待修复 (2个测试失败)
@@ -362,12 +372,17 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 基于 PROMPT.md 第16-22轮深度分析
 
-### [P1-7] 实现轻量 session_meta 持久化
+### [P1-7] 实现轻量 session_meta 持久化 ✅ 已完成
 - **问题**: prompt/artifact 快照未持久化，diagnostics 无消费出口
 - **分析**: openclaw 的 session store 已经是 runtime metadata 主账本，nullclaw 缺的是 session_meta contract
-- **修复**: 复用现有 SQLite sessions 表，添加 session_meta 扩展字段
-- **最小 schema**: id=session_key + provider/model + skills_snapshot_json + system_prompt_report_json
-- **验证**: 新 session 后重启，skills snapshot 和 prompt report 能恢复
+- **修复**:
+  - 复用现有 SQLite `sessions` 表，新增 `system_prompt_report` 列并复用既有 `provider/model/skills_snapshot`
+  - `SessionManager` 增加 `SessionMeta` 读写路径，首次 turn 后持久化最小 prompt report，重启恢复时优先加载 persisted meta
+  - `/new` 清空当前 session 的 persisted report，保证 reset 后下一次 turn 重新建 report
+- **最小 schema**: `id=session_key + provider/model + skills_snapshot + system_prompt_report`
+- **验证**:
+  - focused session/sqlite tests 全部通过
+  - 真实 CLI probe 验证 report 跨进程复用且 `/new` 后重建
 
 ### [P1-8] 实现 persisted report 消费者
 - **问题**: openclaw 有真实消费链，nullclaw 没有 session-scoped diagnostics surface

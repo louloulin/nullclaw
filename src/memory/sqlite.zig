@@ -40,6 +40,7 @@ pub const SqliteMemory = struct {
         try self_.migrate();
         try self_.migrateSessionId();
         try self_.migrateSkillsSnapshot();
+        try self_.migrateSystemPromptReport();
         return self_;
     }
 
@@ -191,6 +192,23 @@ pub const SqliteMemory = struct {
         }
     }
 
+    /// Migration: add system_prompt_report column to sessions table.
+    /// Safe to run repeatedly — ALTER TABLE fails gracefully if column already exists.
+    pub fn migrateSystemPromptReport(self: *Self) !void {
+        var err_msg: [*c]u8 = null;
+        const rc = c.sqlite3_exec(
+            self.db,
+            "ALTER TABLE sessions ADD COLUMN system_prompt_report TEXT;",
+            null,
+            null,
+            &err_msg,
+        );
+        if (rc != c.SQLITE_OK) {
+            // "duplicate column name" is expected on databases that already have the column
+            if (err_msg) |msg| c.sqlite3_free(msg);
+        }
+    }
+
     /// Save skills snapshot for a session.
     pub fn saveSkillsSnapshot(self: *Self, session_id: []const u8, snapshot_json: []const u8) !void {
         const sql = "INSERT INTO sessions (id, skills_snapshot, created_at, updated_at) " ++
@@ -208,7 +226,55 @@ pub const SqliteMemory = struct {
 
     /// Load skills snapshot for a session. Returns null if not found.
     pub fn loadSkillsSnapshot(self: *Self, allocator: std.mem.Allocator, session_id: []const u8) !?[]const u8 {
-        const sql = "SELECT skills_snapshot FROM sessions WHERE id = ?";
+        return try self.loadSessionTextColumn(allocator, session_id, "skills_snapshot");
+    }
+
+    /// Save system prompt provenance for a session.
+    pub fn saveSystemPromptReport(
+        self: *Self,
+        session_id: []const u8,
+        provider: []const u8,
+        model: []const u8,
+        report_json: []const u8,
+    ) !void {
+        const sql = "INSERT INTO sessions (id, provider, model, system_prompt_report, created_at, updated_at) " ++
+            "VALUES (?1, ?2, ?3, ?4, datetime('now'), datetime('now')) " ++
+            "ON CONFLICT(id) DO UPDATE SET " ++
+            "provider = excluded.provider, " ++
+            "model = excluded.model, " ++
+            "system_prompt_report = excluded.system_prompt_report, " ++
+            "updated_at = datetime('now')";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 2, provider.ptr, @intCast(provider.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 3, model.ptr, @intCast(model.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 4, report_json.ptr, @intCast(report_json.len), SQLITE_STATIC);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    /// Load system prompt provenance for a session. Returns null if not found.
+    pub fn loadSystemPromptReport(self: *Self, allocator: std.mem.Allocator, session_id: []const u8) !?[]const u8 {
+        return try self.loadSessionTextColumn(allocator, session_id, "system_prompt_report");
+    }
+
+    /// Clear any persisted system prompt provenance for a session.
+    pub fn clearSystemPromptReport(self: *Self, session_id: []const u8) !void {
+        const sql = "UPDATE sessions SET system_prompt_report = NULL, updated_at = datetime('now') WHERE id = ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    fn loadSessionTextColumn(self: *Self, allocator: std.mem.Allocator, session_id: []const u8, comptime column_name: []const u8) !?[]const u8 {
+        const sql = "SELECT " ++ column_name ++ " FROM sessions WHERE id = ?";
         var stmt: ?*c.sqlite3_stmt = null;
         const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
@@ -568,18 +634,18 @@ pub const SqliteMemory = struct {
         // Build SQL with optional session_id filter
         const sql = if (session_id != null)
             "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id " ++
-            "FROM memories_fts f " ++
-            "JOIN memories m ON m.rowid = f.rowid " ++
-            "WHERE memories_fts MATCH ?1 AND m.session_id = ?3 " ++
-            "ORDER BY score " ++
-            "LIMIT ?2"
+                "FROM memories_fts f " ++
+                "JOIN memories m ON m.rowid = f.rowid " ++
+                "WHERE memories_fts MATCH ?1 AND m.session_id = ?3 " ++
+                "ORDER BY score " ++
+                "LIMIT ?2"
         else
             "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id " ++
-            "FROM memories_fts f " ++
-            "JOIN memories m ON m.rowid = f.rowid " ++
-            "WHERE memories_fts MATCH ?1 " ++
-            "ORDER BY score " ++
-            "LIMIT ?2";
+                "FROM memories_fts f " ++
+                "JOIN memories m ON m.rowid = f.rowid " ++
+                "WHERE memories_fts MATCH ?1 " ++
+                "ORDER BY score " ++
+                "LIMIT ?2";
 
         var stmt: ?*c.sqlite3_stmt = null;
         var rc = c.sqlite3_prepare_v2(self_.db, sql, -1, &stmt, null);
@@ -1293,6 +1359,35 @@ test "sqlite saveMessage stores messages" {
     rc = c.sqlite3_step(stmt);
     try std.testing.expectEqual(c.SQLITE_ROW, rc);
     try std.testing.expectEqual(@as(i64, 3), c.sqlite3_column_int64(stmt, 0));
+}
+
+test "sqlite saveSystemPromptReport round-trips provider model and clears" {
+    var mem = try SqliteMemory.init(std.testing.allocator, ":memory:");
+    defer mem.deinit();
+
+    try mem.saveSystemPromptReport("session-1", "mock", "mock_model", "{\"prompt_chars\":123}");
+
+    const loaded = try mem.loadSystemPromptReport(std.testing.allocator, "session-1");
+    defer if (loaded) |json| std.testing.allocator.free(json);
+    try std.testing.expect(loaded != null);
+    try std.testing.expectEqualStrings("{\"prompt_chars\":123}", loaded.?);
+
+    const sql = "SELECT provider, model FROM sessions WHERE id = ?1";
+    var stmt: ?*c.sqlite3_stmt = null;
+    var rc = c.sqlite3_prepare_v2(mem.db, sql, -1, &stmt, null);
+    try std.testing.expectEqual(c.SQLITE_OK, rc);
+    defer _ = c.sqlite3_finalize(stmt);
+
+    _ = c.sqlite3_bind_text(stmt, 1, "session-1".ptr, @intCast("session-1".len), SQLITE_STATIC);
+    rc = c.sqlite3_step(stmt);
+    try std.testing.expectEqual(c.SQLITE_ROW, rc);
+    try std.testing.expectEqualStrings("mock", std.mem.span(c.sqlite3_column_text(stmt, 0)));
+    try std.testing.expectEqualStrings("mock_model", std.mem.span(c.sqlite3_column_text(stmt, 1)));
+
+    try mem.clearSystemPromptReport("session-1");
+    const cleared = try mem.loadSystemPromptReport(std.testing.allocator, "session-1");
+    defer if (cleared) |json| std.testing.allocator.free(json);
+    try std.testing.expect(cleared == null);
 }
 
 test "sqlite store and forget multiple keys" {

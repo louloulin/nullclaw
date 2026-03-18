@@ -47,7 +47,7 @@ pub const Session = struct {
     turn_count: u64,
     owned_tools: ?[]const Tool = null,
     owned_tools_base_len: usize = 0,
-    skills_snapshot_json: ?[]const u8 = null, // cached skills snapshot
+    meta: SessionMeta = .{},
     mutex: std.Thread.Mutex,
 
     pub fn deinit(self: *Session, allocator: Allocator) void {
@@ -55,11 +55,23 @@ pub const Session = struct {
         if (self.owned_tools) |tools| {
             freeOwnedSessionTools(allocator, tools, self.owned_tools_base_len);
         }
+        self.meta.deinit(allocator);
+        allocator.free(self.agent_id);
+        allocator.free(self.session_key);
+    }
+};
+
+pub const SessionMeta = struct {
+    skills_snapshot_json: ?[]const u8 = null,
+    system_prompt_report_json: ?[]const u8 = null,
+
+    pub fn deinit(self: *SessionMeta, allocator: Allocator) void {
         if (self.skills_snapshot_json) |snapshot| {
             allocator.free(snapshot);
         }
-        allocator.free(self.agent_id);
-        allocator.free(self.session_key);
+        if (self.system_prompt_report_json) |report| {
+            allocator.free(report);
+        }
     }
 };
 
@@ -136,9 +148,8 @@ pub const SessionManager = struct {
         if (self.sessions.get(session_key)) |session| {
             session.last_active = std.time.timestamp();
             session.agent.hook_registry = self.hook_registry;
-            // Load skills snapshot if not already loaded
-            if (session.skills_snapshot_json == null) {
-                self.loadSkillsSnapshot(session, session_key) catch {};
+            if (session.meta.skills_snapshot_json == null or session.meta.system_prompt_report_json == null) {
+                self.loadSessionMeta(session, session_key) catch {};
             }
             return session;
         }
@@ -171,7 +182,7 @@ pub const SessionManager = struct {
         agent.policy = self.policy;
         agent.hook_registry = self.hook_registry;
         agent.runtime_session_key = owned_key;
-        agent.skills_snapshot_json = session.skills_snapshot_json;
+        agent.skills_snapshot_json = null;
 
         session.* = .{
             .agent = agent,
@@ -183,15 +194,18 @@ pub const SessionManager = struct {
             .turn_count = 0,
             .owned_tools = if (agent_toolset.owned) agent_toolset.tools else null,
             .owned_tools_base_len = if (agent_toolset.owned) self.tools.len else 0,
-            .skills_snapshot_json = null,
+            .meta = .{},
             .mutex = .{},
         };
         owned_key_active = false;
         owned_agent_id_active = false;
         errdefer session.deinit(self.allocator);
 
-        // Build and persist skills snapshot for new session
-        try self.persistSkillsSnapshot(session, owned_key);
+        try self.loadSessionMeta(session, owned_key);
+        if (session.meta.skills_snapshot_json == null) {
+            try self.persistSkillsSnapshot(session, owned_key);
+        }
+        session.agent.skills_snapshot_json = session.meta.skills_snapshot_json;
 
         // Restore persisted conversation history from SQLite
         if (self.mem) |mem| {
@@ -295,7 +309,9 @@ pub const SessionManager = struct {
         }
 
         session.agent.runtime_session_key = session.session_key;
-        session.agent.skills_snapshot_json = session.skills_snapshot_json;
+        session.agent.skills_snapshot_json = session.meta.skills_snapshot_json;
+
+        const trimmed = std.mem.trim(u8, content, " \t\r\n");
 
         self.emitMessageReceivedHook(channel_type, session_key, content);
         const response = try session.agent.turn(content);
@@ -307,10 +323,15 @@ pub const SessionManager = struct {
             session.last_consolidated = @intCast(@max(0, std.time.timestamp()));
         }
 
+        if (std.mem.eql(u8, trimmed, "/new")) {
+            self.clearSystemPromptReport(session, session_key) catch {};
+        } else if (!std.mem.startsWith(u8, trimmed, "/") and session.meta.system_prompt_report_json == null) {
+            self.persistSystemPromptReport(session, session_key) catch {};
+        }
+
         // Persist messages to SQLite
         if (self.mem) |mem| {
             if (mem.asSqlite()) |sqlite_mem| {
-                const trimmed = std.mem.trim(u8, content, " \t\r\n");
                 if (std.mem.eql(u8, trimmed, "/new")) {
                     // Clear persisted messages on session reset
                     sqlite_mem.clearMessages(session_key) catch {};
@@ -419,7 +440,7 @@ pub const SessionManager = struct {
         defer snapshot.deinit(self.allocator);
 
         // Store in session
-        session.skills_snapshot_json = try self.allocator.dupe(u8, snapshot.skills_json);
+        session.meta.skills_snapshot_json = try self.allocator.dupe(u8, snapshot.skills_json);
 
         // Persist to SQLite
         if (mem.asSqlite()) |sqlite_mem| {
@@ -427,17 +448,93 @@ pub const SessionManager = struct {
         }
     }
 
+    fn loadSessionMeta(self: *SessionManager, session: *Session, session_key: []const u8) !void {
+        try self.loadSkillsSnapshot(session, session_key);
+        try self.loadSystemPromptReport(session, session_key);
+    }
+
     /// Load skills snapshot from SQLite for an existing session.
     fn loadSkillsSnapshot(self: *SessionManager, session: *Session, session_key: []const u8) !void {
         // Only load if we have memory backend
         if (self.mem == null) return;
+        if (session.meta.skills_snapshot_json != null) return;
 
         const mem = self.mem.?;
 
         if (mem.asSqlite()) |sqlite_mem| {
             const snapshot_json = sqlite_mem.loadSkillsSnapshot(self.allocator, session_key) catch null;
             if (snapshot_json) |json| {
-                session.skills_snapshot_json = json;
+                session.meta.skills_snapshot_json = json;
+            }
+        }
+    }
+
+    fn loadSystemPromptReport(self: *SessionManager, session: *Session, session_key: []const u8) !void {
+        if (self.mem == null) return;
+        if (session.meta.system_prompt_report_json != null) return;
+
+        const mem = self.mem.?;
+        if (mem.asSqlite()) |sqlite_mem| {
+            const report_json = sqlite_mem.loadSystemPromptReport(self.allocator, session_key) catch null;
+            if (report_json) |json| {
+                session.meta.system_prompt_report_json = json;
+            }
+        }
+    }
+
+    fn buildSystemPromptReport(self: *SessionManager, session: *Session) ![]const u8 {
+        const prompt_chars = if (session.agent.history.items.len > 0 and session.agent.history.items[0].role == .system)
+            session.agent.history.items[0].content.len
+        else
+            0;
+        const skills_snapshot_chars = if (session.meta.skills_snapshot_json) |snapshot|
+            snapshot.len
+        else
+            0;
+
+        const report = .{
+            .provider = session.agent.provider.getName(),
+            .model = session.agent.model_name,
+            .workspace_dir = self.config.workspace_dir,
+            .tool_count = session.agent.tools.len,
+            .system_prompt_chars = prompt_chars,
+            .skills_snapshot_present = session.meta.skills_snapshot_json != null,
+            .skills_snapshot_chars = skills_snapshot_chars,
+            .built_at = std.time.timestamp(),
+        };
+        return try std.json.Stringify.valueAlloc(self.allocator, report, .{});
+    }
+
+    fn persistSystemPromptReport(self: *SessionManager, session: *Session, session_key: []const u8) !void {
+        if (!session.agent.has_system_prompt) return;
+        if (session.agent.history.items.len == 0 or session.agent.history.items[0].role != .system) return;
+
+        const report_json = try self.buildSystemPromptReport(session);
+        defer self.allocator.free(report_json);
+
+        session.meta.system_prompt_report_json = try self.allocator.dupe(u8, report_json);
+
+        if (self.mem) |mem| {
+            if (mem.asSqlite()) |sqlite_mem| {
+                sqlite_mem.saveSystemPromptReport(
+                    session_key,
+                    session.agent.provider.getName(),
+                    session.agent.model_name,
+                    report_json,
+                ) catch {};
+            }
+        }
+    }
+
+    fn clearSystemPromptReport(self: *SessionManager, session: *Session, session_key: []const u8) !void {
+        if (session.meta.system_prompt_report_json) |report| {
+            self.allocator.free(report);
+            session.meta.system_prompt_report_json = null;
+        }
+
+        if (self.mem) |mem| {
+            if (mem.asSqlite()) |sqlite_mem| {
+                sqlite_mem.clearSystemPromptReport(session_key) catch {};
             }
         }
     }
@@ -750,6 +847,22 @@ fn testSessionManagerWithSqliteMemory(allocator: Allocator, mock: *MockProvider,
     const sqlite_mem = try allocator.create(memory_mod.SqliteMemory);
     errdefer allocator.destroy(sqlite_mem);
     sqlite_mem.* = try memory_mod.SqliteMemory.init(allocator, ":memory:");
+
+    ctx.sm.mem = sqlite_mem.memory();
+    ctx.sqlite_mem = sqlite_mem;
+    return ctx;
+}
+
+fn testSessionManagerWithSqlitePath(allocator: Allocator, mock: *MockProvider, cfg: *const Config, db_path: []const u8) !TestContext {
+    var ctx = try testSessionManager(allocator, mock, cfg);
+    errdefer ctx.deinit(allocator);
+
+    const sqlite_mem = try allocator.create(memory_mod.SqliteMemory);
+    errdefer allocator.destroy(sqlite_mem);
+
+    const db_path_z = try allocator.dupeZ(u8, db_path);
+    defer allocator.free(db_path_z);
+    sqlite_mem.* = try memory_mod.SqliteMemory.init(allocator, db_path_z);
 
     ctx.sm.mem = sqlite_mem.memory();
     ctx.sqlite_mem = sqlite_mem;
@@ -1149,6 +1262,86 @@ test "processMessage /new clears autosaves only for the active session" {
 
     try testing.expectEqual(@as(usize, 0), reset_a_messages.len);
     try testing.expect(reset_b_messages.len > 0);
+}
+
+test "processMessage persists system prompt report into session meta and sqlite" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManagerWithSqliteMemory(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    const resp = try ctx.sm.processMessage("telegram", "prompt:report", "hello report");
+    defer testing.allocator.free(resp);
+
+    const session = try ctx.sm.getOrCreate("telegram", "prompt:report");
+    try testing.expect(session.meta.system_prompt_report_json != null);
+    try testing.expect(std.mem.indexOf(u8, session.meta.system_prompt_report_json.?, "\"provider\":\"mock\"") != null);
+    try testing.expect(std.mem.indexOf(u8, session.meta.system_prompt_report_json.?, "\"model\":\"mock_model\"") != null);
+
+    const persisted = try ctx.sqlite_mem.?.loadSystemPromptReport(testing.allocator, "prompt:report");
+    defer if (persisted) |json| testing.allocator.free(json);
+
+    try testing.expect(persisted != null);
+    try testing.expect(std.mem.indexOf(u8, persisted.?, "\"workspace_dir\":\"/tmp/yc_test\"") != null);
+}
+
+test "processMessage /new clears persisted system prompt report" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var ctx = try testSessionManagerWithSqliteMemory(testing.allocator, &mock, &cfg);
+    defer ctx.deinit(testing.allocator);
+
+    {
+        const resp = try ctx.sm.processMessage("telegram", "prompt:reset", "hello report");
+        defer testing.allocator.free(resp);
+    }
+
+    const session = try ctx.sm.getOrCreate("telegram", "prompt:reset");
+    try testing.expect(session.meta.system_prompt_report_json != null);
+
+    {
+        const resp = try ctx.sm.processMessage("telegram", "prompt:reset", "/new");
+        defer testing.allocator.free(resp);
+        try testing.expectEqualStrings("Session cleared.", resp);
+    }
+
+    try testing.expect(session.meta.system_prompt_report_json == null);
+    const cleared = try ctx.sqlite_mem.?.loadSystemPromptReport(testing.allocator, "prompt:reset");
+    defer if (cleared) |json| testing.allocator.free(json);
+    try testing.expect(cleared == null);
+}
+
+test "getOrCreate reloads persisted session meta after manager restart" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const workspace_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(workspace_dir);
+    const db_path = try std.fs.path.join(testing.allocator, &.{ workspace_dir, "session-meta.db" });
+    defer testing.allocator.free(db_path);
+
+    var cfg = testConfig();
+    cfg.workspace_dir = workspace_dir;
+
+    {
+        var mock = MockProvider{ .response = "ok" };
+        var ctx = try testSessionManagerWithSqlitePath(testing.allocator, &mock, &cfg, db_path);
+        defer ctx.deinit(testing.allocator);
+
+        const resp = try ctx.sm.processMessage("telegram", "resume:meta", "first turn");
+        defer testing.allocator.free(resp);
+    }
+
+    {
+        var mock = MockProvider{ .response = "ok" };
+        var ctx = try testSessionManagerWithSqlitePath(testing.allocator, &mock, &cfg, db_path);
+        defer ctx.deinit(testing.allocator);
+
+        const session = try ctx.sm.getOrCreate("telegram", "resume:meta");
+        try testing.expect(session.meta.skills_snapshot_json != null);
+        try testing.expect(session.meta.system_prompt_report_json != null);
+        try testing.expect(std.mem.indexOf(u8, session.meta.system_prompt_report_json.?, "\"provider\":\"mock\"") != null);
+    }
 }
 
 test "processFrontendTurn restores prior stream callback after success" {
