@@ -567,14 +567,14 @@ pub const SqliteMemory = struct {
 
         // Build SQL with optional session_id filter
         const sql = if (session_id != null)
-            "SELECT m.id, m.key, m.content, m.category, m.created_at, bm25(memories_fts) as score, m.session_id " ++
+            "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id " ++
             "FROM memories_fts f " ++
             "JOIN memories m ON m.rowid = f.rowid " ++
             "WHERE memories_fts MATCH ?1 AND m.session_id = ?3 " ++
             "ORDER BY score " ++
             "LIMIT ?2"
         else
-            "SELECT m.id, m.key, m.content, m.category, m.created_at, bm25(memories_fts) as score, m.session_id " ++
+            "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id " ++
             "FROM memories_fts f " ++
             "JOIN memories m ON m.rowid = f.rowid " ++
             "WHERE memories_fts MATCH ?1 " ++
@@ -604,9 +604,8 @@ pub const SqliteMemory = struct {
         while (true) {
             rc = c.sqlite3_step(stmt);
             if (rc == c.SQLITE_ROW) {
-                const score_raw = c.sqlite3_column_double(stmt.?, 5);
                 var entry = try readEntryFromRow(stmt.?, allocator);
-                entry.score = -score_raw; // BM25 returns negative (lower = better)
+                entry.score = 1.0; // Default score for FTS5 results
                 try entries.append(allocator, entry);
             } else break;
         }
