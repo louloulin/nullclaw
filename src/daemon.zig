@@ -322,6 +322,7 @@ fn channelSupervisorThread(
     // ── WebChat supervision ──
     var webchat_channel: ?*webchat.WebChatChannel = null;
     var webchat_supervised: ?dispatch.SupervisedChannel = null;
+    var webchat_thread: ?std.Thread = null;
 
     if (config.channels.webchat) |wc_config| {
         const channel_config = webchat.WebChatConfig{
@@ -362,8 +363,9 @@ fn channelSupervisorThread(
             health.markComponentOk("webchat");
 
             // Spawn thread to accept and handle WebSocket connections
-            _ = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, runWebchatLoop, .{wc}) catch |err| {
+            webchat_thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, runWebchatLoop, .{wc}) catch |err| blk: {
                 log.err("Failed to spawn WebChat thread: {}", .{err});
+                break :blk null;
             };
         }
     }
@@ -435,6 +437,13 @@ fn channelSupervisorThread(
             gc.channel().stop();
             gc.deinit();
             allocator.destroy(gc);
+        }
+
+        if (webchat_channel) |wc| {
+            wc.channel().stop();
+            if (webchat_thread) |t| t.join();
+            wc.deinit();
+            allocator.destroy(wc);
         }
     }
 
@@ -586,9 +595,9 @@ fn channelSupervisorThread(
 /// WebChat accept loop - runs in separate thread to accept and handle connections.
 fn runWebchatLoop(webchat_ch: *webchat.WebChatChannel) void {
     log.info("WebChat accept loop starting", .{});
-    while (webchat_ch.running) {
+    while (webchat_ch.running.load(.acquire)) {
         webchat_ch.acceptAndHandle() catch |err| {
-            if (webchat_ch.running) {
+            if (webchat_ch.running.load(.acquire)) {
                 log.warn("WebChat accept error: {}", .{err});
             }
         };

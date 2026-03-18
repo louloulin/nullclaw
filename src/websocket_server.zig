@@ -486,9 +486,8 @@ pub const WsConn = struct {
 
     /// Close the connection.
     pub fn close(self: *WsConn) void {
-        if (!self.closed) {
-            self.writeCloseFrame(.normal) catch {};
-        }
+        if (self.closed) return;
+        self.writeCloseFrame(.normal) catch {};
         self.stream.close();
         self.closed = true;
     }

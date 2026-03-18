@@ -153,6 +153,11 @@ pub const WebClient = struct {
     }
 
     /// Close the connection.
+    pub fn requestClose(self: *WebClient) void {
+        self.conn.close();
+    }
+
+    /// Close the connection and free socket resources owned by this client.
     pub fn close(self: *WebClient) void {
         self.conn.deinit();
     }
@@ -215,8 +220,7 @@ const ClientMap = struct {
     fn add(self: *ClientMap, session_id: []const u8, client: *WebClient) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        // Note: we dupe the session_id to ensure it's owned by the map
-        // The session_id in WebClient is already owned by the client
+        // The caller owns session_id for at least as long as the client remains registered.
         self.map.put(session_id, client) catch {
             log.warn("Failed to add client to map: out of memory", .{});
         };
@@ -243,6 +247,23 @@ const ClientMap = struct {
         defer self.mutex.unlock();
         return self.map.count();
     }
+
+    /// Close all active client sockets without freeing client-owned buffers.
+    fn requestCloseAll(self: *ClientMap) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var it = self.map.valueIterator();
+        while (it.next()) |client_ptr| {
+            client_ptr.*.requestClose();
+        }
+    }
+};
+
+const ConnectionWorkerContext = struct {
+    allocator: std.mem.Allocator,
+    channel: *WebChatChannel,
+    conn: ws_server.AcceptedConn,
 };
 
 pub const WebChatChannel = struct {
@@ -250,13 +271,16 @@ pub const WebChatChannel = struct {
     config: WebChatConfig,
     server: ws_server.WsServer,
     http_server: http_server.HttpServer,
-    running: bool,
+    running: std.atomic.Value(bool),
     server_version: []const u8,
     /// Message callback context and function.
     on_message_ctx: ?*anyopaque = null,
     on_message_fn: ?*const fn (*anyopaque, []const u8, []const u8) void = null,
     /// Client connection map for session-based routing.
     clients: ClientMap,
+    active_connection_workers: std.atomic.Value(usize),
+    worker_mutex: std.Thread.Mutex,
+    worker_cond: std.Thread.Condition,
 
     pub fn init(allocator: std.mem.Allocator, config: WebChatConfig, server_version: []const u8) WebChatChannel {
         // Determine static directory
@@ -267,14 +291,18 @@ pub const WebChatChannel = struct {
             .config = config,
             .server = ws_server.WsServer.init(allocator, config.port, config.allowed_origins),
             .http_server = http_server.HttpServer.init(allocator, static_dir),
-            .running = false,
+            .running = std.atomic.Value(bool).init(false),
             .server_version = server_version,
             .clients = ClientMap.init(allocator),
+            .active_connection_workers = std.atomic.Value(usize).init(0),
+            .worker_mutex = .{},
+            .worker_cond = .{},
         };
     }
 
     pub fn deinit(self: *WebChatChannel) void {
         self.stop();
+        self.waitForConnectionWorkers();
         self.clients.deinit();
         self.server.deinit();
     }
@@ -294,22 +322,23 @@ pub const WebChatChannel = struct {
     }
 
     pub fn healthCheck(self: *WebChatChannel) bool {
-        return self.running;
+        return self.running.load(.acquire);
     }
 
     /// Start the server (non-blocking - spawns accept thread).
     pub fn start(self: *WebChatChannel) !void {
-        if (self.running) return;
+        if (self.running.load(.acquire)) return;
 
         try self.server.start();
-        self.running = true;
+        self.running.store(true, .release);
         log.info("WebChat server started on port {} (static dir: {s})", .{ self.config.port, self.config.static_dir orelse "./webchat/dist" });
     }
 
     /// Stop the server.
     pub fn stop(self: *WebChatChannel) void {
-        if (!self.running) return;
-        self.running = false;
+        if (!self.running.load(.acquire)) return;
+        self.running.store(false, .release);
+        self.clients.requestCloseAll();
         self.server.stop();
         log.info("WebChat server stopped", .{});
     }
@@ -318,38 +347,41 @@ pub const WebChatChannel = struct {
     /// This is a blocking call - use in a loop or thread.
     pub fn acceptAndHandle(self: *WebChatChannel) !void {
         const conn = (try self.server.acceptAny()) orelse return;
-
-        switch (conn) {
-            .websocket => |ws| {
-                self.handleWebSocket(ws) catch |err| {
-                    log.warn("WebSocket handling error: {}", .{err});
-                };
-            },
-            .http => |http| {
-                self.handleHttp(http) catch |err| {
-                    log.warn("HTTP handling error: {}", .{err});
-                };
-            },
-        }
+        try self.spawnConnectionWorker(conn);
     }
 
     /// Handle a WebSocket connection.
     fn handleWebSocket(self: *WebChatChannel, conn: ws_server.WsConn) !void {
-        var client = try WebClient.init(self.allocator, conn);
+        const client = try self.allocator.create(WebClient);
+        var pre_defer_destroy = true;
+        errdefer if (pre_defer_destroy) self.allocator.destroy(client);
+
+        client.* = try WebClient.init(self.allocator, conn);
+        var pre_defer_close = true;
+        errdefer if (pre_defer_close) client.close();
+
         const session_id = try self.allocator.dupe(u8, client.sessionId());
+        var client_registered = false;
+        pre_defer_close = false;
+        pre_defer_destroy = false;
+
+        defer {
+            if (client_registered) {
+                self.clients.remove(session_id);
+                log.info("WebChat client removed: session={s} (remaining clients: {})", .{ session_id, self.clients.count() });
+            }
+            self.allocator.free(session_id);
+            client.close();
+            self.allocator.destroy(client);
+        }
 
         // Register client in the map
-        self.clients.add(session_id, &client);
+        self.clients.add(session_id, client);
+        client_registered = true;
         log.info("WebChat client connected: session={s} (total clients: {})", .{ session_id, self.clients.count() });
 
         // Send connected message
-        client.sendConnected(self.server_version) catch |err| {
-            log.warn("Failed to send connected message: {}", .{err});
-            self.clients.remove(session_id);
-            self.allocator.free(session_id);
-            client.close();
-            return;
-        };
+        try client.sendConnected(self.server_version);
 
         // Set up message callback
         if (self.on_message_fn) |callback| {
@@ -359,9 +391,8 @@ pub const WebChatChannel = struct {
         }
 
         // Handle messages until connection closes
-        var ws_conn = conn;
-        while (self.running) {
-            const frame = ws_conn.readFrame() catch |err| {
+        while (self.running.load(.acquire)) {
+            const frame = client.conn.readFrame() catch |err| {
                 if (err == error.ConnectionClosed) {
                     log.info("WebChat client disconnected: session={s}", .{session_id});
                 } else {
@@ -377,15 +408,9 @@ pub const WebChatChannel = struct {
 
             if (frame_data.opcode == .text) {
                 client.handleMessage(frame_data.payload);
-                ws_conn.shiftBuffer(frame_data.payload.len);
+                client.conn.shiftBuffer(frame_data.payload.len);
             }
         }
-
-        // Unregister client from the map
-        self.clients.remove(session_id);
-        log.info("WebChat client removed: session={s} (remaining clients: {})", .{ session_id, self.clients.count() });
-        self.allocator.free(session_id);
-        client.close();
     }
 
     /// Handle an HTTP request.
@@ -486,6 +511,62 @@ pub const WebChatChannel = struct {
     /// Get the number of connected clients.
     pub fn clientCount(self: *WebChatChannel) usize {
         return self.clients.count();
+    }
+
+    fn spawnConnectionWorker(self: *WebChatChannel, conn: ws_server.AcceptedConn) !void {
+        _ = self.active_connection_workers.fetchAdd(1, .acq_rel);
+        errdefer self.connectionWorkerDone();
+
+        var owned_conn = conn;
+        errdefer owned_conn.deinit();
+
+        const ctx = try self.allocator.create(ConnectionWorkerContext);
+        errdefer self.allocator.destroy(ctx);
+
+        ctx.* = .{
+            .allocator = self.allocator,
+            .channel = self,
+            .conn = owned_conn,
+        };
+
+        const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, connectionWorkerMain, .{ctx});
+        thread.detach();
+    }
+
+    fn connectionWorkerDone(self: *WebChatChannel) void {
+        const remaining = self.active_connection_workers.fetchSub(1, .acq_rel) - 1;
+        if (remaining == 0) {
+            self.worker_mutex.lock();
+            defer self.worker_mutex.unlock();
+            self.worker_cond.broadcast();
+        }
+    }
+
+    fn waitForConnectionWorkers(self: *WebChatChannel) void {
+        self.worker_mutex.lock();
+        defer self.worker_mutex.unlock();
+
+        while (self.active_connection_workers.load(.acquire) != 0) {
+            self.worker_cond.wait(&self.worker_mutex);
+        }
+    }
+
+    fn connectionWorkerMain(ctx: *ConnectionWorkerContext) void {
+        defer ctx.channel.connectionWorkerDone();
+        defer ctx.allocator.destroy(ctx);
+
+        switch (ctx.conn) {
+            .websocket => |ws| {
+                ctx.channel.handleWebSocket(ws) catch |err| {
+                    log.warn("WebSocket handling error: {}", .{err});
+                };
+            },
+            .http => |http| {
+                ctx.channel.handleHttp(http) catch |err| {
+                    log.warn("HTTP handling error: {}", .{err});
+                };
+            },
+        }
     }
 
     // ── Channel vtable ──────────────────────────────────────────────
@@ -760,6 +841,87 @@ test "ClientMap thread safety" {
     _ = map.get("test_session");
     map.remove("test_session");
     try std.testing.expectEqual(@as(usize, 0), map.count());
+}
+
+fn acceptOne(channel: *WebChatChannel) !void {
+    try channel.acceptAndHandle();
+}
+
+test "acceptAndHandle returns after dispatching websocket worker" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "index.html", .data = "<html>webchat ok</html>" });
+
+    const static_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(static_dir);
+
+    var channel = WebChatChannel.init(allocator, .{
+        .port = 0,
+        .static_dir = static_dir,
+    }, "test-version");
+    defer channel.deinit();
+
+    try channel.start();
+
+    const port = channel.server.listener.?.listen_address.getPort();
+    const addr = try std.net.Address.parseIp("127.0.0.1", port);
+
+    const ws_accept_thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, acceptOne, .{&channel});
+
+    var ws_stream = try std.net.tcpConnectToAddress(addr);
+
+    try ws_stream.writeAll(
+        "GET /ws HTTP/1.1\r\n" ++
+            "Host: localhost\r\n" ++
+            "Upgrade: websocket\r\n" ++
+            "Connection: Upgrade\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+            "Sec-WebSocket-Version: 13\r\n" ++
+            "\r\n",
+    );
+
+    var ws_resp: [1024]u8 = undefined;
+    const ws_resp_len = try ws_stream.read(&ws_resp);
+    try std.testing.expect(ws_resp_len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, ws_resp[0..ws_resp_len], "101 Switching Protocols") != null);
+
+    ws_accept_thread.join();
+
+    var attempts: usize = 0;
+    while (channel.clientCount() != 1 and attempts < 100) : (attempts += 1) {
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(usize, 1), channel.clientCount());
+
+    const http_accept_thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, acceptOne, .{&channel});
+
+    var http_stream = try std.net.tcpConnectToAddress(addr);
+    defer http_stream.close();
+
+    try http_stream.writeAll(
+        "GET / HTTP/1.1\r\n" ++
+            "Host: localhost\r\n" ++
+            "Connection: close\r\n" ++
+            "\r\n",
+    );
+
+    var http_resp: [2048]u8 = undefined;
+    const http_resp_len = try http_stream.read(&http_resp);
+    try std.testing.expect(http_resp_len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, http_resp[0..http_resp_len], "200 OK") != null);
+    try std.testing.expect(std.mem.indexOf(u8, http_resp[0..http_resp_len], "webchat ok") != null);
+
+    http_accept_thread.join();
+
+    ws_stream.close();
+
+    attempts = 0;
+    while (channel.clientCount() != 0 and attempts < 100) : (attempts += 1) {
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(usize, 0), channel.clientCount());
 }
 
 // Run all tests

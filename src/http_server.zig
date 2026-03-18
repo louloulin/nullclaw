@@ -331,8 +331,11 @@ pub const HttpServer = struct {
         var resp = try HttpResponse.init(self.allocator);
         defer resp.deinit();
 
+        var content_length_buf: [32]u8 = undefined;
+        const content_length = std.fmt.bufPrint(&content_length_buf, "{d}", .{content.len}) catch "0";
+
         try resp.addHeader("Content-Type", getMimeType(path));
-        try resp.addHeader("Content-Length", std.fmt.allocPrint(self.allocator, "{d}", .{content.len}) catch "0");
+        try resp.addHeader("Content-Length", content_length);
         try resp.addHeader("Connection", "keep-alive");
         try resp.addHeader("Cache-Control", "public, max-age=3600");
 

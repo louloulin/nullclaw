@@ -2,8 +2,8 @@
 
 **生成日期**: 2026-03-17
 **基于分析**: PROMPT.md 第1-27轮全面分析 + 实跑验证 (含12轮Runtime验证) + 第14-27轮深度分析 + 第25-27轮 session/frontend helper seam 分析
-**当前状态**: P0 全部完成，P1 已完成 9/10（90%），仅剩 P1-10，测试仍有 2 个失败
-**最新更新**: persisted `system_prompt_report` 已接入 session-scoped `/context` 消费面；真实 CLI 跨进程探针确认同 session `/context` 读取 persisted report、fresh session `/context json` 明确回退 `estimate`、未知 mode 返回 `Unknown /context mode`
+**当前状态**: P0 全部完成，P1 全部完成 10/10（100%），整体测试仍有 2 个已知失败
+**最新更新**: Webchat 并发 accept loop 已改为 accept-thread + detached connection worker；真实 daemon 探针确认一个活跃 WebSocket 不再阻塞并发 HTTP 请求，正常 `chat` 仍返回 assistant 消息，坏 `chat` 包仍返回 `invalid_message`
 
 ---
 
@@ -193,10 +193,22 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
   - 对抗路径：发送缺少 `content` 的 `chat`，返回 `invalid_message`
 - **备注**: 101 握手格式问题已修复；剩余串行 accept loop / 生命周期问题继续归入 P1-10 处理
 
-### [P1-10] 修复 Webchat 并发问题
+### [P1-10] 修复 Webchat 并发问题 ✅ 已完成
 - **问题**: 单个 WebSocket 连接会占住 accept loop，连静态页面请求都能被拖死
-- **实现**: 将 webchat 的 acceptAndHandle 改为非阻塞，或使用独立线程
-- **验证**: 并发 HTTP 请求不因 WebSocket 连接而超时
+- **修复**:
+  - `src/channels/webchat.zig` 将 `acceptAndHandle()` 改为只做 `acceptAny()` + detached worker dispatch，accept loop 快速回到下一次 accept
+  - `WebClient` 改为 heap-owned，连接 worker 负责注册/反注册/close/destroy，避免 `clients` map 持有栈上悬空指针
+  - `stop()/deinit()` 增加 `requestCloseAll()` 与 worker drain，daemon 退出路径显式 stop + join webchat accept thread
+  - `src/http_server.zig` 顺手修复静态文件 `Content-Length` 的临时 heap header 泄漏，确保新增并发测试在 leak-detecting allocator 下通过
+  - `src/websocket_server.zig` 的 close 路径保持幂等，避免 stop 期间重复 close frame 破坏 worker 收敛
+- **验证**:
+  - `zig test -Mroot=src/root.zig -lc --test-filter "acceptAndHandle returns after dispatching websocket worker"`
+  - `zig test -Mroot=src/root.zig -lc --test-filter "upgrade response uses strict CRLF framing"`
+  - `zig build`
+  - 真实 daemon + 本地 fake OpenAI-compatible provider：原始 RFC6455 探针保持一个 WS 连接打开时，并发 `GET /` 仍返回 `HTTP/1.1 200 OK`
+  - 正常路径：`probe_webchat.js chat ws://127.0.0.1:3103/ws` 返回 assistant 消息 `daemon-gateway-ok`
+  - 对抗路径：`probe_webchat.js invalid ws://127.0.0.1:3103/ws` 返回 `invalid_message`
+  - provider 抓包确认最后一条用户消息仍是 `ping from probe`
 
 ---
 
@@ -260,9 +272,8 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ### 任务完成度汇总
 - P0: 4/4 完成 ✅
-- P1: 9/10 完成（90%）✅
-  - 已完成: P1-1 / P1-2 / P1-3 / P1-4 / P1-5 / P1-6 / P1-7 / P1-8 / P1-9
-  - 待处理: P1-10
+- P1: 10/10 完成（100%）✅
+  - 已完成: P1-1 / P1-2 / P1-3 / P1-4 / P1-5 / P1-6 / P1-7 / P1-8 / P1-9 / P1-10
 - P2: 5/8 待处理
 - P3: 2/2 待处理
 
@@ -271,16 +282,12 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 |--------|------|------|--------|
 | P1-7 | Session-meta 持久化 | ✅ 已完成 | P1 |
 | P1-8 | Persisted report 消费者 | ✅ 已完成 | P1 |
-| P1-10 | Webchat 并发修复 | ⏳ 待实现 | P1 |
+| P1-10 | Webchat 并发修复 | ✅ 已完成 | P1 |
 
 ### 立即执行任务 (Next Actions)
 基于最新分析，需要优先处理以下任务：
 
-1. **[P1-10]** 修复 Webchat 并发问题
-   - 位置: src/channels/webchat.zig + src/websocket_server.zig
-   - 验证: 标准 WebSocket 客户端握手成功，且并发 HTTP 请求不再被单连接拖死
-
-2. **[TEST-FIX]** 调查 2 个 session memory 测试失败
+1. **[TEST-FIX]** 调查 2 个 session memory 测试失败
    - `session.test.processMessage passes session key into memory recall enrichment`
    - `session.test.processMessage stores autosaves under the active session key`
    - 注: SQL 层面 session 过滤已修复，可能需要进一步调查测试 setup
@@ -423,10 +430,16 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
   - 缺少 `content` 的坏包返回 `invalid_message`
 - **边界**: accept loop 并发和生命周期问题仍归 P1-10
 
-### [P1-10] 修复 Webchat 并发问题
+### [P1-10] 修复 Webchat 并发问题 ✅ 已完成
 - **问题**: 单个 WebSocket 连接会占住 accept loop，连静态页面请求都能被拖死
-- **修复**: 将 webchat 的 acceptAndHandle 改为非阻塞，或使用独立线程
-- **验证**: 并发 HTTP 请求不因 WebSocket 连接而超时
+- **修复**:
+  - accept loop 只做 accept，实际 HTTP/WS 处理移到 detached worker thread
+  - `WebClient` 变为 heap-owned，并在 worker 内封装反注册和资源回收顺序
+  - shutdown 路径增加 client close request、worker drain、accept thread join
+- **验证**:
+  - focused Zig 并发测试通过
+  - 真实 daemon 探针确认一个活跃 WS 连接下并发 `GET /` 仍返回 200
+  - 正常/坏 `chat` 包路径都保持既有语义
 
 ---
 
