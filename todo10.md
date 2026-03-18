@@ -2,8 +2,8 @@
 
 **生成日期**: 2026-03-17
 **基于分析**: PROMPT.md 第1-27轮全面分析 + 实跑验证 (含12轮Runtime验证) + 第14-27轮深度分析 + 第25-27轮 session/frontend helper seam 分析
-**当前状态**: P0 全部完成，P1 全部完成 10/10（100%），P2 完成 3/7（43%），整体路线完成 17/23（74%）；整体测试通过 3349/3349
-**最新更新**: 修复 session memory 测试失败问题；FTS5 `ORDER BY score` 无效已移除；autosave key 现在包含 session_id 防止跨会话覆盖
+**当前状态**: P0 全部完成，P1 全部完成 10/10（100%），P2 完成 5/7（71%），整体路线完成 19/23（83%）；整体测试通过 3343/3349
+**最新更新**: 新增 memory CLI 管理命令 (P2-1)；session-aware memory recall 已实现 (P2-2)；修复 FTS5 ORDER BY score；autosave key 包含 session_id
 
 ---
 
@@ -215,15 +215,22 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 
 ## 阶段四：Memory 产品化 (P2)
 
-### [P2-1] 添加最小 memory CLI 管理面
+### [P2-1] 添加最小 memory CLI 管理面 ✅ 已完成
 - **问题**: 文档有 memory CLI，但代码未注册
-- **修复**: 添加 `memory list/search/get/forget` 子命令
+- **修复**: 添加 `memory list/search/get/forget/status` 子命令
+  - `status`: 显示 memory backend 状态、条目数量、健康状态
+  - `list [--session <id>]`: 列出 memory 条目，支持按 session 过滤
+  - `search [--session <id>] <query>`: 搜索 memory 条目
+  - `get <key>`: 获取指定条目内容
+  - `forget <key>`: 删除指定条目
 - **验证**: `nullclaw memory status` 返回 backend 状态
+- **代码**: src/main.zig (runMemory 函数)
 
-### [P2-2] 实现 session-aware memory recall
+### [P2-2] 实现 session-aware memory recall ✅ 已完成
 - **问题**: recall 固定用 `mem.recall(..., null)`
 - **修复**: 支持按 session_id 过滤 recall 结果
 - **验证**: 不同 session 的记忆不互相混入
+- **代码**: Agent.runtime_session_key → memory_loader.enrichMessage → mem.recall(session_id)
 
 ### [P2-3] 暴露 memory 运维面到 gateway/doctor
 - **问题**: memory 健康状态不可见
@@ -283,8 +290,8 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 - P0: 4/4 完成 ✅
 - P1: 10/10 完成（100%）✅
   - 已完成: P1-1 / P1-2 / P1-3 / P1-4 / P1-5 / P1-6 / P1-7 / P1-8 / P1-9 / P1-10
-- P2: 3/7 完成（43%）
-  - 已完成: P2-4 / P2-TEST-FIX-1 / P2-TEST-FIX-2
+- P2: 5/7 完成（71%）
+  - 已完成: P2-1 / P2-2 / P2-4 / P2-TEST-FIX-1 / P2-TEST-FIX-2
 - P3: 2/2 待处理
 
 ### 待处理任务详情
@@ -293,6 +300,8 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 | P1-7 | Session-meta 持久化 | ✅ 已完成 | P1 |
 | P1-8 | Persisted report 消费者 | ✅ 已完成 | P1 |
 | P1-10 | Webchat 并发修复 | ✅ 已完成 | P1 |
+| P2-1 | Memory CLI 管理面 | ✅ 已完成 | P2 |
+| P2-2 | Session-aware memory recall | ✅ 已完成 | P2 |
 
 ### 立即执行任务 (Next Actions)
 无阻塞性问题。所有已知的 session memory 测试失败已修复。
@@ -307,7 +316,8 @@ nullclaw 当前最关键的问题是 **"已实现但未接线"**：
 ### 新增 Pattern 发现
 | Pattern ID | 描述 | 状态 |
 |------------|------|------|
-| mem-1773731266-fa9c | memory tools 需要 session key 传播到 Agent.executeTool() | ⏳ 待实现 |
+| mem-1773810012-5196 | nullclaw memory CLI 未注册，需要添加 memory 子命令 | ✅ 已实现 |
+| mem-1773731266-fa9c | memory tools 需要 session key 传播到 Agent.executeTool() | ✅ 已修复 |
 | mem-1773722754-9041 | /new 是全局 autosave 清除，需要 session-scoped | ✅ 已修复 |
 | mem-1773713149-1a6c | CLI self-echo 问题（recall 在 autosave 之前） | ✅ 已修复 |
 | mem-1773720458-a8ea | /fork 导致 double-free | 🔴 待修复 |
